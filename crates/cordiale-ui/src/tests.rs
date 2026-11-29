@@ -886,6 +886,15 @@ fn isupport_payload(network_id: i64, casemapping: &str, frame_budget_base: u64) 
     })
 }
 
+/// An ISUPPORT snapshot with the CHANTYPES value `chantypes`.
+pub(crate) fn isupport_with_chantypes(chantypes: &[&str]) -> IsupportState {
+    let mut payload = isupport_payload(7, "rfc1459", 4096);
+    payload["chantypes"] = serde_json::json!(chantypes);
+    parse_isupport_changed(&payload)
+        .expect("valid isupport payload")
+        .state
+}
+
 #[test]
 fn isupport_changed_is_user_carrier_scoped_and_replaces_only_its_network() {
     let mut state = WorkerState::new();
@@ -3415,85 +3424,135 @@ fn parse_joined_event_accepts_live_and_channel_snapshot_topics() {
     assert_eq!(ascii_fold_channel("#CAFÉ[1]"), "#cafÉ[1]");
 }
 
-#[test]
-fn prefix_only_channel_names_are_not_imported() {
-    for name in ["#", "&", "!", "+"] {
-        let pending = serde_json::json!({
+/// The window events of `channel`, as the user topic delivers them.
+fn window_event_payloads(channel: &str) -> [Value; 5] {
+    [
+        serde_json::json!({
             "kind": "window_pending",
             "network": "libera",
-            "channel": name,
+            "channel": channel,
             "state": "pending"
-        });
-        assert_eq!(
-            parse_window_pending_event(&pending, "grappa:user:sythos", "sythos"),
-            None
-        );
-        let invited = serde_json::json!({
+        }),
+        serde_json::json!({
             "kind": "window_invited",
             "network": "libera",
-            "channel": name,
+            "channel": channel,
             "state": "invited",
             "inviter": "alice"
-        });
-        assert_eq!(
-            parse_window_invited_event(&invited, "grappa:user:sythos", "sythos"),
-            None
-        );
-    }
-
-    for name in ["#", "&", "!", "+"] {
-        let joined = serde_json::json!({
+        }),
+        serde_json::json!({
             "kind": "joined",
             "network": "libera",
-            "channel": name,
+            "channel": channel,
             "state": "joined"
-        });
-        assert_eq!(
-            parse_joined_event(&joined, "grappa:user:sythos", "sythos"),
-            None
-        );
-        let failed = serde_json::json!({
+        }),
+        serde_json::json!({
             "kind": "join_failed",
             "network": "libera",
-            "channel": name,
+            "channel": channel,
             "state": "failed",
             "reason": null,
             "numeric": null
-        });
-        assert_eq!(
-            parse_join_failed_event(&failed, "grappa:user:sythos", "sythos"),
-            None
-        );
-        let kicked = serde_json::json!({
+        }),
+        serde_json::json!({
             "kind": "kicked",
             "network": "libera",
-            "channel": name,
+            "channel": channel,
             "state": "kicked",
             "by": null,
             "reason": null
-        });
-        assert_eq!(
-            parse_kicked_event(&kicked, "grappa:user:sythos", "sythos"),
-            None
-        );
-    }
+        }),
+    ]
+}
 
+/// Which of the window event parsers accept `channel`.
+fn parsed_window_events(channel: &str) -> [bool; 5] {
+    let [pending, invited, joined, failed, kicked] = window_event_payloads(channel);
+    let topic = "grappa:user:sythos";
+    [
+        parse_window_pending_event(&pending, topic, "sythos").is_some(),
+        parse_window_invited_event(&invited, topic, "sythos").is_some(),
+        parse_joined_event(&joined, topic, "sythos").is_some(),
+        parse_join_failed_event(&failed, topic, "sythos").is_some(),
+        parse_kicked_event(&kicked, topic, "sythos").is_some(),
+    ]
+}
+
+#[test]
+fn window_events_keep_single_character_channels_and_reject_incomplete_names() {
+    for name in ["#", "&"] {
+        assert_eq!(parsed_window_events(name), [true; 5], "{name}");
+    }
+    for name in ["!", "+"] {
+        assert_eq!(parsed_window_events(name), [false; 5], "{name}");
+    }
+}
+
+#[test]
+fn live_window_events_follow_the_chantypes_of_the_network() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+    for index in 0..5 {
+        for (channel, accepted) in [("#", true), ("&", false)] {
+            let mut state = WorkerState::new();
+            state.conn.identifier = Some("sythos".to_string());
+            state.networks.network_ids.insert("libera".to_string(), 7);
+            state
+                .networks
+                .isupport_by_network
+                .insert("libera".to_string(), isupport_with_chantypes(&["#"]));
+            let payload = window_event_payloads(channel)[index].clone();
+            runtime.block_on(frames::handle_frame(
+                &mut state,
+                &ui,
+                cordiale_core::phoenix::PhoenixMessage {
+                    join_ref: None,
+                    message_ref: None,
+                    topic: "grappa:user:sythos".to_string(),
+                    event: "event".to_string(),
+                    payload,
+                },
+            ));
+
+            let key = window_state_key("libera", channel);
+            assert_eq!(
+                state.windows.window_states.contains_key(&key),
+                accepted,
+                "event {index} for {channel}"
+            );
+            assert_eq!(
+                state.windows.channel_entries.len(),
+                usize::from(accepted),
+                "event {index} for {channel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn channel_snapshots_follow_the_chantypes_of_the_network() {
     let channels = HashMap::from([(
         "libera".to_string(),
-        vec![
-            serde_json::json!({"name": "#", "joined": true}),
-            serde_json::json!({"name": "#rust", "joined": true}),
-        ],
+        ["#", "&", "!", "+", "#rust"]
+            .map(|name| serde_json::json!({"name": name, "joined": true}))
+            .to_vec(),
     )]);
-    assert_eq!(
-        channel_entries_from_channels(&channels),
-        vec![(
-            "libera".to_string(),
-            "#rust".to_string(),
-            "#rust".to_string()
-        )]
-    );
-    assert_eq!(joined_window_states_from_boot_channels(&channels).len(), 1);
+    let hash_only = HashMap::from([("libera".to_string(), isupport_with_chantypes(&["#"]))]);
+
+    for (isupport, expected) in [
+        (HashMap::new(), vec!["#", "&", "#rust"]),
+        (hash_only, vec!["#", "#rust"]),
+    ] {
+        let names: Vec<String> = channel_entries_from_channels(&channels, &isupport)
+            .into_iter()
+            .map(|(_, channel, _)| channel)
+            .collect();
+        assert_eq!(names, expected);
+        assert_eq!(
+            joined_window_states_from_boot_channels(&channels, &isupport).len(),
+            expected.len()
+        );
+    }
 }
 
 #[test]
@@ -3955,7 +4014,7 @@ fn boot_seeds_only_channels_with_an_explicit_true_joined_flag() {
         ],
     )]);
 
-    let states = joined_window_states_from_boot_channels(&channels);
+    let states = joined_window_states_from_boot_channels(&channels, &HashMap::new());
     let expected = HashMap::from([
         (
             ("libera".to_string(), "#active-autojoin".to_string()),
@@ -13559,7 +13618,7 @@ fn server_window_history_is_available_without_joined_channels() {
         )]),
     };
 
-    assert!(channel_entries_from_channels(&boot.channels).is_empty());
+    assert!(channel_entries_from_channels(&boot.channels, &HashMap::new()).is_empty());
     let messages = messages_from_boot_response(&boot);
     assert_eq!(
         messages

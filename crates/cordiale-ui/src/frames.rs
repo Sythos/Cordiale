@@ -981,6 +981,9 @@ pub(crate) async fn handle_frame(
         else {
             return;
         };
+        if is_incomplete_channel_on(&state.networks.isupport_by_network, &network, &channel) {
+            return;
+        }
         let state_changed = set_joined_window_state(
             &mut state.windows.window_states,
             &mut state.windows.window_failures,
@@ -1024,6 +1027,9 @@ pub(crate) async fn handle_frame(
         else {
             return;
         };
+        if is_incomplete_channel_on(&state.networks.isupport_by_network, &network, &channel) {
+            return;
+        }
 
         let state_changed = set_failed_window_state(
             &mut state.windows.window_states,
@@ -1073,6 +1079,9 @@ pub(crate) async fn handle_frame(
         else {
             return;
         };
+        if is_incomplete_channel_on(&state.networks.isupport_by_network, &network, &channel) {
+            return;
+        }
 
         let state_changed = set_kicked_window_state(
             &mut state.windows.window_states,
@@ -1620,7 +1629,7 @@ pub(crate) fn parse_joined_event(
 
     let network = payload.get("network").and_then(Value::as_str)?;
     let channel = payload.get("channel").and_then(Value::as_str)?;
-    if cordiale_core::slash::is_prefix_only_channel(channel) {
+    if cordiale_core::slash::is_incomplete_channel(channel, &[]) {
         return None;
     }
     let user_topic = format!("grappa:user:{identifier}");
@@ -1648,7 +1657,7 @@ pub(crate) fn parse_join_failed_event(
 
     let network = object.get("network")?.as_str()?;
     let channel = object.get("channel")?.as_str()?;
-    if cordiale_core::slash::is_prefix_only_channel(channel) {
+    if cordiale_core::slash::is_incomplete_channel(channel, &[]) {
         return None;
     }
     let reason = match object.get("reason")? {
@@ -1691,7 +1700,7 @@ pub(crate) fn parse_kicked_event(
 
     let network = object.get("network")?.as_str()?;
     let channel = object.get("channel")?.as_str()?;
-    if cordiale_core::slash::is_prefix_only_channel(channel) {
+    if cordiale_core::slash::is_incomplete_channel(channel, &[]) {
         return None;
     }
     let by = match object.get("by")? {
@@ -1811,7 +1820,7 @@ pub(crate) fn parse_window_pending_event(
     let channel = payload.get("channel").and_then(Value::as_str)?;
     if network.is_empty()
         || channel.is_empty()
-        || cordiale_core::slash::is_prefix_only_channel(channel)
+        || cordiale_core::slash::is_incomplete_channel(channel, &[])
     {
         return None;
     }
@@ -1862,7 +1871,9 @@ fn handle_window_pending(
     };
     // The event identifies a window on an already bootstrapped network. Do
     // not invent a new network from an unsolicited or stale payload.
-    if !state.networks.network_ids.contains_key(&network) {
+    if !state.networks.network_ids.contains_key(&network)
+        || is_incomplete_channel_on(&state.networks.isupport_by_network, &network, &channel)
+    {
         return;
     }
 
@@ -1936,7 +1947,7 @@ pub(crate) fn parse_window_invited_event(
     if network.is_empty()
         || channel.is_empty()
         || inviter.is_empty()
-        || cordiale_core::slash::is_prefix_only_channel(channel)
+        || cordiale_core::slash::is_incomplete_channel(channel, &[])
     {
         return None;
     }
@@ -2021,7 +2032,9 @@ fn handle_window_invited(
     };
     // Do not manufacture a sidebar/network entry from an invite for a stale
     // or unknown network; the bootstrap snapshot remains authoritative.
-    if !state.networks.network_ids.contains_key(&network) {
+    if !state.networks.network_ids.contains_key(&network)
+        || is_incomplete_channel_on(&state.networks.isupport_by_network, &network, &channel)
+    {
         return;
     }
 
@@ -3602,7 +3615,8 @@ async fn handle_channels_changed(
         );
         return;
     }
-    let entries = channel_entries_from_channels(&channels_by_network);
+    let entries =
+        channel_entries_from_channels(&channels_by_network, &state.networks.isupport_by_network);
     let actions = reconcile_channel_entries(state, &identifier, entries);
     let Some(session) = state.conn.session.as_ref() else {
         // Checked immediately before reconciliation; keep this defensive in
@@ -3737,7 +3751,8 @@ pub(crate) fn apply_network_rest_refresh(
     me: &MeResponse,
 ) -> Vec<ChannelTopicAction> {
     let next_network_ids = network_ids_from_entries(&boot.networks);
-    let mut entries = channel_entries_from_channels(&boot.channels);
+    let mut entries =
+        channel_entries_from_channels(&boot.channels, &state.networks.isupport_by_network);
     entries.retain(|(network, _, _)| next_network_ids.contains_key(network));
     let known_networks: std::collections::HashSet<String> =
         next_network_ids.keys().cloned().collect();
@@ -3782,7 +3797,10 @@ pub(crate) fn apply_network_rest_refresh(
     let mut previous_failures = std::mem::take(&mut state.windows.window_failures);
     let mut previous_kicks = std::mem::take(&mut state.windows.window_kicks);
     let mut previous_invites = std::mem::take(&mut state.windows.invited_by);
-    state.windows.window_states = joined_window_states_from_boot_channels(&boot.channels);
+    state.windows.window_states = joined_window_states_from_boot_channels(
+        &boot.channels,
+        &state.networks.isupport_by_network,
+    );
     for (key, window_state) in previous_states {
         if !is_unlisted_window_state(&window_state)
             || !next_network_ids.contains_key(&key.0)

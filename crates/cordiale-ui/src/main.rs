@@ -3525,8 +3525,9 @@ async fn finish_connect(
             state.transcript.stale_query_topics.clear();
             state.transcript.query_peer_links.clear();
             state.transcript.query_history_sources.clear();
+            // The snapshots of the previous session do not apply here.
             state.windows.window_states =
-                joined_window_states_from_boot_channels(&outcome.boot.channels);
+                joined_window_states_from_boot_channels(&outcome.boot.channels, &HashMap::new());
             state.windows.window_failures.clear();
             state.windows.window_kicks.clear();
             state.windows.invited_by.clear();
@@ -4928,7 +4929,8 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
         }
         return;
     }
-    if let Some(command) = cordiale_core::slash::parse(&body) {
+    let chantypes = network_chantypes(&state.networks.isupport_by_network, network);
+    if let Some(command) = cordiale_core::slash::parse_for_network(&body, chantypes) {
         let label = body
             .split_whitespace()
             .next()
@@ -10423,7 +10425,8 @@ async fn invite_open(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, link:
     state.home.reconnect_join = None;
     state.home.invite_error = None;
     let base_url = client.base_url().to_string();
-    let target = match invite_link::parse_invite(&link, &base_url) {
+    let isupport = &state.networks.isupport_by_network;
+    let target = match invite_link::parse_invite(&link, &base_url, isupport) {
         Ok(target) => target,
         Err(err) => {
             state.home.invite_error = Some(err.key());

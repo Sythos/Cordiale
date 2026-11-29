@@ -72,10 +72,11 @@ use crate::rest::{
     SendMessageRequest, ShareTokenMint, ThemeIndex, ThemeWire, UploadResponse,
 };
 
-/// Refuses a history target that is only a channel prefix: the server
-/// answers such a request with HTTP 400, so no request is sent.
+/// Refuses a history target that is never a complete channel name, so no
+/// request is sent. The client does not know the CHANTYPES value of the
+/// network: the caller opens no window for a name the network does not allow.
 fn ensure_history_target(channel_name: &str) -> Result<(), GrappaClientError> {
-    if crate::slash::is_prefix_only_channel(channel_name) {
+    if crate::slash::is_incomplete_channel(channel_name, &[]) {
         return Err(GrappaClientError::InvalidUrl(
             "channel name has no name after its prefix".to_string(),
         ));
@@ -6311,16 +6312,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_fetches_for_a_prefix_only_channel_send_no_request() {
+    async fn history_fetches_for_an_incomplete_channel_send_no_request() {
         let mock_server = MockServer::start().await;
         let client = GrappaClient::new(mock_server.uri());
 
         assert!(client
-            .fetch_messages("abc123", "libera", "#", None, None)
+            .fetch_messages("abc123", "libera", "!", None, None)
             .await
             .is_err());
         assert!(client
-            .fetch_messages_before("abc123", "libera", "&", 5, 50)
+            .fetch_messages_before("abc123", "libera", "+", 5, 50)
             .await
             .is_err());
         assert!(client
@@ -6336,6 +6337,29 @@ mod tests {
             .await
             .unwrap_or_default()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_fetches_for_a_single_character_channel_send_the_request() {
+        let mock_server = MockServer::start().await;
+        for channel in ["%23", "&"] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/networks/libera/channels/{channel}/messages"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+        }
+
+        let client = GrappaClient::new(mock_server.uri());
+        for channel in ["#", "&"] {
+            client
+                .fetch_messages("abc123", "libera", channel, None, None)
+                .await
+                .expect("fetch history");
+        }
     }
 
     #[tokio::test]

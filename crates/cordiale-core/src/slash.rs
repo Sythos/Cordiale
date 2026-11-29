@@ -204,10 +204,17 @@ pub fn is_channel(name: &str) -> bool {
     name.starts_with(['#', '&', '!', '+'])
 }
 
-/// Whether `name` is only a channel prefix with no channel name after it
-/// (`#`, `&`, `!` or `+`). The server rejects such a target.
-pub fn is_prefix_only_channel(name: &str) -> bool {
-    is_channel(name) && name.chars().count() == 1
+/// Whether `name` is only a channel prefix and is not a complete channel
+/// name. `#` and `&` are complete names when `chantypes`, the CHANTYPES
+/// value of the network, has the prefix. An empty `chantypes` means that the
+/// value is unknown, so both are accepted. A bare `!` or `+` is never a
+/// complete name.
+pub fn is_incomplete_channel(name: &str, chantypes: &[String]) -> bool {
+    if !is_channel(name) || name.chars().count() != 1 {
+        return false;
+    }
+    let allowed = chantypes.is_empty() || chantypes.iter().any(|types| types.contains(name));
+    !(matches!(name, "#" | "&") && allowed)
 }
 
 /// Whether `target` looks like a channel addressed at one or more membership
@@ -273,10 +280,10 @@ fn words(args: &str) -> Vec<String> {
 
 /// `/join` targets: a bare head gets a `#`, further comma-separated
 /// entries must carry their own sigil.
-fn join_channels(list: &str) -> Option<String> {
+fn join_channels(list: &str, chantypes: &[String]) -> Option<String> {
     let mut channels = list.split(',');
     let head = channels.next().filter(|head| !head.is_empty())?;
-    let mut joined = if is_prefix_only_channel(head) {
+    let mut joined = if is_incomplete_channel(head, chantypes) {
         return None;
     } else if is_channel(head) {
         head.to_string()
@@ -284,7 +291,7 @@ fn join_channels(list: &str) -> Option<String> {
         format!("#{head}")
     };
     for channel in channels {
-        if !is_channel(channel) || is_prefix_only_channel(channel) {
+        if !is_channel(channel) || is_incomplete_channel(channel, chantypes) {
             return None;
         }
         joined.push(',');
@@ -306,8 +313,14 @@ fn service_nick(verb: &str) -> Option<&'static str> {
 }
 
 /// Parses a compose-line entry. `None` for anything that isn't a slash
-/// command.
+/// command. The CHANTYPES value of the network is unknown here.
 pub fn parse(input: &str) -> Option<SlashCommand> {
+    parse_for_network(input, &[])
+}
+
+/// [`parse`] for a network with the CHANTYPES value `chantypes` (empty when
+/// unknown).
+pub fn parse_for_network(input: &str, chantypes: &[String]) -> Option<SlashCommand> {
     use SlashCommand::*;
 
     let line = input.trim();
@@ -351,14 +364,14 @@ pub fn parse(input: &str) -> Option<SlashCommand> {
             _ => Usage("/query <nick>"),
         },
         "join" | "j" => match args.split_whitespace().collect::<Vec<_>>().as_slice() {
-            [list] => match join_channels(list) {
+            [list] => match join_channels(list, chantypes) {
                 Some(channels) => Join {
                     channels,
                     key: None,
                 },
                 None => Usage("/join <#channel>[,<#channel>] [key]"),
             },
-            [list, key] => match join_channels(list) {
+            [list, key] => match join_channels(list, chantypes) {
                 Some(channels) => Join {
                     channels,
                     key: Some(key.to_string()),
@@ -1018,21 +1031,63 @@ mod tests {
     }
 
     #[test]
-    fn join_rejects_prefix_only_targets() {
-        for line in [
-            "/join #",
-            "/join &",
-            "/join !",
-            "/join +",
-            "/join #,#a",
-            "/join #a,#",
-            "/join #,",
-        ] {
-            assert!(matches!(parse(line), Some(Usage(_))), "{line}");
+    fn join_accepts_single_character_channels_the_network_allows() {
+        let both = ["#".to_string(), "&".to_string()];
+        for chantypes in [&both[..], &[]] {
+            for (line, expected) in [
+                ("/join #", "#"),
+                ("/join &", "&"),
+                ("/join #,&", "#,&"),
+                ("/join #a,#", "#a,#"),
+            ] {
+                assert_eq!(
+                    parse_for_network(line, chantypes),
+                    Some(Join {
+                        channels: expected.to_string(),
+                        key: None
+                    }),
+                    "{line}"
+                );
+            }
         }
-        assert!(is_prefix_only_channel("#"));
-        assert!(!is_prefix_only_channel("#a"));
-        assert!(!is_prefix_only_channel("nick"));
+    }
+
+    #[test]
+    fn join_rejects_incomplete_targets() {
+        let all = ["#", "&", "!", "+"].map(str::to_string);
+        for line in ["/join !", "/join +", "/join #a,+", "/join #,"] {
+            assert!(matches!(parse(line), Some(Usage(_))), "{line}");
+            assert!(
+                matches!(parse_for_network(line, &all), Some(Usage(_))),
+                "{line}"
+            );
+        }
+        let hash_only = ["#".to_string()];
+        for line in ["/join &", "/join #a,&"] {
+            assert!(
+                matches!(parse_for_network(line, &hash_only), Some(Usage(_))),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_prefix_is_complete_only_when_the_network_allows_it() {
+        let hash_only = ["#".to_string()];
+        let joined_value = ["#&".to_string()];
+        for name in ["#", "&"] {
+            assert!(!is_incomplete_channel(name, &[]), "{name}");
+            assert!(!is_incomplete_channel(name, &joined_value), "{name}");
+        }
+        assert!(!is_incomplete_channel("#", &hash_only));
+        assert!(is_incomplete_channel("&", &hash_only));
+        for name in ["!", "+"] {
+            assert!(is_incomplete_channel(name, &[]), "{name}");
+            assert!(is_incomplete_channel(name, &[name.to_string()]), "{name}");
+        }
+        for name in ["#a", "&a", "##", "nick", ""] {
+            assert!(!is_incomplete_channel(name, &hash_only), "{name}");
+        }
     }
 
     #[test]
