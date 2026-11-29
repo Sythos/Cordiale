@@ -12,11 +12,12 @@ Fonti:
 - **Riferimento funzionale (solo funzionalità, non architettura):**
   <https://github.com/vjt/grappa-irc/tree/main/cicchetto>.
 
-**Version status (checked on 2026-11-27):**
+**Version status (checked on 2026-11-29):**
 
 | Version | Protocol | Minimum | Source |
 | --- | --- | --- | --- |
 | Cordiale `main` | 68 | 1 | `crates/cordiale-core/src/protocol.rs` |
+| Cordiale release `v1.0.28` | 68 | 1 | The same file at the release tag (commit `9498089`) |
 | Cordiale release `v1.0.27` | 67 | 1 | The same file at the release merge commit `8064aeb` |
 | Grappa `main` | 68 | 1 | `lib/grappa/protocol.ex` on `main` |
 | Grappa release `v1.7.0` | 68 | 1 | `lib/grappa/protocol.ex` at the tag |
@@ -27,18 +28,28 @@ Fonti:
   from the source or from the endpoint.
 - The `meta.member_modes` gate starts at protocol 66. See the section "Protocol 68" for the latest change.
 
-Il controllo live (`e2e_live_server.rs`) verifica il minimo del
-server contro la dichiarazione del client e non richiede server >= client.
-Server controllati: nessun server live 66 o 67 era disponibile; l'interoperabilità
-live non è dimostrata. I test senza rete (`e2e_live_server.rs` e
-`fetch_config_accepts_servers_at_protocol_66_to_68` in `client.rs`, con server
-simulato) coprono solo la logica e il parser da 66 a 68.
-Esito delle prove live (da compilare a ogni prova riuscita; il test stampa la
-riga `live check result: accepted, ...` con `--nocapture`; con
-`CORDIALE_LIVE_EXPECTED_PROTOCOL=66` o `67` il test fallisce se il server
-riporta un altro protocollo): server 66: non provato; server 67: non provato.
-Motivo (2026-11-24): la sessione di lavoro non raggiunge nessun server Grappa
-controllato; la rete ammette solo registri di pacchetti e GitHub.
+**Simulated checks (no real server):**
+
+- `a_client_at_protocol_68_is_accepted_by_servers_at_protocol_66_to_68` in `e2e_live_server.rs` checks only the
+  version logic for 66, 67 and 68.
+- `fetch_config_accepts_servers_at_protocol_66_to_68` in `client.rs` runs the config parser against a simulated
+  server.
+- These checks do not prove live interoperability.
+
+**Live-server checks (real Grappa server):**
+
+| Server protocol | Status |
+| --- | --- |
+| 66 | Not tested |
+| 67 | Not tested |
+| 68 | Not tested |
+
+- No completed live check is on record. No controlled Grappa server was available.
+- The opt-in tests in `e2e_live_server.rs` are `#[ignore]`. They compare the server minimum with the client
+  declaration. The server protocol can be lower than the client protocol.
+- Set `CORDIALE_LIVE_EXPECTED_PROTOCOL` to 66, 67 or 68. The test fails if the server reports a different protocol.
+- Run the tests with `--nocapture`. Record a result only after the line `live check result: accepted, ...` from a
+  real server.
 
 Ultimo allineamento (2026-10-03): riletto contro il tag `v1.5.12` di Grappa
 (commit `c26c77bc`), la prima release che porta il protocollo 37:
