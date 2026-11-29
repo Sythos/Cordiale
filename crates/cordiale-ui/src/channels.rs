@@ -476,11 +476,34 @@ pub(crate) fn remove_sidebar_channel_entry(
 pub(crate) fn channel_entries_from_boot(
     outcome: &BootstrapOutcome,
 ) -> Vec<(String, String, String)> {
-    channel_entries_from_channels(&outcome.boot.channels)
+    // A new session has no ISUPPORT snapshot yet.
+    channel_entries_from_channels(&outcome.boot.channels, &HashMap::new())
+}
+
+/// The CHANTYPES value of `network`, empty before its ISUPPORT snapshot.
+pub(crate) fn network_chantypes<'a>(
+    isupport: &'a HashMap<String, IsupportState>,
+    network: &str,
+) -> &'a [String] {
+    isupport
+        .get(network)
+        .map(|snapshot| snapshot.chantypes.as_slice())
+        .unwrap_or_default()
+}
+
+/// Whether `channel` is only a prefix and no complete channel name on
+/// `network`.
+pub(crate) fn is_incomplete_channel_on(
+    isupport: &HashMap<String, IsupportState>,
+    network: &str,
+    channel: &str,
+) -> bool {
+    cordiale_core::slash::is_incomplete_channel(channel, network_chantypes(isupport, network))
 }
 
 pub(crate) fn channel_entries_from_channels(
     channels_by_network: &HashMap<String, Vec<Value>>,
+    isupport: &HashMap<String, IsupportState>,
 ) -> Vec<(String, String, String)> {
     let mut entries = Vec::new();
     for (network, channels) in channels_by_network {
@@ -491,7 +514,7 @@ pub(crate) fn channel_entries_from_channels(
                 .and_then(|field| field.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("channel #{}", index + 1));
-            if cordiale_core::slash::is_prefix_only_channel(&channel) {
+            if is_incomplete_channel_on(isupport, network, &channel) {
                 continue;
             }
             let label = channel.clone();
@@ -622,6 +645,7 @@ pub(crate) fn reconcile_channel_entries_in(
 /// disconnected, so mere presence in `boot.channels` is not enough.
 pub(crate) fn joined_window_states_from_boot_channels(
     channels: &HashMap<String, Vec<Value>>,
+    isupport: &HashMap<String, IsupportState>,
 ) -> HashMap<(String, String), ChannelWindowState> {
     let mut window_states = HashMap::new();
     for (network, entries) in channels {
@@ -634,7 +658,7 @@ pub(crate) fn joined_window_states_from_boot_channels(
                 .or_else(|| entry.get("channel"))
                 .and_then(Value::as_str)
                 .filter(|channel| {
-                    !channel.is_empty() && !cordiale_core::slash::is_prefix_only_channel(channel)
+                    !channel.is_empty() && !is_incomplete_channel_on(isupport, network, channel)
                 })
             else {
                 continue;

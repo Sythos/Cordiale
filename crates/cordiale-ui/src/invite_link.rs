@@ -29,8 +29,12 @@
 //! request goes to the server of the profile, and a link for another server
 //! is refused before any request is made.
 
+use std::collections::HashMap;
+
+use cordiale_core::isupport::IsupportState;
 use cordiale_core::rest::MeResponse;
 
+use crate::channels::network_chantypes;
 use crate::reconnect_join::needs_reconnect;
 
 /// The network and the channel a link points at.
@@ -152,9 +156,9 @@ fn valid_network(slug: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn valid_channel(name: &str) -> bool {
+fn valid_channel(name: &str, chantypes: &[String]) -> bool {
     cordiale_core::slash::is_channel(name)
-        && !cordiale_core::slash::is_prefix_only_channel(name)
+        && !cordiale_core::slash::is_incomplete_channel(name, chantypes)
         && name.len() <= MAX_CHANNEL_LEN
         && !name
             .chars()
@@ -162,8 +166,13 @@ fn valid_channel(name: &str) -> bool {
 }
 
 /// Reads one invite link. `server_base_url` is the server of the signed-in
-/// profile: the link must name the same scheme, host and port.
-pub(crate) fn parse_invite(link: &str, server_base_url: &str) -> Result<InviteTarget, InviteError> {
+/// profile: the link must name the same scheme, host and port. `isupport`
+/// gives the CHANTYPES value of the network of the link, when known.
+pub(crate) fn parse_invite(
+    link: &str,
+    server_base_url: &str,
+    isupport: &HashMap<String, IsupportState>,
+) -> Result<InviteTarget, InviteError> {
     let link = link.trim();
     let link_origin = origin(link).ok_or(InviteError::Invalid)?;
     let query_start = link.find('?').ok_or(InviteError::Invalid)?;
@@ -182,7 +191,8 @@ pub(crate) fn parse_invite(link: &str, server_base_url: &str) -> Result<InviteTa
         return Err(InviteError::Invalid);
     }
     let (network, channel) = value.split_once('/').ok_or(InviteError::Invalid)?;
-    if !valid_network(network) || !valid_channel(channel) || channel.contains('/') {
+    let chantypes = network_chantypes(isupport, network);
+    if !valid_network(network) || !valid_channel(channel, chantypes) || channel.contains('/') {
         return Err(InviteError::Invalid);
     }
     if origin(server_base_url).as_ref() != Some(&link_origin) {
@@ -323,11 +333,29 @@ mod tests {
     const SERVER: &str = "https://chat.example.org";
 
     fn ok(link: &str) -> InviteTarget {
-        parse_invite(link, SERVER).expect("valid link")
+        parse_invite(link, SERVER, &HashMap::new()).expect("valid link")
     }
 
     fn err(link: &str) -> InviteError {
-        parse_invite(link, SERVER).expect_err("invalid link")
+        parse_invite(link, SERVER, &HashMap::new()).expect_err("invalid link")
+    }
+
+    #[test]
+    fn follows_the_chantypes_of_the_network_for_a_bare_prefix() {
+        let hash = "https://chat.example.org/?go=libera/%23";
+        let amp = "https://chat.example.org/?go=libera/%26";
+        assert_eq!(ok(hash).channel, "#");
+        assert_eq!(ok(amp).channel, "&");
+
+        let isupport = HashMap::from([(
+            "libera".to_string(),
+            crate::tests::isupport_with_chantypes(&["#"]),
+        )]);
+        assert!(parse_invite(hash, SERVER, &isupport).is_ok());
+        assert_eq!(
+            parse_invite(amp, SERVER, &isupport),
+            Err(InviteError::Invalid)
+        );
     }
 
     #[test]
@@ -345,6 +373,7 @@ mod tests {
         let local = parse_invite(
             "http://127.0.0.1:4000/?go=net/%23a",
             "http://127.0.0.1:4000/api",
+            &HashMap::new(),
         )
         .expect("local");
         assert_eq!(local.channel, "#a");
@@ -367,7 +396,8 @@ mod tests {
             "https://chat.example.org/?go=libera",
             "https://chat.example.org/?go=libera/",
             "https://chat.example.org/?go=libera/chan",
-            "https://chat.example.org/?go=libera/%23",
+            "https://chat.example.org/?go=libera/%21",
+            "https://chat.example.org/?go=libera/%2B",
             "https://chat.example.org/?go=libera/#a",
             "https://chat.example.org/?go=/%23a",
             "https://chat.example.org/?go=bad%20net/%23a",
@@ -415,8 +445,9 @@ mod tests {
         ] {
             assert_eq!(err(link), InviteError::WrongServer, "{link}");
         }
+        let link = "https://chat.example.org/?go=libera/%23a";
         assert_eq!(
-            parse_invite("https://chat.example.org/?go=libera/%23a", "not a url"),
+            parse_invite(link, "not a url", &HashMap::new()),
             Err(InviteError::WrongServer)
         );
     }
