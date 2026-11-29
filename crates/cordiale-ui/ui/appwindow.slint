@@ -3760,6 +3760,16 @@ export component AppWindow inherits Window {
             return @tr("The server did not send the host of {} in time. Nobody was banned or kicked. Try again.", status-command-hint);
         } else if status-kind == "kickban-lookup-disconnected" {
             return @tr("No connection to get the host of {}. Nobody was banned or kicked. Try again after the reconnection.", status-command-hint);
+        } else if status-kind == "command-accepted" {
+            return @tr("The server accepted {}.", status-command-hint);
+        } else if status-kind == "command-no-reply" {
+            return @tr("No reply from the server for {} in time. The command can still have an effect. Cordiale does not send it again.", status-command-hint);
+        } else if status-kind == "command-not-connected" {
+            return @tr("No connection for {}. The command was not sent. Try again after the reconnection.", status-command-hint);
+        } else if status-kind == "command-send-failed" {
+            return @tr("Sending {} failed. Cordiale does not send it again.", status-command-hint);
+        } else if status-kind == "command-connection-lost" {
+            return @tr("The connection closed before the reply for {}. The command can still have an effect. Cordiale does not send it again.", status-command-hint);
         } else if status-kind == "command-topic" {
             return @tr("Topic of {}", status-command-hint);
         } else if status-kind == "command-no-topic" {

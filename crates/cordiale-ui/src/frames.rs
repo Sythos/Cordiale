@@ -44,13 +44,12 @@ pub(crate) fn kickban_mask_failed(ui: &slint::Weak<AppWindow>, nick: &str) {
     });
 }
 
-/// Reports host lookups that ended without a reply: nobody is banned or
-/// kicked. The message replaces a connection status, so the reconnect
-/// countdown keeps its own copy of that status.
-pub(crate) fn kickban_lookup_failed(
+/// Shows a command or host lookup outcome. The message replaces a connection
+/// status, so the reconnect countdown keeps its own copy of that status.
+pub(crate) fn show_status_over_connection(
     ui: &slint::Weak<AppWindow>,
     kind: &'static str,
-    nicks: String,
+    hint: String,
 ) {
     let _ = ui.upgrade_in_event_loop(move |ui| {
         let current = ui.get_status_kind();
@@ -59,7 +58,7 @@ pub(crate) fn kickban_lookup_failed(
         } else if current == "signed-in" {
             ui.set_connection_status_kind("".into());
         }
-        ui.set_status_command_hint(nicks.into());
+        ui.set_status_command_hint(hint.into());
         ui.set_status_kind(kind.into());
     });
 }
@@ -138,7 +137,7 @@ pub(crate) fn expire_kickban_lookups(
 ) {
     let nicks = expire_lookups(state, |pending| pending.deadline <= now);
     if !nicks.is_empty() {
-        kickban_lookup_failed(ui, "kickban-lookup-timeout", nicks.join(", "));
+        show_status_over_connection(ui, "kickban-lookup-timeout", nicks.join(", "));
     }
 }
 
@@ -149,7 +148,7 @@ pub(crate) fn drop_kickban_lookups(state: &mut WorkerState, ui: &slint::Weak<App
     if !nicks.is_empty() {
         state.panels.dropped_kickbans.extend(nicks);
         let nicks = state.panels.dropped_kickbans.join(", ");
-        kickban_lookup_failed(ui, "kickban-lookup-disconnected", nicks);
+        show_status_over_connection(ui, "kickban-lookup-disconnected", nicks);
     }
 }
 
@@ -159,12 +158,14 @@ pub(crate) fn report_dropped_kickban_lookups(state: &mut WorkerState, ui: &slint
     state.conn.socket_down = false;
     let nicks = std::mem::take(&mut state.panels.dropped_kickbans);
     if !nicks.is_empty() {
-        kickban_lookup_failed(ui, "kickban-lookup-disconnected", nicks.join(", "));
+        show_status_over_connection(ui, "kickban-lookup-disconnected", nicks.join(", "));
     }
 }
 
-/// The session ended or a new one starts: no lookup of the old one stays.
+/// The session ended or a new one starts: no lookup of the old one stays,
+/// and no command that waits for a reply.
 pub(crate) fn forget_kickban_lookups(state: &mut WorkerState) {
+    state.conn.command_requests.forget();
     state.conn.socket_down = false;
     state.panels.pending_kickbans.clear();
     state.panels.expired_kickbans.clear();
@@ -429,9 +430,8 @@ async fn handle_query_join_reply(
 /// silently, per `docs/CLIENT_PROTOCOL.md`'s policy on unrecognized kinds
 /// (§4).
 /// The error token of a refused command: a `phx_reply` with status
-/// `error` on the user topic that isn't the reply to its join. Commands are
-/// fire-and-forget pushes, so this is how a rejected `/recover`, `/kick`,
-/// `/mode` and the like gets noticed at all.
+/// `error` on the user topic that isn't the reply to its join. This is how
+/// the refusal of a `/kick`, a `/mode` or a fire-and-forget push shows.
 pub(crate) fn command_error_reason(
     frame: &cordiale_core::phoenix::PhoenixMessage,
     identifier: &str,
@@ -502,7 +502,7 @@ pub(crate) async fn handle_frame(
         let pending = match lookup {
             KickBanReply::Live(pending) => Some(pending),
             KickBanReply::TimedOut(pending) => {
-                kickban_lookup_failed(ui, "kickban-lookup-timeout", pending.nick);
+                show_status_over_connection(ui, "kickban-lookup-timeout", pending.nick);
                 return;
             }
             KickBanReply::Late => return,
@@ -521,6 +521,32 @@ pub(crate) async fn handle_frame(
                 finish_kickban(state, ui, pending, &frame.payload);
             }
             return;
+        }
+        let command = match frame.message_ref.as_deref() {
+            Some(message_ref) => state
+                .conn
+                .command_requests
+                .take_reply(message_ref, std::time::Instant::now()),
+            None => CommandReply::Unrelated,
+        };
+        match command {
+            // A refusal goes on to the message below.
+            CommandReply::Live(pending) if status == Some("ok") => {
+                if let Some((kind, label)) = pending.accepted_status() {
+                    show_status_over_connection(ui, kind, label);
+                }
+                return;
+            }
+            CommandReply::TimedOut(pending) => {
+                show_status_over_connection(
+                    ui,
+                    CommandOutcome::NoReply.status_kind(),
+                    pending.label(),
+                );
+                return;
+            }
+            CommandReply::Late => return,
+            CommandReply::Live(_) | CommandReply::Unrelated => {}
         }
         if let Some(reason) = state
             .conn
