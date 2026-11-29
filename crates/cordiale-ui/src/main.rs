@@ -32,6 +32,7 @@ mod ceremony;
 #[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
 mod ceremony_ctap;
 mod channels;
+mod command_replies;
 mod command_usage;
 mod dates;
 mod debug_info;
@@ -120,7 +121,7 @@ use cordiale_core::rest::{
     LoginRequest, MeResponse, SendMessageRequest,
 };
 use cordiale_core::rest::{PasskeyMode, PasskeyOptions, PasskeyRequestOptions};
-use cordiale_core::session::{spawn_session, SessionEvent, SessionHandle};
+use cordiale_core::session::{spawn_session, CommandFailure, SessionEvent, SessionHandle};
 use cordiale_core::share;
 use cordiale_core::slash::AliasError;
 use cordiale_core::theme::{font_family_for, ThemePalette, BUILTIN_THEMES};
@@ -132,6 +133,7 @@ use cordiale_core::wire_event::ClientEventKind;
 
 use admin_handlers::*;
 use channels::*;
+use command_replies::*;
 use e2e_runtime::*;
 use frames::*;
 use history::*;
@@ -1630,6 +1632,8 @@ struct SessionState {
     session: Option<SessionHandle>,
     /// The session lost its socket and has not joined again yet.
     socket_down: bool,
+    /// The user-topic commands that wait for a reply.
+    command_requests: CommandRequests,
     joined_topics: std::collections::HashSet<String>,
     /// The server's `protocol_version`, from `/api/config` at sign-in and
     /// again from the user-topic join reply. `None` until known; see
@@ -1877,6 +1881,7 @@ impl WorkerState {
                 login_identifier: None,
                 session: None,
                 socket_down: false,
+                command_requests: CommandRequests::default(),
                 joined_topics: std::collections::HashSet::new(),
                 server_protocol_version: None,
                 chat_rebuild_tx: None,
@@ -2055,6 +2060,15 @@ async fn run_worker(
                 None => std::future::pending().await,
             }
         };
+        // Last, so a command outcome is the newest status of the event.
+        report_command_notices(&mut state, &ui);
+        let command_due = state.conn.command_requests.next_deadline();
+        let command_timeout = async move {
+            match command_due {
+                Some(due) => tokio::time::sleep_until(due.into()).await,
+                None => std::future::pending().await,
+            }
+        };
         let lookup_due = frames::next_kickban_deadline(&state);
         let next_lookup_deadline = async move {
             match lookup_due {
@@ -2074,6 +2088,9 @@ async fn run_worker(
         tokio::select! {
             () = watchlist_timeout => {
                 expire_watchlist_requests(&mut state, &ui, std::time::Instant::now());
+            }
+            () = command_timeout => {
+                state.conn.command_requests.expire(std::time::Instant::now());
             }
             _ = next_lookup_deadline => {
                 frames::expire_kickban_lookups(&mut state, &ui, std::time::Instant::now());
@@ -3140,6 +3157,7 @@ async fn run_worker(
                         });
                         report_lost_watchlist_requests(&mut state, &ui);
                         frames::report_dropped_kickban_lookups(&mut state, &ui);
+                        state.conn.command_requests.report_lost_again();
                         request_watch_patterns(&mut state, &ui);
                         // Send again the read cursors that the server did not
                         // confirm before the socket dropped.
@@ -3195,6 +3213,7 @@ async fn run_worker(
                             ui.set_current_query_ready(false);
                         });
                         frames::drop_kickban_lookups(&mut state, &ui);
+                        state.conn.command_requests.lose_connection();
                     }
                     Some(SessionEvent::Reconnecting { reason, retry_in }) => {
                         persistence::log_line(&format!(
@@ -3218,6 +3237,10 @@ async fn run_worker(
                             ui.set_current_query_ready(false);
                         });
                         frames::drop_kickban_lookups(&mut state, &ui);
+                        state.conn.command_requests.lose_connection();
+                    }
+                    Some(SessionEvent::CommandFailed { message_ref, failure }) => {
+                        state.conn.command_requests.fail(&message_ref, failure);
                     }
                     Some(SessionEvent::JoinRefused { reason }) => {
                         // Stopped for good: retrying the same topics can't work.
@@ -8066,46 +8089,37 @@ fn send_user_network_verb(state: &WorkerState, network: &str, verb: &str) {
 /// Pushes `verb` on the user topic with `payload` plus the network's integer
 /// `network_id`. `payload` must be a JSON object.
 fn send_user_verb(state: &WorkerState, network: &str, verb: &str, mut payload: Value) {
-    let (Some(session), Some(identifier)) = (&state.conn.session, &state.conn.identifier) else {
-        return;
-    };
     // Grappa hard-rejects a non-integer `network_id` (`is_integer/1`
     // guard server-side, no slug fallback) — see
-    // `docs/protocol-notes.md` §4ter. Silently do nothing rather than
-    // send a request guaranteed to be rejected if the id isn't known.
+    // `docs/protocol-notes.md` §4ter. Without a known id, send nothing and
+    // report the command as not sent.
     let Some(&network_id) = state.networks.network_ids.get(network) else {
+        if needs_reply(verb) {
+            state
+                .conn
+                .command_requests
+                .unsent(network, verb, CommandFailure::NotConnected);
+        }
         return;
     };
     let Value::Object(fields) = &mut payload else {
         return;
     };
     fields.insert("network_id".to_string(), Value::from(network_id));
-    let topic = format!("grappa:user:{identifier}");
-    session.send_command(topic, verb, payload);
+    push_command(state, network, verb, payload);
 }
 
-/// Shared setup for every `MemberContextMenu` action below: the session,
-/// the user topic to send on (every one of these actions is a push on
+/// The network slug and name of the open channel, for every
+/// `MemberContextMenu` action below. `None` in a DM, or with no open window:
+/// the callers do nothing then. Each action is a push on
 /// `grappa:user:{user}`, never the channel topic — confirmed against
-/// Cicchetto's own `lib/socket.ts`/`UserContextMenu.tsx`, not guessed),
-/// the currently-open channel's Grappa `network_id`, and its slug. `None`
-/// whenever any piece is missing (no session, no channel open, or the
-/// network's id hasn't been resolved yet) — every caller just does
-/// nothing in that case, same as `handle_request_links` already does.
-fn user_topic_channel_network(state: &WorkerState) -> Option<(&SessionHandle, String, i64, &str)> {
+/// Cicchetto's own `lib/socket.ts`/`UserContextMenu.tsx`, not guessed.
+fn open_member_channel(state: &WorkerState) -> Option<(&str, &str)> {
     if state.windows.current_query {
         return None;
     }
-    let session = state.conn.session.as_ref()?;
-    let identifier = state.conn.identifier.as_ref()?;
     let (network, channel) = state.windows.current_channel.as_ref()?;
-    let network_id = *state.networks.network_ids.get(network)?;
-    Some((
-        session,
-        format!("grappa:user:{identifier}"),
-        network_id,
-        channel.as_str(),
-    ))
+    Some((network.as_str(), channel.as_str()))
 }
 
 /// Op/Deop/Voice/Devoice — `verb` is one of those four, sent verbatim as
@@ -8115,13 +8129,14 @@ fn user_topic_channel_network(state: &WorkerState) -> Option<(&SessionHandle, St
 /// `pushUserChannelVerb` helper: `nicks` is an array even for a single
 /// target.
 fn send_member_mode_action(state: &WorkerState, verb: &str, nick: &str) {
-    let Some((session, topic, network_id, channel)) = user_topic_channel_network(state) else {
+    let Some((network, channel)) = open_member_channel(state) else {
         return;
     };
-    session.send_command(
-        topic,
+    send_user_verb(
+        state,
+        network,
         verb,
-        serde_json::json!({ "network_id": network_id, "channel": channel, "nicks": [nick] }),
+        serde_json::json!({ "channel": channel, "nicks": [nick] }),
     );
 }
 
@@ -8129,18 +8144,14 @@ fn send_member_mode_action(state: &WorkerState, verb: &str, nick: &str) {
 /// one either (`pushChannelKick(networkId, channel, nick, reason)` is
 /// called with an empty string from that same menu).
 fn send_member_kick(state: &WorkerState, nick: &str) {
-    let Some((session, topic, network_id, channel)) = user_topic_channel_network(state) else {
+    let Some((network, channel)) = open_member_channel(state) else {
         return;
     };
-    session.send_command(
-        topic,
+    send_user_verb(
+        state,
+        network,
         "kick",
-        serde_json::json!({
-            "network_id": network_id,
-            "channel": channel,
-            "nick": nick,
-            "reason": "",
-        }),
+        serde_json::json!({ "channel": channel, "nick": nick, "reason": "" }),
     );
 }
 
@@ -8153,13 +8164,10 @@ fn start_member_host_ban(
     nick: String,
     kick_reason: Option<String>,
 ) {
-    let Some((_, _, _, channel)) = user_topic_channel_network(state) else {
+    let Some((network, channel)) = open_member_channel(state) else {
         return;
     };
-    let channel = channel.to_string();
-    let Some((network, _)) = state.windows.current_channel.clone() else {
-        return;
-    };
+    let (network, channel) = (network.to_string(), channel.to_string());
     if kick_reason.is_some() && !frames::is_channel_member(state, &network, &channel, &nick) {
         return;
     }
@@ -8172,14 +8180,15 @@ fn start_member_host_ban(
 /// "Ban nick": always the fixed `{nick}!*@*` mask, whatever the default
 /// ban type ends up being.
 fn send_member_ban(state: &WorkerState, nick: &str) {
-    let Some((session, topic, network_id, channel)) = user_topic_channel_network(state) else {
+    let Some((network, channel)) = open_member_channel(state) else {
         return;
     };
     let mask = frames::ban_nick_mask(nick);
-    session.send_command(
-        topic,
+    send_user_verb(
+        state,
+        network,
         "ban",
-        serde_json::json!({ "network_id": network_id, "channel": channel, "mask": mask }),
+        serde_json::json!({ "channel": channel, "mask": mask }),
     );
 }
 

@@ -32,8 +32,8 @@ pub(crate) fn peel_statusmsg_target(
 
 /// Runs a compose-line slash command (see `cordiale_core::slash`) against
 /// the open window's network. REST calls report failure in the status bar;
-/// WS verbs are fire-and-forget like the member context menu's, their
-/// outcome arriving as server pushes. `label` is the command as typed.
+/// WS verbs go through `push_command`, which tracks the reply of each one that
+/// is owed a reply. `label` is the command as typed.
 pub(crate) async fn run_slash_command(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
@@ -251,7 +251,7 @@ pub(crate) async fn run_slash_command(
                 }
                 None => serde_json::json!({ "action": "unset", "network": network }),
             };
-            send_user_topic_verb(state, "away", payload);
+            push_command(state, &network, "away", payload);
             Ok(())
         }
         SlashCommand::Ctcp { target, verb, args } if verb == "ACTION" => {
@@ -710,7 +710,7 @@ pub(crate) fn start_kickban(
     }
     // The session would hold the lookup and send it after the reconnect.
     if state.conn.socket_down {
-        kickban_lookup_failed(ui, "kickban-lookup-disconnected", pending.nick);
+        show_status_over_connection(ui, "kickban-lookup-disconnected", pending.nick);
         return;
     }
     let (Some(session), Some(identifier), Some(&network_id)) = (
@@ -740,13 +740,6 @@ async fn post_message(
         .send_message(token, network, target, &request)
         .await
         .map(|_| ())
-}
-
-/// Pushes `verb` on the user topic with `payload` as is (no `network_id`).
-fn send_user_topic_verb(state: &WorkerState, verb: &str, payload: Value) {
-    if let (Some(session), Some(identifier)) = (&state.conn.session, &state.conn.identifier) {
-        session.send_command(format!("grappa:user:{identifier}"), verb, payload);
-    }
 }
 
 pub(crate) fn radio_now_playing() -> RadioNowPlaying {

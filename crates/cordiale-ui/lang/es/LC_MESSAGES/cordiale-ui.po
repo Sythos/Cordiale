@@ -1441,6 +1441,26 @@ msgid "The server refused that command ({})."
 msgstr "El servidor rechazó ese comando ({})."
 
 msgctxt "AppWindow"
+msgid "The server accepted {}."
+msgstr "El servidor aceptó {}."
+
+msgctxt "AppWindow"
+msgid "No reply from the server for {} in time. The command can still have an effect. Cordiale does not send it again."
+msgstr "El servidor no respondió a tiempo a {}. El comando aún puede tener efecto. Cordiale no lo envía de nuevo."
+
+msgctxt "AppWindow"
+msgid "No connection for {}. The command was not sent. Try again after the reconnection."
+msgstr "No hay conexión para {}. El comando no se envió. Inténtalo de nuevo tras la reconexión."
+
+msgctxt "AppWindow"
+msgid "Sending {} failed. Cordiale does not send it again."
+msgstr "No se pudo enviar {}. Cordiale no lo envía de nuevo."
+
+msgctxt "AppWindow"
+msgid "The connection closed before the reply for {}. The command can still have an effect. Cordiale does not send it again."
+msgstr "La conexión se cerró antes de la respuesta a {}. El comando aún puede tener efecto. Cordiale no lo envía de nuevo."
+
+msgctxt "AppWindow"
 msgid "The server did not answer the watchlist request. The list can be out of date."
 msgstr "El servidor no respondió a la petición sobre la lista de seguimiento. Puede que la lista no esté actualizada."
 

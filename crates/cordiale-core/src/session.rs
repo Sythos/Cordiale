@@ -148,6 +148,16 @@ pub enum SessionCommand {
         /// the session's own counter.
         message_ref: Option<String>,
     },
+    /// A command that is owed a reply. It goes out on the connection it was
+    /// made for, or not at all: `SessionEvent::CommandFailed` tells why.
+    Request {
+        topic: String,
+        event: String,
+        payload: serde_json::Value,
+        message_ref: String,
+        /// The number of the connection that was up when it was made.
+        connection: u64,
+    },
     /// The window went to (or left) the foreground. Reported to Grappa on the
     /// user topic, and repeated while it stays in the foreground.
     SetForeground(bool),
@@ -158,6 +168,18 @@ pub enum SessionCommand {
         flushed: oneshot::Sender<()>,
     },
     Shutdown,
+}
+
+/// Why a command that is owed a reply did not go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandFailure {
+    /// No connection has the user topic joined, or the connection that the
+    /// command was made for is gone.
+    NotConnected,
+    /// The session has not joined the topic of the command.
+    NotJoined,
+    /// The socket did not take the frame.
+    SendFailed,
 }
 
 /// A topic the session currently has joined, and the `join_ref` the
@@ -183,6 +205,12 @@ pub enum SessionEvent {
     /// caller matches on `frame.event`/`frame.topic`, ignoring what it
     /// doesn't recognize (see `docs/protocol-notes.md` §3).
     Frame(PhoenixMessage),
+    /// The command that `send_request` gave this ref did not go out. The
+    /// session does not send it again.
+    CommandFailed {
+        message_ref: String,
+        failure: CommandFailure,
+    },
     /// `reason` is a `Debug`-formatted underlying error where one exists
     /// (a closed/errored socket) — empty for a clean close. Never shown
     /// to the user directly, only logged, so it doesn't need to be
@@ -234,6 +262,8 @@ pub struct SessionHandle {
     /// Source of caller-visible refs for `send_tracked_command`; prefixed so
     /// they never collide with the session's numeric refs.
     tracked_refs: Arc<AtomicU64>,
+    /// The number of the connection with a joined user topic, or zero.
+    live_connection: Arc<AtomicU64>,
 }
 
 impl SessionHandle {
@@ -284,6 +314,32 @@ impl SessionHandle {
             message_ref: Some(message_ref.clone()),
         });
         message_ref
+    }
+
+    /// Like `send_tracked_command`, for a command that must not go out late.
+    /// Without a connection it fails at once. A command that cannot go out
+    /// afterwards gives `SessionEvent::CommandFailed`.
+    pub fn send_request(
+        &self,
+        topic: impl Into<String>,
+        event: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> Result<String, CommandFailure> {
+        let connection = self.live_connection.load(Ordering::SeqCst);
+        if connection == 0 {
+            return Err(CommandFailure::NotConnected);
+        }
+        let message_ref = tracked_ref(&self.tracked_refs);
+        self.commands
+            .send(SessionCommand::Request {
+                topic: topic.into(),
+                event: event.into(),
+                payload,
+                message_ref: message_ref.clone(),
+                connection,
+            })
+            .map_err(|_| CommandFailure::NotConnected)?;
+        Ok(message_ref)
     }
 
     /// Reports whether the window is in the foreground. Grappa starts every
@@ -388,10 +444,15 @@ fn spawn_session_timed(
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let live_connection = Arc::new(AtomicU64::new(0));
+
     tokio::spawn(run_session(
-        ws_url,
-        token,
-        user,
+        Endpoint {
+            ws_url,
+            token,
+            user,
+        },
+        live_connection.clone(),
         command_rx,
         event_tx,
         shutdown_rx,
@@ -403,6 +464,7 @@ fn spawn_session_timed(
             commands: command_tx,
             shutdown: shutdown_tx,
             tracked_refs: Arc::new(AtomicU64::new(0)),
+            live_connection,
         },
         event_rx,
     )
@@ -659,15 +721,28 @@ fn client_closing_message(
     }
 }
 
-async fn run_session(
+/// Where a session connects, and as whom.
+struct Endpoint {
     ws_url: String,
     token: String,
     user: String,
+}
+
+async fn run_session(
+    endpoint: Endpoint,
+    // Shared with the handle: the number of the connection with a joined
+    // user topic, or zero while there is none.
+    live_connection: Arc<AtomicU64>,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
     events: mpsc::UnboundedSender<SessionEvent>,
     mut shutdown: watch::Receiver<bool>,
     timing: HeartbeatTiming,
 ) {
+    let Endpoint {
+        ws_url,
+        token,
+        user,
+    } = endpoint;
     let user_topic = format!("grappa:user:{user}");
     // Every joined topic, including the user topic itself, keyed to the
     // `join_ref` the server assigned it — required on any subsequent
@@ -682,12 +757,15 @@ async fn run_session(
     let mut backoff = Backoff::default();
     // Topics that got a `phx_error` and wait for a new join.
     let mut rejoins = RejoinBook::default();
+    // The number of the current connection.
+    let mut connection: u64 = 0;
 
     'reconnect: loop {
         if *shutdown.borrow() {
             return;
         }
         presence.topic_lost();
+        connection += 1;
         // A new connection joins every topic anyway: hand the waiting ones
         // back to the set it rejoins.
         for (topic, topic_presence) in rejoins.drain() {
@@ -803,6 +881,7 @@ async fn run_session(
                     if let Err(err) = socket.send(&heartbeat_msg).await {
                         let retry_in =
                             backoff.next_delay(uptime(joined_at), None, random_unit());
+                        live_connection.store(0, Ordering::SeqCst);
                         let _ = events.send(SessionEvent::Disconnected {
                             reason: format!("heartbeat send failed: {err}"),
                             retry_in,
@@ -824,6 +903,7 @@ async fn run_session(
                     }
                 } => {
                     let retry_in = backoff.next_delay(uptime(joined_at), None, random_unit());
+                    live_connection.store(0, Ordering::SeqCst);
                     let _ = events.send(SessionEvent::Disconnected {
                         reason: "heartbeat reply missing".to_string(),
                         retry_in,
@@ -930,6 +1010,38 @@ async fn run_session(
                                 let _ = socket.send(&message).await;
                             }
                         }
+                        Some(SessionCommand::Request {
+                            topic,
+                            event,
+                            payload,
+                            message_ref,
+                            connection: made_for,
+                        }) => {
+                            let failure = if made_for != connection {
+                                Some(CommandFailure::NotConnected)
+                            } else if let Some(joined) = joined_topics.get(&topic) {
+                                let message = PhoenixMessage {
+                                    join_ref: Some(joined.join_ref.clone()),
+                                    message_ref: Some(message_ref.clone()),
+                                    topic,
+                                    event,
+                                    payload,
+                                };
+                                socket
+                                    .send(&message)
+                                    .await
+                                    .err()
+                                    .map(|_| CommandFailure::SendFailed)
+                            } else {
+                                Some(CommandFailure::NotJoined)
+                            };
+                            if let Some(failure) = failure {
+                                let _ = events.send(SessionEvent::CommandFailed {
+                                    message_ref,
+                                    failure,
+                                });
+                            }
+                        }
                     }
                 }
 
@@ -986,6 +1098,7 @@ async fn run_session(
                             match user_join_outcome(&message, &user_topic, &user_join_ref) {
                                 Some(Ok(protocol_version)) => {
                                     joined_at = Some(Instant::now());
+                                    live_connection.store(connection, Ordering::SeqCst);
                                     let _ = events.send(SessionEvent::Connected { protocol_version });
                                     let visible = presence.topic_joined();
                                     let report = visibility_message(
@@ -1003,6 +1116,7 @@ async fn run_session(
                                 Some(Err(reason)) => {
                                     let retry_in =
                                         backoff.next_delay(uptime(joined_at), None, random_unit());
+                                    live_connection.store(0, Ordering::SeqCst);
                                     let _ = events.send(SessionEvent::Reconnecting {
                                         reason: format!("user topic join rejected: {reason}"),
                                         retry_in,
@@ -1019,6 +1133,7 @@ async fn run_session(
                         Ok(None) => {
                             let retry_in =
                                 backoff.next_delay(uptime(joined_at), None, random_unit());
+                            live_connection.store(0, Ordering::SeqCst);
                             let _ = events.send(SessionEvent::Disconnected {
                                 reason: "socket closed".to_string(),
                                 retry_in,
@@ -1031,6 +1146,7 @@ async fn run_session(
                         Err(err) => {
                             let retry_in =
                                 backoff.next_delay(uptime(joined_at), None, random_unit());
+                            live_connection.store(0, Ordering::SeqCst);
                             let _ = events.send(SessionEvent::Disconnected {
                                 reason: format!("read failed: {err}"),
                                 retry_in,
@@ -1720,6 +1836,136 @@ mod tests {
             }
         }
         assert_eq!(net_joins, 1);
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_on_a_topic_that_is_not_joined_fails_at_once() {
+        let (url, _joins, server) = mock_session_server("phx_close", &[]).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+        // No connection is up yet.
+        assert_eq!(
+            handle.send_request("grappa:user:bob", "raw", serde_json::json!({})),
+            Err(CommandFailure::NotConnected)
+        );
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+
+        let sent = handle
+            .send_request("missing", "raw", serde_json::json!({}))
+            .expect("the session is connected");
+        match next_non_frame(&mut events).await {
+            SessionEvent::CommandFailed {
+                message_ref,
+                failure,
+            } => {
+                assert_eq!(message_ref, sent);
+                assert_eq!(failure, CommandFailure::NotJoined);
+            }
+            other => panic!("expected a failed command: {other:?}"),
+        }
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    /// A mock Grappa that acknowledges every join and closes the socket when
+    /// it gets a `raw` command. It reports the connection number of each
+    /// `raw` command.
+    async fn mock_dropping_server() -> (
+        String,
+        mpsc::UnboundedReceiver<u32>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://{}/socket/websocket",
+            listener.local_addr().expect("address")
+        );
+        let (requests_tx, requests_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut number = 0;
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                number += 1;
+                #[allow(clippy::result_large_err)]
+                let select_phoenix = |_request: &Request,
+                                      mut response: Response|
+                 -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+                let mut socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                    .await
+                    .expect("handshake");
+                let requests_tx = requests_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let frame = PhoenixMessage::from_json(text.as_str()).expect("frame");
+                        if frame.event == "raw" {
+                            let _ = requests_tx.send(number);
+                            return;
+                        }
+                        if frame.event != "phx_join" {
+                            continue;
+                        }
+                        let reply = PhoenixMessage {
+                            join_ref: frame.join_ref.clone(),
+                            message_ref: frame.message_ref.clone(),
+                            topic: frame.topic.clone(),
+                            event: "phx_reply".to_string(),
+                            payload: serde_json::json!({"status": "ok", "response": {}}),
+                        };
+                        let _ = socket
+                            .send(Message::from(reply.to_json().expect("json")))
+                            .await;
+                    }
+                });
+            }
+        });
+        (url, requests_rx, server)
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_out_once_also_across_a_reconnect() {
+        let (url, mut requests, server) = mock_dropping_server().await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+        let send = || handle.send_request("grappa:user:bob", "raw", serde_json::json!({}));
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+
+        // The server closes the socket when it gets the command.
+        send().expect("the session is connected");
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Disconnected { .. }
+        ));
+        // While the link is down, a new command fails at once.
+        assert_eq!(send(), Err(CommandFailure::NotConnected));
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(requests.try_recv(), Ok(1));
+        assert!(requests.try_recv().is_err());
 
         handle.shutdown();
         server.abort();

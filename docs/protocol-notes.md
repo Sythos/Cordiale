@@ -2270,3 +2270,21 @@ Refusals of `POST /session/networks` and the message of the invite and of the Ho
 - **Why Cordiale declares 68:** it handles the new refusal, and tests cover it. The minimum stays 1, because
   Cordiale needs no new field from the server.
 - **Not verified:** no live Grappa 68 server was available. The tests use a simulated server.
+
+## Command replies and deadline (issue 991)
+
+- **Checked source (2026-11-29):** `channels/grappa_channel.ex` at Grappa tag `v1.7.0`. Grappa issue 2738 and the
+  open Grappa pull request 2752, which is not merged.
+- **Server contract:** each command of the user topic gets a reply, `ok` or `error`. Only `client_closing` gets
+  no reply. An unknown event gets `error`.
+- **Client contract:** Cicchetto waits 20 s for a reply (`REPLY_DEADLINE_MS`). This value can change before the
+  merge of pull request 2752.
+- **Fire-and-forget:** `banlist`, `client_closing`, `open_query_window` and `close_query_window`. Cordiale does
+  not wait for their reply. The `visibility` report of the session also has no deadline.
+- **Other commands:** `command_replies.rs` tracks each one for 20 s. The `watchlist` request and the
+  `resolve_userhost` lookup keep their own deadlines.
+- **Sent once:** `SessionHandle::send_request` fails without a joined user topic. The session does not send a
+  command on a later connection.
+- **Status:** an `ok` reply shows that the server accepted the command. A command with its own view, such as
+  `whois` or `links`, adds no message. A reply after the deadline changes nothing.
+- **Not verified:** no live Grappa server was available. The tests use a simulated server.
