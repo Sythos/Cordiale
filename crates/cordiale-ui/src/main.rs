@@ -42,6 +42,7 @@ mod e2e_view;
 mod emoji_picker;
 mod frames;
 mod history;
+mod history_requests;
 mod home;
 mod input_history;
 mod invite_link;
@@ -137,6 +138,7 @@ use command_replies::*;
 use e2e_runtime::*;
 use frames::*;
 use history::*;
+use history_requests::*;
 use mentions::*;
 use queries::*;
 use reconnect_join::{JoinOrigin, PendingReconnectJoin, ReconnectJoinOutcome};
@@ -1607,6 +1609,9 @@ struct TranscriptState {
     /// `?before=` cursors already fetched per window: the same page is
     /// never asked for twice.
     history_cursors_fetched: std::collections::HashSet<((String, String), i64)>,
+    /// History requests the server refused with HTTP 400, never sent again
+    /// by the same identity.
+    history_rejections: HistoryRejections,
     /// Query keys removed/renamed by a later full snapshot. Since Grappa
     /// shares the channel-shaped Phoenix topic for channels and queries,
     /// remember these identities so their late frames are ignored without
@@ -1909,6 +1914,7 @@ impl WorkerState {
                 query_full_history_required: std::collections::HashSet::new(),
                 history_start_reached: std::collections::HashSet::new(),
                 history_cursors_fetched: std::collections::HashSet::new(),
+                history_rejections: HistoryRejections::default(),
                 stale_query_topics: std::collections::HashSet::new(),
                 query_history_sources: HashMap::new(),
                 query_peer_links: Vec::new(),
@@ -2973,6 +2979,7 @@ async fn run_worker(
                         frames::forget_kickban_lookups(&mut state);
                         // Close the sealed E2E files of this account.
                         state.e2e = E2eRuntime::default();
+                        state.transcript.history_rejections.clear();
                         let guest_logout_failed = if state.conn.guest_session {
                             if let (Some(client), Some(token), Some(identifier)) = (
                                 state.conn.client.as_ref(),
@@ -3548,6 +3555,10 @@ async fn finish_connect(
             state.transcript.stale_query_topics.clear();
             state.transcript.query_peer_links.clear();
             state.transcript.query_history_sources.clear();
+            // The new session loads its history afresh.
+            state.transcript.history_start_reached.clear();
+            state.transcript.history_cursors_fetched.clear();
+            state.transcript.history_rejections.clear();
             // The snapshots of the previous session do not apply here.
             state.windows.window_states =
                 joined_window_states_from_boot_channels(&outcome.boot.channels, &HashMap::new());

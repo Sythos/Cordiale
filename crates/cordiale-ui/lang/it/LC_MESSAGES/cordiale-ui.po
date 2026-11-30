@@ -2489,6 +2489,10 @@ msgid "Could not load the history."
 msgstr "Impossibile caricare la cronologia."
 
 msgctxt "AppWindow"
+msgid "The server refused the history request."
+msgstr "Il server ha rifiutato la richiesta della cronologia."
+
+msgctxt "AppWindow"
 msgid "Nick suffix while auto-away (e.g. |away)"
 msgstr "Suffisso del nick in assenza automatica (es. |away)"
 

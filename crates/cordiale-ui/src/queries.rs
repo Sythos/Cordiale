@@ -59,7 +59,7 @@ pub(crate) async fn handle_select_query(
     } else {
         (None, None)
     };
-    if fetch_query_history(state, &query, high_water, limit).await {
+    if fetch_query_history(state, ui, &query, high_water, limit).await {
         state
             .transcript
             .query_full_history_required
@@ -68,7 +68,7 @@ pub(crate) async fn handle_select_query(
         // The peer's newer-nick windows hold the rest of the conversation;
         // their rows merge into this view by message ID.
         for followed in followed_query_windows(state, &query) {
-            fetch_query_history(state, &followed, None, None).await;
+            fetch_query_history(state, ui, &followed, None, None).await;
         }
         show_query_window(state, ui, &query, &key);
         mark_active_window_read(state, ui);
@@ -271,6 +271,7 @@ pub(crate) fn show_query_window(
     let source_target = query.target_nick.clone();
     push_peer_away_banner(state, ui);
     push_shared_channels(state, ui, &query.network, &peer_nick);
+    let history_refused = query_history_refused(state, query);
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_current_channel_label(label.into());
@@ -294,7 +295,8 @@ pub(crate) fn show_query_window(
         ui.set_can_moderate_members(false);
         ui.set_history_start_reached(history_start);
         ui.set_history_loading(false);
-        ui.set_history_failed(false);
+        ui.set_history_refused(history_refused);
+        ui.set_history_failed(history_refused);
         let model = chat_lines_model(&lines, dark_theme);
         show_chat_lines(&ui, model);
         let empty_members = Rc::new(slint::VecModel::from(Vec::<MemberRow>::new()));
@@ -305,19 +307,19 @@ pub(crate) fn show_query_window(
 
 pub(crate) async fn fetch_query_history(
     state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
     query: &QueryWindow,
     after_id: Option<i64>,
     limit: Option<usize>,
 ) -> bool {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
+    let Some(history) = HistoryClient::of(state) else {
         return false;
     };
     let fetch_page = |after: Option<i64>| {
-        let client = client.clone();
-        let token = token.clone();
+        let history = history.clone();
         async move {
-            client
-                .fetch_messages(&token, &query.network, &query.target_nick, after, limit)
+            history
+                .page(&query.network, &query.target_nick, after, limit)
                 .await
                 .map_err(|error| {
                     persistence::log_line(&format!(
@@ -347,7 +349,21 @@ pub(crate) async fn fetch_query_history(
         note_history_source(state, query, rows);
         true
     };
-    fetch_history_pages(after_id, limit, fetch_page, accept_page).await
+    let complete = fetch_history_pages(after_id, limit, fetch_page, accept_page).await;
+    if !complete && history.has_refusal(&query.network, &query.target_nick) {
+        show_history_refusal_for(state, ui, &query_view_key(state, query));
+    }
+    complete
+}
+
+/// Whether the server refused a history request of the DM view of `query`:
+/// its own window or one folded into it.
+pub(crate) fn query_history_refused(state: &WorkerState, query: &QueryWindow) -> bool {
+    HistoryClient::of(state).is_some_and(|history| {
+        std::iter::once(query.clone())
+            .chain(followed_query_windows(state, query))
+            .any(|window| history.has_refusal(&window.network, &window.target_nick))
+    })
 }
 
 /// Reads history pages until the server has no more rows. A request with an
@@ -431,18 +447,18 @@ pub(crate) fn older_history_sources(
 }
 
 /// Pages `sources` back by one page each, merging the rows into `key`.
-/// Returns whether every window reached its first message, or `None` when a
-/// request failed.
+/// Returns whether every window reached its first message and whether the
+/// server refused the request of a window (the others are still paged), or
+/// `None` when a request failed for another reason.
 pub(crate) async fn load_older_query_sources(
     state: &mut WorkerState,
     key: &(String, String),
     sources: &[QueryWindow],
     merged_oldest: Option<i64>,
-) -> Option<bool> {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
-        return None;
-    };
+) -> Option<(bool, bool)> {
+    let history = HistoryClient::of(state)?;
     let mut all_reached = true;
+    let mut refused = false;
     for source in sources {
         let source_key = history_source_key(source);
         let known = state
@@ -461,6 +477,12 @@ pub(crate) async fn load_older_query_sources(
                 .history_cursors_fetched
                 .contains(&(source_key.clone(), *oldest))
         }) else {
+            // A window left empty by a refused request has no proven start.
+            if known.oldest.is_none() && history.has_refusal(&source.network, &source.target_nick) {
+                refused = true;
+                all_reached = false;
+                continue;
+            }
             state
                 .transcript
                 .query_history_sources
@@ -469,9 +491,8 @@ pub(crate) async fn load_older_query_sources(
                 .start_reached = true;
             continue;
         };
-        let rows = match client
-            .fetch_messages_before(
-                &token,
+        let rows = match history
+            .before(
                 &source.network,
                 &source.target_nick,
                 oldest,
@@ -480,6 +501,11 @@ pub(crate) async fn load_older_query_sources(
             .await
         {
             Ok(rows) => rows,
+            Err(HistoryError::Refused) => {
+                refused = true;
+                all_reached = false;
+                continue;
+            }
             Err(err) => {
                 persistence::log_line(&format!("older history fetch failed: {err:?}"));
                 return None;
@@ -502,7 +528,7 @@ pub(crate) async fn load_older_query_sources(
         }
         all_reached &= reached;
     }
-    Some(all_reached)
+    Some((all_reached, refused))
 }
 
 pub(crate) fn mark_query_ready_after_history(state: &mut WorkerState, identity: &(String, String)) {
@@ -938,6 +964,10 @@ fn split_link_caches(state: &mut WorkerState, link: &QueryPeerLink) -> Vec<Query
         state.transcript.query_history_sources.remove(&identity);
         state
             .transcript
+            .history_rejections
+            .forget_window(&query.network, &query.target_nick);
+        state
+            .transcript
             .query_full_history_required
             .insert(identity);
     }
@@ -952,7 +982,7 @@ pub(crate) async fn reload_split_query_windows(
     affected: &[QueryWindow],
 ) {
     for query in affected {
-        if fetch_query_history(state, query, None, None).await {
+        if fetch_query_history(state, ui, query, None, None).await {
             state
                 .transcript
                 .query_full_history_required

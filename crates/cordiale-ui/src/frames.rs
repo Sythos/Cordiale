@@ -398,7 +398,7 @@ async fn handle_query_join_reply(
     // message rows. Fetch the after-page from Grappa, using a known local
     // message ID as a high-water mark when available, and fall back to the
     // normal tail page rather than treating read_cursor as a message ID.
-    if !fetch_query_history(state, &query, high_water, limit).await {
+    if !fetch_query_history(state, ui, &query, high_water, limit).await {
         return;
     }
     state
@@ -3811,6 +3811,10 @@ pub(crate) fn apply_network_rest_refresh(
         .stale_query_topics
         .retain(|(network, _)| next_network_ids.contains_key(network));
     state
+        .transcript
+        .history_rejections
+        .retain_networks(|network| next_network_ids.contains_key(network));
+    state
         .windows
         .recent_channels
         .retain(|(network, _)| next_network_ids.contains_key(network));
@@ -6746,6 +6750,10 @@ pub(crate) fn reconcile_query_topic_tracking(state: &mut WorkerState, previous: 
     for query in previous {
         let identity = query_window_key(&query.network, &query.target_nick);
         if !active_queries.contains(&identity) {
+            state
+                .transcript
+                .history_rejections
+                .forget_window(&query.network, &query.target_nick);
             state.transcript.stale_query_topics.insert(identity);
             // The topic remains joined, but reopening must load its latest
             // tail before the composer is enabled again.

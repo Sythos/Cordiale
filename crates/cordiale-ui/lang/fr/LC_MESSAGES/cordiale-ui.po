@@ -2489,6 +2489,10 @@ msgid "Could not load the history."
 msgstr "Impossible de charger l'historique."
 
 msgctxt "AppWindow"
+msgid "The server refused the history request."
+msgstr "Le serveur a refusé la demande d'historique."
+
+msgctxt "AppWindow"
 msgid "Nick suffix while auto-away (e.g. |away)"
 msgstr "Suffixe du pseudo en absence automatique (ex. |away)"
 
