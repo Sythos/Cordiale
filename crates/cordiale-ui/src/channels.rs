@@ -125,6 +125,9 @@ pub(crate) async fn handle_select_channel(
     let history_start = state.transcript.history_start_reached.contains(&key);
     let denoise = state.denoise_active(&key);
     let reply_left = reply_presence::target_left(state);
+    // With a recent page to read, its own answer reports a refusal.
+    let history_refused = !fetch_recent
+        && HistoryClient::of(state).is_some_and(|history| history.has_refusal(&network, &channel));
 
     push_window_note(state, ui);
     let label = format!("{network} — {channel}");
@@ -148,7 +151,8 @@ pub(crate) async fn handle_select_channel(
         ui.set_history_start_reached(history_start);
         // A pending recent page holds back the under-filled-pane request.
         ui.set_history_loading(fetch_recent);
-        ui.set_history_failed(false);
+        ui.set_history_refused(history_refused);
+        ui.set_history_failed(history_refused);
         ui.set_current_denoise(denoise);
         if divider_restarts || server_window {
             ui.set_unread_divider_id("".into());
@@ -261,6 +265,10 @@ pub(crate) async fn handle_part_channel(
     state.windows.window_kicks.remove(&key);
     state.windows.invited_by.remove(&key);
     state.transcript.channel_modes.remove(&key);
+    state
+        .transcript
+        .history_rejections
+        .forget_window(&network, &channel);
     state
         .transcript
         .topics
@@ -436,6 +444,10 @@ pub(crate) fn dismiss_kicked_window_locally(
         return None;
     }
     remove_sidebar_channel_entry(&mut state.windows.channel_entries, network, channel);
+    state
+        .transcript
+        .history_rejections
+        .forget_window(network, channel);
     // A later join of this channel starts without this session's reply state.
     state
         .transcript

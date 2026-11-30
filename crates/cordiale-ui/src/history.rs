@@ -3,19 +3,13 @@ use super::*;
 /// The synthetic server window is absent from `boot.channels`; like Cicchetto,
 /// load its scrollback explicitly and merge it with any already received push.
 pub(crate) async fn fetch_server_window_history(state: &mut WorkerState, network: &str) -> bool {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
+    let Some(history) = HistoryClient::of(state) else {
         return false;
     };
     let key = (network.to_string(), SERVER_WINDOW_NAME.to_string());
     let after_id = query_high_water_id(state, &key);
-    let rows = client
-        .fetch_messages(
-            &token,
-            network,
-            SERVER_WINDOW_NAME,
-            after_id,
-            after_id.map(|_| 200),
-        )
+    let rows = history
+        .page(network, SERVER_WINDOW_NAME, after_id, after_id.map(|_| 200))
         .await;
     match rows {
         Ok(rows) => {
@@ -52,18 +46,37 @@ pub(crate) fn recent_page_is_disjoint(
         && matches!((loaded_newest, page_oldest), (Some(loaded), Some(page)) if page > loaded)
 }
 
+/// Shows that the server refused a history request. The failed mark keeps the
+/// pane from asking again by itself, and the pane offers no retry.
+pub(crate) fn show_history_refusal(ui: &slint::Weak<AppWindow>) {
+    let _ = ui.upgrade_in_event_loop(|ui| {
+        ui.set_history_refused(true);
+        ui.set_history_failed(true);
+        ui.set_history_loading(false);
+    });
+}
+
+/// `show_history_refusal`, only while `key` is the open window.
+pub(crate) fn show_history_refusal_for(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    key: &(String, String),
+) {
+    if state.windows.current_channel.as_ref() == Some(key) {
+        show_history_refusal(ui);
+    }
+}
+
 /// Reads the newest page of `key` and merges it into the transcript by id.
-/// Returns whether the page proves the start of history (a short page), or
-/// `None` when the request failed and the rows are untouched.
+/// Returns whether the page proves the start of history (a short page). On an
+/// error the rows are untouched. `None` means that no session can ask.
 pub(crate) async fn load_recent_history(
     state: &mut WorkerState,
     key: &(String, String),
-) -> Option<bool> {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
-        return None;
-    };
-    let rows = match client
-        .fetch_messages(&token, &key.0, &key.1, None, Some(CATCH_UP_PAGE))
+) -> Option<Result<bool, HistoryError>> {
+    let history = HistoryClient::of(state)?;
+    let rows = match history
+        .page(&key.0, &key.1, None, Some(CATCH_UP_PAGE))
         .await
     {
         Ok(rows) => rows,
@@ -72,7 +85,7 @@ pub(crate) async fn load_recent_history(
                 "recent history fetch failed for {}/{}: {error:?}",
                 key.0, key.1
             ));
-            return None;
+            return Some(Err(error));
         }
     };
     let page_oldest = rows
@@ -96,12 +109,12 @@ pub(crate) async fn load_recent_history(
         state.transcript.history_start_reached.insert(key.clone());
     }
     publish_held_rows(state);
-    Some(start_reached)
+    Some(Ok(start_reached))
 }
 
 /// Reads the newest page of `key` and shows it if `key` is still the open
 /// window. A failed request keeps the rows and reports the failure, so the
-/// pane offers a retry.
+/// pane offers a retry, but not for a refused request.
 pub(crate) async fn load_and_show_recent_history(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
@@ -112,9 +125,11 @@ pub(crate) async fn load_and_show_recent_history(
         return;
     }
     match loaded {
-        Some(start_reached) => show_older_history(state, ui, key, false, start_reached),
-        None => {
+        Some(Ok(start_reached)) => show_older_history(state, ui, key, false, start_reached),
+        Some(Err(HistoryError::Refused)) => show_history_refusal(ui),
+        Some(Err(HistoryError::Failed(_))) | None => {
             let _ = ui.upgrade_in_event_loop(|ui| {
+                ui.set_history_refused(false);
                 ui.set_history_failed(true);
                 ui.set_history_loading(false);
             });
@@ -130,11 +145,11 @@ pub(crate) async fn reload_history_tail(
     ui: &slint::Weak<AppWindow>,
     key: &(String, String),
 ) {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
+    let Some(history) = HistoryClient::of(state) else {
         return;
     };
-    let rows = match client
-        .fetch_messages(&token, &key.0, &key.1, None, Some(CATCH_UP_PAGE))
+    let rows = match history
+        .page(&key.0, &key.1, None, Some(CATCH_UP_PAGE))
         .await
     {
         Ok(rows) => rows,
@@ -143,6 +158,9 @@ pub(crate) async fn reload_history_tail(
                 "history reload failed for {}/{}: {error:?}",
                 key.0, key.1
             ));
+            if matches!(error, HistoryError::Refused) {
+                show_history_refusal_for(state, ui, key);
+            }
             return;
         }
     };
@@ -170,6 +188,7 @@ pub(crate) async fn handle_load_older_history(
             if start_reached {
                 ui.set_history_start_reached(true);
             }
+            ui.set_history_refused(false);
             ui.set_history_failed(failed);
             ui.set_history_loading(false);
         });
@@ -179,9 +198,8 @@ pub(crate) async fn handle_load_older_history(
         finish(false, true);
         return;
     }
-    let (Some(client), Some(token), Some(key)) = (
-        state.conn.client.clone(),
-        state.conn.token.clone(),
+    let (Some(history), Some(key)) = (
+        HistoryClient::of(state),
         state.windows.current_channel.clone(),
     ) else {
         finish(true, false);
@@ -207,7 +225,8 @@ pub(crate) async fn handle_load_older_history(
                 .map_or(&[][..], Vec::as_slice),
             oldest,
         );
-        let Some(start_reached) = load_older_query_sources(state, &key, &sources, oldest).await
+        let Some((start_reached, refused)) =
+            load_older_query_sources(state, &key, &sources, oldest).await
         else {
             if state.windows.current_channel.as_ref() == Some(&key) {
                 finish(true, false);
@@ -234,6 +253,10 @@ pub(crate) async fn handle_load_older_history(
             return;
         }
         show_older_history(state, ui, &key, prepended > 0, start_reached);
+        // The other windows brought their rows; one of them was refused.
+        if refused {
+            show_history_refusal(ui);
+        }
         return;
     }
     // A channel with no row yet has no cursor: read its newest page.
@@ -249,15 +272,24 @@ pub(crate) async fn handle_load_older_history(
             .history_cursors_fetched
             .contains(&(key.clone(), *oldest))
     }) else {
+        // A window left empty by a refused request has no proven start.
+        if oldest.is_none() && history.has_refusal(&key.0, &key.1) {
+            show_history_refusal(ui);
+            return;
+        }
         state.transcript.history_start_reached.insert(key);
         finish(false, true);
         return;
     };
-    let rows = client
-        .fetch_messages_before(&token, &key.0, &key.1, oldest, OLDER_HISTORY_PAGE)
+    let rows = history
+        .before(&key.0, &key.1, oldest, OLDER_HISTORY_PAGE)
         .await;
     let rows = match rows {
         Ok(rows) => rows,
+        Err(HistoryError::Refused) => {
+            show_history_refusal_for(state, ui, &key);
+            return;
+        }
         Err(err) => {
             persistence::log_line(&format!("older history fetch failed: {err:?}"));
             if state.windows.current_channel.as_ref() == Some(&key) {
@@ -542,11 +574,11 @@ async fn catch_up_channel(
     key: &(String, String),
     anchor: i64,
 ) -> bool {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
+    let Some(history) = HistoryClient::of(state) else {
         return false;
     };
-    let plan = match client
-        .fetch_messages_count(&token, &key.0, &key.1, anchor, Some(CATCH_UP_PROBE_CAP))
+    let plan = match history
+        .count(&key.0, &key.1, anchor, Some(CATCH_UP_PROBE_CAP))
         .await
     {
         Ok(gap) => catch_up_plan(gap),
@@ -559,19 +591,22 @@ async fn catch_up_channel(
                 "catch-up probe failed for {}/{}: {error:?}",
                 key.0, key.1
             ));
-            return catch_up_error_is_temporary(&error);
+            if matches!(error, HistoryError::Refused) {
+                show_history_refusal_for(state, ui, key);
+            }
+            return error.is_temporary();
         }
     };
     let rows = match plan {
         CatchUpPlan::Nothing => return false,
         CatchUpPlan::PageForward => {
-            client
-                .fetch_messages(&token, &key.0, &key.1, Some(anchor), Some(CATCH_UP_PAGE))
+            history
+                .page(&key.0, &key.1, Some(anchor), Some(CATCH_UP_PAGE))
                 .await
         }
         CatchUpPlan::ReloadTail => {
-            client
-                .fetch_messages(&token, &key.0, &key.1, None, Some(CATCH_UP_PAGE))
+            history
+                .page(&key.0, &key.1, None, Some(CATCH_UP_PAGE))
                 .await
         }
     };
@@ -582,7 +617,10 @@ async fn catch_up_channel(
                 "catch-up fetch failed for {}/{}: {error:?}",
                 key.0, key.1
             ));
-            return catch_up_error_is_temporary(&error);
+            if matches!(error, HistoryError::Refused) {
+                show_history_refusal_for(state, ui, key);
+            }
+            return error.is_temporary();
         }
     };
     // The awaits above can outlast the session or the channel membership.

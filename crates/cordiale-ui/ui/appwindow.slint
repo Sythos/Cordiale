@@ -1843,6 +1843,9 @@ export component AppWindow inherits Window {
     // request failed. A failed page is retried only once the reader comes
     // back to the top (or presses PgUp), never in a loop.
     in-out property <bool> history-failed: false;
+    // Read with `history-failed`: the server refused the request, so the
+    // pane offers no retry.
+    in property <bool> history-refused: false;
     // The temporary "N unread messages" divider before the first unread row.
     // It is visual only: Rust sets the id of the first unread message, the
     // count and the window label the id belongs to; the row whose message id
@@ -5552,7 +5555,9 @@ export component AppWindow inherits Window {
             if has-selected-channel && history-failed && !history-loading : HorizontalLayout {
                 spacing: 8px;
                 Text {
-                    text: @tr("Could not load the history.");
+                    text: history-refused
+                        ? @tr("The server refused the history request.")
+                        : @tr("Could not load the history.");
                     color: theme == "dark" ? #e57373 : #c0392b;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
@@ -5560,7 +5565,7 @@ export component AppWindow inherits Window {
                     accessible-role: AccessibleRole.text;
                     accessible-live-region: AccessibleLiveness.polite;
                 }
-                Button {
+                if !history-refused : Button {
                     text: @tr("Try again");
                     clicked => {
                         history-failed = false;

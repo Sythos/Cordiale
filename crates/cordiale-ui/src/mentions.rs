@@ -84,13 +84,10 @@ async fn jump_to_message(
     key: (String, String),
     id: i64,
 ) -> bool {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
+    let Some(history) = HistoryClient::of(state) else {
         return false;
     };
-    let rows = match client
-        .fetch_messages_around(&token, &key.0, &key.1, id, AROUND_PAGE)
-        .await
-    {
+    let rows = match history.around(&key.0, &key.1, id, AROUND_PAGE).await {
         Ok(rows) => rows,
         Err(error) => {
             persistence::log_line(&format!(
@@ -106,6 +103,9 @@ async fn jump_to_message(
                     "mention-load-failed"
                 },
             );
+            if matches!(error, HistoryError::Refused) {
+                show_history_refusal_for(state, ui, &key);
+            }
             return false;
         }
     };

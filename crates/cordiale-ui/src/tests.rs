@@ -14269,6 +14269,132 @@ fn catch_up_without_a_probe_still_pages_forward_without_a_retry() {
     );
 }
 
+fn sent_requests(log: &RequestLog) -> usize {
+    log.lock().expect("log").len()
+}
+
+#[test]
+fn a_refused_recent_page_is_not_requested_again() {
+    let (url, log) = recording_server_with(|_| (400, "{}"));
+    let (runtime, mut state, key) = catch_up_state(&url);
+    let ui = slint::Weak::<AppWindow>::default();
+    // The first selection, a reselection and a reload ask for the same page.
+    for _ in 0..2 {
+        let loaded = runtime.block_on(load_recent_history(&mut state, &key));
+        assert!(matches!(loaded, Some(Err(HistoryError::Refused))));
+    }
+    runtime.block_on(reload_history_tail(&mut state, &ui, &key));
+    assert_eq!(sent_requests(&log), 1);
+    assert_eq!(catch_up_ids(&state, &key), vec![Some(10)]);
+}
+
+#[test]
+fn a_temporary_history_error_keeps_the_request_open() {
+    for status in [401, 404, 429, 500, 503] {
+        let (url, log) = recording_server_with(move |_| (status, "{}"));
+        let (runtime, mut state, key) = catch_up_state(&url);
+        for _ in 0..2 {
+            let loaded = runtime.block_on(load_recent_history(&mut state, &key));
+            match loaded {
+                Some(Err(error @ HistoryError::Failed(_))) => {
+                    assert_eq!(error.status().map(|status| status.as_u16()), Some(status));
+                }
+                other => panic!("{status}: {other:?}"),
+            }
+        }
+        assert_eq!(sent_requests(&log), 2, "{status}");
+    }
+}
+
+#[test]
+fn a_refused_older_page_is_not_requested_again() {
+    let (url, log) = recording_server_with(|_| (400, "{}"));
+    let (runtime, mut state, key) = catch_up_state(&url);
+    state.windows.current_channel = Some(key.clone());
+    let ui = slint::Weak::<AppWindow>::default();
+    for _ in 0..2 {
+        runtime.block_on(handle_load_older_history(&mut state, &ui));
+    }
+    assert_eq!(sent_requests(&log), 1);
+    assert!(!state.transcript.history_start_reached.contains(&key));
+}
+
+#[test]
+fn a_refused_gap_probe_is_not_sent_after_the_next_reconnect() {
+    let (url, log) = recording_server_with(|_| (400, "{}"));
+    let (runtime, mut state, key) = catch_up_state(&url);
+    assert_eq!(run_catch_up_steps(&runtime, &mut state, 1), vec![0]);
+    // The next reconnect notes the same anchor.
+    state.transcript.catch_up_anchors.insert(key.clone(), 10);
+    assert_eq!(run_catch_up_steps(&runtime, &mut state, 1), vec![0]);
+    assert!(state.transcript.catch_up_attempts.is_empty());
+    assert_eq!(sent_requests(&log), 1);
+    assert_eq!(catch_up_ids(&state, &key), vec![Some(10)]);
+}
+
+#[test]
+fn a_refused_gap_page_is_not_sent_again() {
+    let (url, log) = recording_server_with(|line| {
+        if line.contains("/messages/count") {
+            (200, r#"{"count":2}"#)
+        } else {
+            (400, "{}")
+        }
+    });
+    let (runtime, mut state, key) = catch_up_state(&url);
+    assert_eq!(run_catch_up_steps(&runtime, &mut state, 1), vec![0]);
+    state.transcript.catch_up_anchors.insert(key, 10);
+    assert_eq!(run_catch_up_steps(&runtime, &mut state, 1), vec![0]);
+    // Two probes, which the server answers, and one page.
+    assert_eq!(sent_requests(&log), 3);
+}
+
+#[test]
+fn a_refused_query_refresh_is_not_sent_again() {
+    let (url, log) = recording_server_with(|_| (400, "{}"));
+    let (runtime, mut state, _key) = catch_up_state(&url);
+    let query = peer_link_window("libera", "bob");
+    state.transcript.query_windows = vec![query.clone()];
+    let ui = slint::Weak::<AppWindow>::default();
+    for _ in 0..2 {
+        let complete = runtime.block_on(fetch_query_history(&mut state, &ui, &query, None, None));
+        assert!(!complete);
+    }
+    assert_eq!(sent_requests(&log), 1);
+    assert!(query_history_refused(&state, &query));
+}
+
+#[test]
+fn a_refusal_covers_only_its_own_request_and_identity() {
+    let (url, log) = recording_server_with(|_| (400, "{}"));
+    let (runtime, mut state, _key) = catch_up_state(&url);
+    state.conn.identifier = Some("alice".to_string());
+    // Asks for the page around `id` and returns the requests sent so far.
+    let ask = |state: &WorkerState, channel: &str, id: i64| {
+        let history = HistoryClient::of(state).expect("signed in");
+        let answer = runtime.block_on(history.around("libera", channel, id, 50));
+        assert!(matches!(answer, Err(HistoryError::Refused)));
+        sent_requests(&log)
+    };
+    assert_eq!(ask(&state, "#rust", 5), 1);
+    assert_eq!(ask(&state, "#Rust", 5), 1);
+    // Another cursor, and a channel with a name of one character.
+    assert_eq!(ask(&state, "#rust", 6), 2);
+    assert_eq!(ask(&state, "&", 5), 3);
+    state.conn.identifier = Some("carol".to_string());
+    assert_eq!(ask(&state, "#rust", 5), 4);
+    // The window is left, then the session changes.
+    state
+        .transcript
+        .history_rejections
+        .forget_window("libera", "#rust");
+    assert_eq!(ask(&state, "#rust", 5), 5);
+    assert_eq!(ask(&state, "&", 5), 6);
+    assert_eq!(ask(&state, "&", 5), 6);
+    state.transcript.history_rejections.clear();
+    assert_eq!(ask(&state, "&", 5), 7);
+}
+
 #[test]
 fn catch_up_anchors_cover_joined_channels_and_keep_the_first_one() {
     let line = |id| RenderedMessage {
