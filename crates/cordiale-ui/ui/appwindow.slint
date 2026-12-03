@@ -2105,6 +2105,15 @@ export component AppWindow inherits Window {
     // window and its scroll position do not change.
     in-out property <bool> whois-popup-open: false;
     in property <[ReplyRow]> reply-rows: [];
+    // WHOIS details of the query side column, with the peer they belong to.
+    // `side-whois-state` is "loading", "ready" or "unavailable".
+    in property <string> side-whois-network: "";
+    in property <string> side-whois-nick: "";
+    in property <string> side-whois-state: "";
+    in property <[ReplyRow]> side-whois-rows: [];
+    // Details of another peer never show under the active query.
+    property <bool> side-whois-matches: side-whois-network == window-source-network
+        && side-whois-nick == current-query-peer-nick;
     // Archive of one network (`/archive`). `archive-confirm-target` is the
     // row awaiting delete confirmation, set and cleared by the screen itself.
     in property <string> archive-network: "";
@@ -7069,9 +7078,30 @@ export component AppWindow inherits Window {
                 }
             }
 
+            if current-query && side-whois-matches && side-whois-state == "ready" : ListView {
+                vertical-stretch: 1;
+                for row in side-whois-rows : Text {
+                    text: row.label == ""
+                        ? row.value
+                        : (row.value == "" ? reply-label(row.label) : @tr("{}: {}", reply-label(row.label), row.value));
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+
+            if current-query && !(side-whois-matches && side-whois-state == "ready") : Text {
+                text: side-whois-matches && side-whois-state == "unavailable"
+                    ? @tr("No WHOIS details are available.")
+                    : @tr("Loading WHOIS details…");
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+                accessible-live-region: AccessibleLiveness.polite;
+            }
+
             // Keep the global Actions row anchored at the bottom even when
             // the selected window isn't joined and the roster is hidden.
-            if !current-window-is-joined || current-query : Rectangle {
+            if (!current-window-is-joined && !current-query)
+                || (current-query && !(side-whois-matches && side-whois-state == "ready")) : Rectangle {
                 vertical-stretch: 1;
                 background: transparent;
             }

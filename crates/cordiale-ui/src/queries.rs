@@ -42,6 +42,8 @@ pub(crate) async fn handle_select_query(
     state.windows.current_query = true;
     state.windows.current_query_ready = state.transcript.query_ready.contains(&identity);
     open_window(state, &key);
+    // Before the history requests below, so the side column does not wait.
+    sync_side_whois(state, ui);
     push_offline_mention_badge(state, ui);
     refresh_network_groups(state, ui);
     push_mute_bar(state, ui);

@@ -495,6 +495,17 @@ pub(crate) async fn handle_frame(
             }
             None => {}
         }
+        // A request of the query side column reports nothing in the status
+        // bar, accepted or refused.
+        if frame.message_ref.as_deref().is_some_and(|message_ref| {
+            state.panels.side_whois.take_reply(
+                message_ref,
+                status == Some("ok"),
+                std::time::Instant::now(),
+            )
+        }) {
+            return;
+        }
         let lookup = match frame.message_ref.as_deref() {
             Some(message_ref) => take_kickban_reply(state, message_ref, std::time::Instant::now()),
             None => KickBanReply::Unrelated,
@@ -5690,11 +5701,14 @@ pub(crate) fn parse_whois_bundle(
     if network.trim().is_empty() {
         return None;
     }
-    match payload.get("source") {
-        None => {}
-        Some(source) if matches!(source.as_str(), Some("user" | "rail")) => {}
-        Some(_) => return None,
-    }
+    let rail = match payload.get("source") {
+        None => false,
+        Some(source) => match source.as_str()? {
+            "user" => false,
+            "rail" => true,
+            _ => return None,
+        },
+    };
     let text = |key: &str| parse_nullable_wire_string(payload.get(key)?);
     let flag = |key: &str| payload.get(key)?.as_bool();
     let number = |key: &str| match payload.get(key)? {
@@ -5732,6 +5746,7 @@ pub(crate) fn parse_whois_bundle(
     };
     Some(WhoisBundle {
         network: network.to_string(),
+        rail,
         target: payload.get("target")?.as_str()?.to_string(),
         user: text("user")?,
         host: text("host")?,
@@ -5893,19 +5908,31 @@ pub(crate) fn whois_bundle_view(bundle: &WhoisBundle) -> ReplyView {
     }
 }
 
-fn handle_whois_bundle(
+/// Every reply updates the details of its peer for the query side column.
+/// Only a manual (`user`) reply also opens the popup.
+pub(crate) fn handle_whois_bundle(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     carrier_topic: &str,
     payload: &Value,
 ) {
-    let Some(identifier) = state.conn.identifier.as_deref() else {
+    let Some(identifier) = state.conn.identifier.clone() else {
         return;
     };
-    let Some(bundle) = parse_whois_bundle(payload, carrier_topic, identifier) else {
+    let Some(bundle) = parse_whois_bundle(payload, carrier_topic, &identifier) else {
         persistence::log_line("whois_bundle rejected: invalid carrier or payload");
         return;
     };
+    let casemapping = network_casemapping(state, &bundle.network);
+    state.panels.side_whois.accept(
+        &identifier,
+        bundle.clone(),
+        casemapping,
+        std::time::Instant::now(),
+    );
+    if bundle.rail {
+        return;
+    }
     let view = whois_bundle_view(&bundle);
     let avatar_url = bundle.avatar_url.clone();
     state.panels.whois_card = Some(bundle);
@@ -6324,6 +6351,10 @@ fn handle_whois_avatar_ready(
         .get(&network)
         .map(|isupport| isupport.casemapping)
         .unwrap_or(cordiale_core::isupport::CaseMapping::Rfc1459);
+    state
+        .panels
+        .side_whois
+        .add_avatar(&network, &nick, &avatar_url, casemapping);
     if !apply_whois_avatar_ready(
         &mut state.panels.whois_card,
         &network,
