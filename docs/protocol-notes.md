@@ -2288,3 +2288,18 @@ Refusals of `POST /session/networks` and the message of the invite and of the Ho
 - **Status:** an `ok` reply shows that the server accepted the command. A command with its own view, such as
   `whois` or `links`, adds no message. A reply after the deadline changes nothing.
 - **Not verified:** no live Grappa server was available. The tests use a simulated server.
+
+## WHOIS details in the query side column (issue 1003)
+
+- **Checked source (2026-12-03, Grappa branch `main`):** `channels/grappa_channel.ex`, `session/server.ex` and
+  `session/event_router.ex`.
+- **Server contract:** `whois` with `source: "rail"` returns a `whois_bundle` with the same `source`. Each other
+  value means `user`.
+- **One request for each nick:** two requests for one nick share one reply. The reply has the source of the last
+  request.
+- **Client contract:** Cordiale sends no `rail` request while a manual request for the same nick waits. A manual
+  reply also updates the side column.
+- **Cache:** the key is the account, the network and the nick. Details stay current for 5 minutes. A request
+  without details stops a new one for 30 seconds.
+- **Errors:** a `rail` request shows no status message. The side column shows that no details are available.
+- **Not verified:** no live Grappa server was available.
