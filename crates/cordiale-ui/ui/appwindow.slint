@@ -232,6 +232,9 @@ struct ChatLine {
     timestamp: string,
     timestamp-color: color,
     nick: string,
+    // The user of a join, part or quit row. The row menu acts on it; the row
+    // has no sender and no message actions. Empty for every other row.
+    event-nick: string,
     nick-prefix: string,
     nick-color: color,
     italic: bool,
@@ -617,8 +620,8 @@ component MemberContextMenu {
     callback ban-host(string);
     callback kickban(string);
     callback whois(string, string); // nick, network of the row
-    callback ctcp(string, string); // nick, verb
-    callback query(string);
+    callback ctcp(string, string, string, string); // nick, verb, network, source window
+    callback query(string, string, string); // nick, network, source window
     callback nickname-clicked(string, string, string); // nick, network, source window
     callback ignore(string, bool); // nick, true to ignore
     callback reply(string, string, string); // nick, raw message body, message id
@@ -738,16 +741,16 @@ component MemberContextMenu {
             }
             Menu {
                 title: "📡  " + @tr("CTCP");
-                MenuItem { title: "VERSION"; activated => { ctcp(target-nick, "VERSION"); } }
-                MenuItem { title: "TIME"; activated => { ctcp(target-nick, "TIME"); } }
-                MenuItem { title: "PING"; activated => { ctcp(target-nick, "PING"); } }
-                MenuItem { title: "CLIENTINFO"; activated => { ctcp(target-nick, "CLIENTINFO"); } }
-                MenuItem { title: "USERINFO"; activated => { ctcp(target-nick, "USERINFO"); } }
-                MenuItem { title: "SOURCE"; activated => { ctcp(target-nick, "SOURCE"); } }
+                MenuItem { title: "VERSION"; activated => { ctcp(target-nick, "VERSION", source-network, source-window); } }
+                MenuItem { title: "TIME"; activated => { ctcp(target-nick, "TIME", source-network, source-window); } }
+                MenuItem { title: "PING"; activated => { ctcp(target-nick, "PING", source-network, source-window); } }
+                MenuItem { title: "CLIENTINFO"; activated => { ctcp(target-nick, "CLIENTINFO", source-network, source-window); } }
+                MenuItem { title: "USERINFO"; activated => { ctcp(target-nick, "USERINFO", source-network, source-window); } }
+                MenuItem { title: "SOURCE"; activated => { ctcp(target-nick, "SOURCE", source-network, source-window); } }
             }
             MenuItem {
                 title: "💬  " + @tr("Query");
-                activated => { query(target-nick); }
+                activated => { query(target-nick, source-network, source-window); }
             }
             if !is-ignored : MenuItem {
                 title: "🙈  " + @tr("Ignore");
@@ -2550,8 +2553,8 @@ export component AppWindow inherits Window {
     callback member-ban-host-requested(string);
     callback member-kickban-requested(string);
     callback member-whois-requested(string, string); // nick, network of the row
-    callback member-ctcp-requested(string, string); // nick, verb
-    callback member-query-requested(string);
+    callback member-ctcp-requested(string, string, string, string); // nick, verb, network, source window
+    callback member-query-requested(string, string, string); // nick, network, source window
     callback member-nickname-clicked(string, string, string); // nick, network, source window
     callback member-ignore-requested(string, bool); // nick, true to ignore
     // The masks of the plain (no text pattern) ignore rules of the open
@@ -5835,6 +5838,9 @@ export component AppWindow inherits Window {
                     // True while a key is down in this row: a cursor move
                     // made by a key never opens a link.
                     property <bool> key-moved: false;
+                    // The user the row menu acts on: the sender of a message,
+                    // or the user of a join, part or quit event.
+                    property <string> menu-nick: line.nick != "" ? line.nick : line.event-nick;
                     // Only a drag that holds the mouse sees the pointer
                     // leave the row, so the height under the pointer is
                     // taken from it. The row under that height ends the range.
@@ -5881,16 +5887,16 @@ export component AppWindow inherits Window {
                             return EventResult.reject;
                         }
 
-                        // The whole row opens the menu of its own sender. It
-                        // is the parent of the content, so links and the nick
-                        // keep their own clicks. A row without a sender opens
-                        // nothing. It also follows the pointer during a drag
+                        // The whole row opens the menu of its own sender or
+                        // event user. It is the parent of the content, so links
+                        // and the nick keep their own clicks. A row without
+                        // such a user opens nothing. It also follows the pointer during a drag
                         // that started in a text input of the row: only then
                         // can the pointer be outside the row, and the drag
                         // then picks whole rows from this one.
                         row-touch := TouchArea {
                             pointer-event(event) => {
-                                if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && line.nick != "" {
+                                if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && row.menu-nick != "" {
                                     row-menu.show-menu({
                                         x: self.mouse-x - row-menu.x,
                                         y: self.mouse-y - row-menu.y,
@@ -6041,16 +6047,18 @@ export component AppWindow inherits Window {
 
                                 // Always present so the row can reach it; it draws
                                 // nothing and has no width when the row has no sender.
+                                // An event row has a menu target but no message
+                                // actions.
                                 row-menu := MemberContextMenu {
-                                    target-nick: line.nick;
+                                    target-nick: row.menu-nick;
                                     source-network: window-source-network;
                                     source-window: window-source-target;
-                                    is-chat-message: true;
+                                    is-chat-message: line.nick != "";
                                     reply-body: line.reply-body;
                                     reply-id: line.reply-id;
                                     links: chat-links(line.overlay-body, line.channel-network, line.channel-types, line.channel-len);
                                     can-moderate: can-moderate-members;
-                                    is-ignored: nick-ignored(line.nick, window-ignore-masks);
+                                    is-ignored: nick-ignored(row.menu-nick, window-ignore-masks);
                                     prefix-text: line.nick != "" ? "<" + line.nick-prefix : "";
                                     prefix-color: line.nick-color;
                                     display-text: line.nick;
@@ -6070,10 +6078,18 @@ export component AppWindow inherits Window {
                                     ban-host(nick) => { member-ban-host-requested(nick); }
                                     kickban(nick) => { member-kickban-requested(nick); }
                                     whois(nick, network) => { member-whois-requested(nick, network); }
-                                    ctcp(nick, verb) => { member-ctcp-requested(nick, verb); }
-                                    query(nick) => { member-query-requested(nick); }
+                                    ctcp(nick, verb, network, source) => {
+                                        member-ctcp-requested(nick, verb, network, source);
+                                    }
+                                    query(nick, network, source) => {
+                                        member-query-requested(nick, network, source);
+                                    }
                                     nickname-clicked(nick, network, source) => {
-                                        member-nickname-clicked(nick, network, source);
+                                        // An event row draws no nick, so it
+                                        // has no nick to click.
+                                        if line.nick != "" {
+                                            member-nickname-clicked(nick, network, source);
+                                        }
                                     }
                                     ignore(nick, add) => { member-ignore-requested(nick, add); }
                                     // The worker bumps `compose-focus-request` once the
@@ -6304,7 +6320,7 @@ export component AppWindow inherits Window {
                                         width: parent.width;
                                         height: parent.height;
                                         pointer-event(event) => {
-                                            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && line.nick != "" {
+                                            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && row.menu-nick != "" {
                                                 row-menu.show-menu({
                                                     x: overlay-box.x + self.mouse-x - row-menu.x,
                                                     y: overlay-box.y + self.mouse-y - row-menu.y,
@@ -6391,7 +6407,7 @@ export component AppWindow inherits Window {
                                                 // link is armed here as well.
                                                 overlay-box.arm-link(overlay-box.press-offset, overlay-box.press-offset);
                                             }
-                                            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && line.nick != "" {
+                                            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && row.menu-nick != "" {
                                                 row-menu.show-menu({
                                                     x: overlay-box.x + self.mouse-x - row-menu.x,
                                                     y: overlay-box.y + self.mouse-y - row-menu.y,
@@ -7031,8 +7047,12 @@ export component AppWindow inherits Window {
                     ban-host(nick) => { member-ban-host-requested(nick); }
                     kickban(nick) => { member-kickban-requested(nick); }
                     whois(nick, network) => { member-whois-requested(nick, network); }
-                    ctcp(nick, verb) => { member-ctcp-requested(nick, verb); }
-                    query(nick) => { member-query-requested(nick); }
+                    ctcp(nick, verb, network, source) => {
+                        member-ctcp-requested(nick, verb, network, source);
+                    }
+                    query(nick, network, source) => {
+                        member-query-requested(nick, network, source);
+                    }
                     nickname-clicked(nick, network, source) => {
                         member-nickname-clicked(nick, network, source);
                     }
