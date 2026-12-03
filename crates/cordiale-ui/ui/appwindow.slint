@@ -613,6 +613,9 @@ component MemberContextMenu {
     in property <bool> text-italic: false;
     // A chat row lets the user select the nick text with a drag.
     in property <bool> selectable-nick: false;
+    // False removes the nick button. Its text input keeps a width even with
+    // no text, so a menu with no label needs this to take no width.
+    in property <bool> show-label: true;
     callback nick-selected();
     callback mode-action(string, string); // verb, nick
     callback kick(string);
@@ -774,7 +777,7 @@ component MemberContextMenu {
                 font-italic: text-italic;
                 color: prefix-color;
             }
-            NickQueryButton {
+            if show-label : NickQueryButton {
                 context-menu-requested(position) => {
                     nick-menu.show({ x: self.x + position.x, y: self.y + position.y });
                 }
@@ -5965,7 +5968,9 @@ export component AppWindow inherits Window {
                             }
 
                             HorizontalLayout {
-                                alignment: start;
+                                // A date separator spans the pane. A message row
+                                // packs its cells at the left.
+                                alignment: line.separator != "" ? LayoutAlignment.stretch : LayoutAlignment.start;
                                 spacing: 0px;
 
                                 // A date separator: a thin line on each side of the
@@ -6046,10 +6051,14 @@ export component AppWindow inherits Window {
                                 }
 
                                 // Always present so the row can reach it; it draws
-                                // nothing and has no width when the row has no sender.
+                                // nothing when the row has no sender. On a date
+                                // row the menu has no label, so it has no width.
                                 // An event row has a menu target but no message
                                 // actions.
                                 row-menu := MemberContextMenu {
+                                    // No share of the width of a date separator.
+                                    horizontal-stretch: 0;
+                                    show-label: line.separator == "";
                                     target-nick: row.menu-nick;
                                     source-network: window-source-network;
                                     source-window: window-source-target;
