@@ -11559,6 +11559,39 @@ fn whois_bundle_json() -> Value {
 }
 
 #[test]
+fn a_rail_whois_reply_fills_the_side_column_without_a_popup() {
+    let topic = "grappa:user:vjt";
+    let ui = slint::Weak::default();
+    let mut state = WorkerState::new();
+    state.conn.identifier = Some("vjt".to_string());
+    state.windows.current_query = true;
+    state.windows.current_channel = Some(("libera".to_string(), "alice".to_string()));
+    sync_side_whois(&mut state, &ui);
+
+    let mut rail = whois_bundle_json();
+    rail["source"] = serde_json::json!("rail");
+    handle_whois_bundle(&mut state, &ui, topic, &rail);
+    assert!(state.panels.reply_view.is_none());
+    assert!(state.panels.whois_card.is_none());
+    let view = state.panels.side_whois.view();
+    assert_eq!(view.state, "ready");
+    assert_eq!(view.rows, whois_view_rows(&rail));
+
+    // A manual reply opens the popup as before.
+    handle_whois_bundle(&mut state, &ui, topic, &whois_bundle_json());
+    assert_eq!(
+        state.panels.reply_view.as_ref().map(|view| view.kind),
+        Some("whois_bundle")
+    );
+    assert!(state.panels.whois_card.is_some());
+}
+
+fn whois_view_rows(payload: &Value) -> Vec<(String, String)> {
+    let bundle = parse_whois_bundle(payload, "grappa:user:vjt", "vjt").expect("valid bundle");
+    whois_bundle_view(&bundle).rows
+}
+
+#[test]
 fn parse_whois_bundle_is_strict_per_field() {
     let topic = "grappa:user:vjt";
     let bundle = parse_whois_bundle(&whois_bundle_json(), topic, "vjt").expect("valid bundle");
@@ -11597,9 +11630,10 @@ fn parse_whois_bundle_is_strict_per_field() {
     fields.remove("source");
     fields.remove("avatar_url");
     assert!(parse_whois_bundle(&tolerated, topic, "vjt").is_some());
+    assert!(!bundle.rail);
     let mut rail = whois_bundle_json();
     rail["source"] = serde_json::json!("rail");
-    assert!(parse_whois_bundle(&rail, topic, "vjt").is_some());
+    assert!(parse_whois_bundle(&rail, topic, "vjt").expect("rail").rail);
 
     assert!(parse_whois_bundle(&whois_bundle_json(), "grappa:user:other", "vjt").is_none());
     let breakers: [(&str, Option<Value>); 6] = [
@@ -18689,7 +18723,7 @@ fn compose_row_and_actions_row_stay_anchored_to_the_bottom() {
         .expect("send button");
     assert!(tail.chars().all(|c| c == '}' || c.is_whitespace()));
     let spacer = slint
-        .split("if !current-window-is-joined || current-query : Rectangle {")
+        .split("if (!current-window-is-joined || current-query) && !side-whois-ready : Rectangle {")
         .nth(1)
         .and_then(|rest| rest.lines().nth(1))
         .expect("spacer");

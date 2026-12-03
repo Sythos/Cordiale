@@ -68,6 +68,7 @@ mod read_cursor_sync;
 mod reconnect_join;
 mod reply;
 mod reply_presence;
+mod side_whois;
 mod slash;
 mod startup;
 mod svg_image;
@@ -142,6 +143,7 @@ use history_requests::*;
 use mentions::*;
 use queries::*;
 use reconnect_join::{JoinOrigin, PendingReconnectJoin, ReconnectJoinOutcome};
+use side_whois::*;
 use slash::*;
 use ui_callbacks::*;
 use watchlist::*;
@@ -1326,6 +1328,8 @@ struct WhoUser {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WhoisBundle {
     network: String,
+    /// `source` is `rail`: the query side column asked, so no popup opens.
+    rail: bool,
     target: String,
     user: Option<String>,
     host: Option<String>,
@@ -1415,6 +1419,8 @@ struct PanelState {
     /// The WHOIS card currently shown, kept so a later `whois_avatar_ready`
     /// can patch exactly this card and no other.
     whois_card: Option<WhoisBundle>,
+    /// The WHOIS details of the query side column.
+    side_whois: SideWhois,
     /// Networks with a `/lusers` awaiting its bundle. The ircd also sends
     /// LUSERS unasked at registration; only a requested bundle is shown,
     /// and each request is consumed by the first matching bundle.
@@ -1963,6 +1969,7 @@ impl WorkerState {
                 recover_panel: None,
                 reply_view: None,
                 whois_card: None,
+                side_whois: SideWhois::default(),
                 lusers_requested: std::collections::HashSet::new(),
                 directory: None,
                 dcc_offers: Vec::new(),
@@ -2074,6 +2081,8 @@ async fn run_worker(
                 None => std::future::pending().await,
             }
         };
+        // Any event can change the active query or its WHOIS details.
+        sync_side_whois(&mut state, &ui);
         // Last, so a command outcome is the newest status of the event.
         report_command_notices(&mut state, &ui);
         let command_due = state.conn.command_requests.next_deadline();
@@ -2086,6 +2095,14 @@ async fn run_worker(
         let lookup_due = frames::next_kickban_deadline(&state);
         let next_lookup_deadline = async move {
             match lookup_due {
+                Some(due) => tokio::time::sleep_until(due.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+
+        let side_whois_due = state.panels.side_whois.next_deadline();
+        let side_whois_timeout = async move {
+            match side_whois_due {
                 Some(due) => tokio::time::sleep_until(due.into()).await,
                 None => std::future::pending().await,
             }
@@ -2105,6 +2122,9 @@ async fn run_worker(
             }
             () = command_timeout => {
                 state.conn.command_requests.expire(std::time::Instant::now());
+            }
+            () = side_whois_timeout => {
+                state.panels.side_whois.expire(std::time::Instant::now());
             }
             _ = next_lookup_deadline => {
                 frames::expire_kickban_lookups(&mut state, &ui, std::time::Instant::now());
@@ -3183,6 +3203,7 @@ async fn run_worker(
                         report_lost_watchlist_requests(&mut state, &ui);
                         frames::report_dropped_kickban_lookups(&mut state, &ui);
                         state.conn.command_requests.report_lost_again();
+                        state.panels.side_whois.reselect();
                         request_watch_patterns(&mut state, &ui);
                         // Send again the read cursors that the server did not
                         // confirm before the socket dropped.
@@ -3239,6 +3260,7 @@ async fn run_worker(
                         });
                         frames::drop_kickban_lookups(&mut state, &ui);
                         state.conn.command_requests.lose_connection();
+                        state.panels.side_whois.lose_connection();
                     }
                     Some(SessionEvent::Reconnecting { reason, retry_in }) => {
                         persistence::log_line(&format!(
@@ -3263,8 +3285,10 @@ async fn run_worker(
                         });
                         frames::drop_kickban_lookups(&mut state, &ui);
                         state.conn.command_requests.lose_connection();
+                        state.panels.side_whois.lose_connection();
                     }
                     Some(SessionEvent::CommandFailed { message_ref, failure }) => {
+                        state.panels.side_whois.fail(&message_ref);
                         state.conn.command_requests.fail(&message_ref, failure);
                     }
                     Some(SessionEvent::JoinRefused { reason }) => {
@@ -3609,6 +3633,7 @@ async fn finish_connect(
             state.panels.recover_panel = None;
             state.panels.reply_view = None;
             state.panels.whois_card = None;
+            state.panels.side_whois = SideWhois::default();
             state.prefs.auto_away_debounce = None;
             state.prefs.ban_type = None;
             state.prefs.quit_part_reason = None;
@@ -8136,6 +8161,14 @@ fn send_user_verb(state: &WorkerState, network: &str, verb: &str, mut payload: V
     let Value::Object(fields) = &mut payload else {
         return;
     };
+    // Every `whois` of this path is a manual one: the side column sends its
+    // own requests.
+    if let ("whois", Some(nick)) = (verb, fields.get("nick").and_then(Value::as_str)) {
+        state
+            .panels
+            .side_whois
+            .note_manual(network, nick, std::time::Instant::now());
+    }
     fields.insert("network_id".to_string(), Value::from(network_id));
     push_command(state, network, verb, payload);
 }
@@ -8223,8 +8256,8 @@ fn send_member_ban(state: &WorkerState, nick: &str) {
     );
 }
 
-/// `source: "user"` matches Cicchetto's own default (the alternative,
-/// `"rail"`, isn't something Cordiale has a UI path to trigger from).
+/// `source: "user"` opens the popup; the query side column sends `"rail"`
+/// (`side_whois.rs`).
 fn send_member_whois(state: &WorkerState, network: &str, nick: &str) {
     // The network comes from the row that asked, never from the selected
     // window: a query row has no channel and may sit on another network.

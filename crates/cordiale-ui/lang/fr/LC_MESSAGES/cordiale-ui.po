@@ -3957,6 +3957,14 @@ msgid "Start encrypted chat"
 msgstr "Démarrer une discussion chiffrée"
 
 msgctxt "AppWindow"
+msgid "No WHOIS details are available."
+msgstr "Aucun détail WHOIS n'est disponible."
+
+msgctxt "AppWindow"
+msgid "Loading WHOIS details…"
+msgstr "Chargement des détails WHOIS…"
+
+msgctxt "AppWindow"
 msgid "The peer could not read the last message. Ask for keys again before you send more text."
 msgstr "Votre correspondant n’a pas pu lire le dernier message. Demandez à nouveau les clés avant d’envoyer du texte."
 
