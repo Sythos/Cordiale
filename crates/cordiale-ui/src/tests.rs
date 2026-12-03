@@ -1947,6 +1947,7 @@ fn query_windows_snapshot_migrates_cache_on_case_only_nick_change() {
             server_time: Some(1),
             presence_noise: false,
             rename_to: None,
+            event_nick: None,
             encrypted: false,
         }],
     );
@@ -2075,6 +2076,7 @@ fn state_with_selected_query(
             server_time: Some(1),
             presence_noise: false,
             rename_to: None,
+            event_nick: None,
             encrypted: false,
         }],
     );
@@ -2776,6 +2778,7 @@ fn active_window_counts_clear_only_when_the_latest_row_is_visible() {
         server_time: Some(id),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     };
     state.windows.current_channel = Some(channel.clone());
@@ -13885,6 +13888,7 @@ fn read_cursor_write_back_is_forward_only() {
         server_time: Some(id),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     };
     assert_eq!(read_cursor_to_write(&mut state), None);
@@ -13932,6 +13936,7 @@ fn read_cursor_waits_until_the_newest_row_is_visible() {
         server_time: Some(9),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     };
     state.windows.current_channel = Some(key.clone());
@@ -13970,6 +13975,7 @@ fn visible_bottom_read_clears_only_the_active_window() {
         server_time: Some(9),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     };
     state.windows.current_channel = Some(active.clone());
@@ -14031,6 +14037,7 @@ fn locked_query_read_state_does_not_write_the_plain_query_cursor() {
         server_time: Some(id),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: true,
     };
     state.windows.current_query = true;
@@ -14137,6 +14144,7 @@ fn catch_up_row(id: i64) -> RenderedMessage {
         server_time: Some(id),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     }
 }
@@ -14406,6 +14414,7 @@ fn catch_up_anchors_cover_joined_channels_and_keep_the_first_one() {
         server_time: Some(id),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     };
     let mut state = WorkerState::new();
@@ -14463,6 +14472,7 @@ fn history_tail_replaces_old_rows_keeps_live_ones_and_marks_the_hole() {
         server_time: Some(id),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     };
     let mut messages = vec![line(1), line(2), line(900)];
@@ -14486,6 +14496,7 @@ fn history_tail_without_rows_leaves_the_window_alone() {
         server_time: Some(4),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     }];
     replace_with_history_tail(&mut messages, Vec::new());
@@ -15151,6 +15162,7 @@ fn history_row(id: Option<i64>, server_time: Option<i64>) -> RenderedMessage {
         server_time,
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     }
 }
@@ -15961,25 +15973,183 @@ fn query_open_ignores_targets_that_are_not_peer_nicks() {
 }
 
 #[test]
-fn member_query_action_registers_the_focus_in_a_channel_only() {
+fn member_query_action_uses_the_network_and_window_of_the_menu() {
     let mut state = WorkerState::new();
     let ui = slint::Weak::<AppWindow>::default();
-    let origin = ("libera".to_string(), "#chan".to_string());
-    state.windows.current_channel = Some(origin.clone());
-    state.windows.current_query = true;
-    upload_test_runtime().block_on(async {
-        send_member_query(&mut state, &ui, "Peer".to_string()).await;
-    });
-    assert!(state.transcript.pending_query_focus.is_none());
-    state.windows.current_query = false;
-    upload_test_runtime().block_on(async {
-        send_member_query(&mut state, &ui, "Peer".to_string()).await;
-    });
-    assert!(matches!(
-        &state.transcript.pending_query_focus,
-        Some((network, nick, _, window))
-            if network == "libera" && nick == "Peer" && *window == origin
+    state.windows.current_channel = Some(("other".to_string(), "#selected".to_string()));
+    for network in ["libera", "oftc"] {
+        let origin = (network.to_string(), "#chan".to_string());
+        upload_test_runtime().block_on(send_member_query(
+            &mut state,
+            &ui,
+            PUNCTUATED_NICK.to_string(),
+            origin.clone(),
+        ));
+        assert!(matches!(
+            &state.transcript.pending_query_focus,
+            Some((asked, nick, _, window))
+                if asked == network && nick == PUNCTUATED_NICK && *window == origin
+        ));
+    }
+    // A menu without a window sends nothing.
+    state.transcript.pending_query_focus = None;
+    upload_test_runtime().block_on(send_member_query(
+        &mut state,
+        &ui,
+        "Peer".to_string(),
+        (String::new(), String::new()),
     ));
+    assert!(state.transcript.pending_query_focus.is_none());
+}
+
+/// A nick with the punctuation IRC allows.
+const PUNCTUATED_NICK: &str = "[m]|`^{}_-\\";
+
+#[test]
+fn membership_events_keep_the_exact_nick_in_live_and_history_rows() {
+    for kind in ["join", "part", "quit"] {
+        let payload = serde_json::json!({
+            "kind": kind, "sender": PUNCTUATED_NICK, "channel": "#example",
+            "server_time": 1_000, "meta": {"userhost": "~user@192.0.2.15"}
+        });
+        let live = render_message(&payload, Some("message"));
+        let history = render_history_entry(&payload);
+        for row in [&live, &history] {
+            assert_eq!(row.event_nick.as_deref(), Some(PUNCTUATED_NICK), "{kind}");
+            assert_eq!(row.nick, None, "{kind}");
+            assert!(row.italic, "{kind}");
+            assert!(row.text.contains(PUNCTUATED_NICK), "{kind}");
+        }
+        assert_eq!(live.text, history.text, "{kind}");
+        let lines = chat_lines_model(std::slice::from_ref(&history), true);
+        let line = lines
+            .iter()
+            .find(|line| line.separator.is_empty())
+            .expect("event line");
+        assert_eq!(line.event_nick.as_str(), PUNCTUATED_NICK, "{kind}");
+        assert!(line.nick.is_empty(), "{kind}");
+    }
+    // An event without a nick has no target, and neither has another kind.
+    for payload in [
+        serde_json::json!({"kind": "join", "channel": "#example"}),
+        serde_json::json!({"kind": "quit", "sender": ""}),
+        serde_json::json!({"kind": "topic", "sender": "vjt", "body": "news"}),
+        serde_json::json!({"kind": "privmsg", "sender": "vjt", "body": "hi"}),
+    ] {
+        assert_eq!(render_message(&payload, None).event_nick, None, "{payload}");
+    }
+}
+
+#[test]
+fn event_row_with_a_link_in_the_reason_gets_the_text_overlay() {
+    let quit = serde_json::json!({
+        "kind": "quit", "sender": "vjt", "body": "see https://example.org/x"
+    });
+    let row = render_history_entry(&quit);
+    let lines = chat_lines_model(std::slice::from_ref(&row), true);
+    let line = lines
+        .iter()
+        .find(|line| line.separator.is_empty())
+        .expect("event line");
+    // The styled text takes a right press; the overlay sends it to the menu.
+    assert!(!line.selectable);
+    assert!(line.overlay_body.contains("https://example.org/x"));
+}
+
+#[test]
+fn event_row_right_click_opens_the_user_menu_without_a_member_list() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    set_headless_software_platform();
+    let nick = chat_row_nick_point(&[e2e_row(1, Some("Alice"), false, false)]);
+    for text in [
+        "\u{2192} vjt has joined #example",
+        "\u{21d0} vjt has quit (see https://example.org/x)",
+    ] {
+        // The window has no member list, as after the user left.
+        let row = RenderedMessage {
+            text: text.to_string(),
+            event_nick: Some("vjt".to_string()),
+            ..e2e_row(1, None, true, false)
+        };
+        // The time, the event text and the unused space of the row.
+        for x in [nick.x - 40., nick.x + 70., nick.x + 600.] {
+            let ui = chat_row_window(std::slice::from_ref(&row));
+            let queries = Rc::new(std::cell::Cell::new(0));
+            let record = queries.clone();
+            ui.on_member_nickname_clicked(move |_, _, _| record.set(record.get() + 1));
+            let position = slint::LogicalPosition::new(x, nick.y);
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            let before = ui.window().take_snapshot().unwrap();
+            chat_row_click(&ui, position, PointerEventButton::Right);
+            let after = ui.window().take_snapshot().unwrap();
+            assert_eq!(queries.get(), 0, "right click opened a query: {text}");
+            assert!(
+                before.as_bytes() != after.as_bytes(),
+                "no menu at {x}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn member_menu_callbacks_forward_the_network_and_window_of_the_row() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_member_callbacks(&ui, &worker_tx);
+    for network in ["libera", "oftc"] {
+        ui.invoke_member_whois_requested(PUNCTUATED_NICK.into(), network.into());
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Ok(WorkerCommand::MemberWhois { nick, network: asked })
+                if nick == PUNCTUATED_NICK && asked == network
+        ));
+        ui.invoke_member_ctcp_requested(
+            PUNCTUATED_NICK.into(),
+            "PING".into(),
+            network.into(),
+            "#chan".into(),
+        );
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Ok(WorkerCommand::MemberCtcp { nick, verb, network: asked, source_window })
+                if nick == PUNCTUATED_NICK && verb == "PING"
+                    && asked == network && source_window == "#chan"
+        ));
+        ui.invoke_member_query_requested(PUNCTUATED_NICK.into(), network.into(), "#chan".into());
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Ok(WorkerCommand::MemberQuery { nick, network: asked, source_window })
+                if nick == PUNCTUATED_NICK && asked == network && source_window == "#chan"
+        ));
+    }
+}
+
+#[test]
+fn member_ctcp_goes_to_the_network_of_the_menu() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = recording_server();
+    let (mut state, _dir) = key_request_state(&url);
+    state.windows.current_channel = Some(("other".to_string(), "#selected".to_string()));
+    let runtime = network_test_runtime();
+    for network in ["libera", "oftc"] {
+        runtime.block_on(handle_member_ctcp(
+            &state,
+            &ui,
+            PUNCTUATED_NICK.to_string(),
+            "VERSION".to_string(),
+            (network.to_string(), "#chan".to_string()),
+        ));
+    }
+    let seen = seen.lock().expect("log");
+    assert_eq!(seen.len(), 2);
+    for ((line, body), network) in seen.iter().zip(["libera", "oftc"]) {
+        let path = format!("POST /networks/{network}/channels/%23chan/messages ");
+        assert!(line.starts_with(&path), "{line}");
+        let body: Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(body["ctcp_target"], PUNCTUATED_NICK);
+    }
 }
 
 #[test]
@@ -16315,7 +16485,13 @@ fn member_query_action_does_not_start_encryption_after_the_snapshot() {
     let (url, seen) = recording_server();
     let (mut state, _dir) = key_request_state(&url);
     let runtime = network_test_runtime();
-    runtime.block_on(send_member_query(&mut state, &ui, "Peer".to_string()));
+    let origin = ("libera".to_string(), "#chan".to_string());
+    runtime.block_on(send_member_query(
+        &mut state,
+        &ui,
+        "Peer".to_string(),
+        origin,
+    ));
     assert!(e2e_send_bodies(&seen).is_empty());
     state.transcript.query_windows = vec![listed_query("Peer")];
     runtime.block_on(focus_pending_query(&mut state, &ui));
@@ -16445,6 +16621,7 @@ fn e2e_row(id: i64, nick: Option<&str>, italic: bool, encrypted: bool) -> Render
         server_time: Some(id),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted,
     }
 }

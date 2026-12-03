@@ -749,16 +749,22 @@ pub(crate) fn register_member_callbacks(
     });
 
     let tx_for_ctcp = worker_tx.clone();
-    ui.on_member_ctcp_requested(move |nick, verb| {
+    ui.on_member_ctcp_requested(move |nick, verb, network, source_window| {
         let _ = tx_for_ctcp.send(WorkerCommand::MemberCtcp {
             nick: nick.to_string(),
             verb: verb.to_string(),
+            network: network.to_string(),
+            source_window: source_window.to_string(),
         });
     });
 
     let tx_for_query = worker_tx.clone();
-    ui.on_member_query_requested(move |nick| {
-        let _ = tx_for_query.send(WorkerCommand::MemberQuery(nick.to_string()));
+    ui.on_member_query_requested(move |nick, network, source_window| {
+        let _ = tx_for_query.send(WorkerCommand::MemberQuery {
+            nick: nick.to_string(),
+            network: network.to_string(),
+            source_window: source_window.to_string(),
+        });
     });
 
     let tx_for_nickname = worker_tx.clone();

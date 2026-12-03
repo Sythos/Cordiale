@@ -602,11 +602,19 @@ enum WorkerCommand {
         nick: String,
         network: String,
     },
+    /// `network` and `source_window` come from the row or roster that
+    /// opened the menu.
     MemberCtcp {
         nick: String,
         verb: String,
+        network: String,
+        source_window: String,
     },
-    MemberQuery(String),
+    MemberQuery {
+        nick: String,
+        network: String,
+        source_window: String,
+    },
     /// A peer nickname was clicked in a chat row or channel roster. Keep the
     /// source identity from the visible row so a queued click cannot use a
     /// different selected network.
@@ -3113,11 +3121,21 @@ async fn run_worker(
                     Some(WorkerCommand::MemberWhois { nick, network }) => {
                         send_member_whois(&state, &network, &nick);
                     }
-                    Some(WorkerCommand::MemberCtcp { nick, verb }) => {
-                        handle_member_ctcp(&state, &ui, nick, verb).await;
+                    Some(WorkerCommand::MemberCtcp {
+                        nick,
+                        verb,
+                        network,
+                        source_window,
+                    }) => {
+                        handle_member_ctcp(&state, &ui, nick, verb, (network, source_window))
+                            .await;
                     }
-                    Some(WorkerCommand::MemberQuery(nick)) => {
-                        send_member_query(&mut state, &ui, nick).await;
+                    Some(WorkerCommand::MemberQuery {
+                        nick,
+                        network,
+                        source_window,
+                    }) => {
+                        send_member_query(&mut state, &ui, nick, (network, source_window)).await;
                     }
                     Some(WorkerCommand::OpenNicknameQuery {
                         nick,
@@ -8225,13 +8243,17 @@ fn send_member_whois(state: &WorkerState, network: &str, nick: &str) {
 /// Asks Grappa to open a DM window with `nick`; the resulting
 /// `query_windows_list` snapshot drives Cordiale's query rows and topic
 /// subscriptions. The query is selected once the snapshot lists it.
-async fn send_member_query(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, nick: String) {
-    if state.windows.current_query {
+/// `origin` is the network and window of the menu, never the selected ones:
+/// a queued action cannot move to another network.
+async fn send_member_query(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    nick: String,
+    origin: (String, String),
+) {
+    if origin.0.is_empty() || origin.1.is_empty() {
         return;
     }
-    let Some(origin) = state.windows.current_channel.clone() else {
-        return;
-    };
     open_query_and_focus(state, ui, origin.0.clone(), nick, origin).await;
 }
 
@@ -8243,16 +8265,19 @@ async fn handle_member_ctcp(
     ui: &slint::Weak<AppWindow>,
     nick: String,
     verb: String,
+    (network, window): (String, String),
 ) {
-    let (Some(client), Some(token), Some((network, channel))) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.windows.current_channel,
-    ) else {
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
+    if network.is_empty() || window.is_empty() {
+        return;
+    }
     let request = SendMessageRequest::ctcp(nick, &verb, None);
-    if let Err(err) = client.send_message(token, network, channel, &request).await {
+    if let Err(err) = client
+        .send_message(token, &network, &window, &request)
+        .await
+    {
         set_send_failed_status(ui, &err);
     }
 }
@@ -8849,10 +8874,23 @@ struct RenderedMessage {
     /// The new nick of a peer rename line, read from `meta.new_nick`. It is
     /// `Some` only for a valid nick; the row then shows it as an action.
     rename_to: Option<String>,
+    /// The nick of a join/part/quit line, exactly as the event names it. It
+    /// is the target of the row's user menu. It is not the author of a
+    /// message, so `nick` stays `None`.
+    event_nick: Option<String>,
     /// The message was sent or received through E2E. Only the code that
     /// validated and decrypted it, or sent it encrypted, sets this; parsed
     /// wire rows start as `false`, so an unknown state shows no lock.
     encrypted: bool,
+}
+
+/// The user that a join, part or quit event is about, or `None` for any
+/// other kind and for an event without a nick.
+fn membership_event_nick(kind: Option<&str>, nick: Option<&str>) -> Option<String> {
+    if !matches!(kind, Some("join" | "part" | "quit")) {
+        return None;
+    }
+    nick.filter(|nick| !nick.is_empty()).map(str::to_string)
 }
 
 /// Whether `nick` can be the target of a rename action: one token with no
@@ -9069,6 +9107,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             server_time: server_time(payload),
             presence_noise,
             rename_to,
+            event_nick: membership_event_nick(kind, nick),
             encrypted: false,
         };
     }
@@ -9089,6 +9128,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             server_time: server_time(payload),
             presence_noise,
             rename_to: None,
+            event_nick: None,
             encrypted: false,
         },
         (None, Some(body)) => RenderedMessage {
@@ -9100,6 +9140,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             server_time: server_time(payload),
             presence_noise,
             rename_to: None,
+            event_nick: None,
             encrypted: false,
         },
         _ => RenderedMessage {
@@ -9113,6 +9154,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             server_time: server_time(payload),
             presence_noise,
             rename_to: None,
+            event_nick: None,
             encrypted: false,
         },
     }
@@ -10869,10 +10911,12 @@ fn chat_line_from_message(
     // and mixes bold and plain runs shows all runs in plain weight, so the
     // selection stays under the glyphs. Colors stay.
     let mut runs = runs;
+    // Rows with a user menu: a sender's row and a join, part or quit row.
+    let has_menu = message.nick.is_some() || message.event_nick.is_some();
     if !incoming
         && rename_target.is_empty()
         && !has_uniform_weight(&runs)
-        && (message.nick.is_some() || row_links(&visible_body_text(&runs), channels).is_empty())
+        && (has_menu || row_links(&visible_body_text(&runs), channels).is_empty())
     {
         for run in &mut runs {
             run.2 = false;
@@ -10893,7 +10937,7 @@ fn chat_line_from_message(
     // transparent text input over it, so the same text can be selected. The
     // input has one weight, so a mixed-weight row was made plain above. The input
     // takes the clicks: the row reads a click on a link from the cursor, and
-    // its menu opens the links too, so a row with links needs a sender.
+    // its menu opens the links too, so a row with links needs a menu.
     let visible_body = visible_body_text(&runs);
     // The input over the styled text maps a click to one wrapped paragraph,
     // so a row with line breaks has no input and keeps its links as links.
@@ -10902,7 +10946,7 @@ fn chat_line_from_message(
         && !incoming
         && rename_target.is_empty()
         && has_uniform_weight(&runs)
-        && (message.nick.is_some() || row_links(&visible_body, channels).is_empty());
+        && (has_menu || row_links(&visible_body, channels).is_empty());
     // The styled text shows a line break as a space, so the input does too:
     // a different break would move the glyphs under the selection.
     let overlay_body = if overlay {
@@ -10934,6 +10978,7 @@ fn chat_line_from_message(
         timestamp: message.timestamp.clone().into(),
         timestamp_color: muted_color(dark_theme),
         nick: nick.into(),
+        event_nick: message.event_nick.clone().unwrap_or_default().into(),
         nick_prefix: nick_prefix.into(),
         nick_color: nick_color_value,
         italic: message.italic,
