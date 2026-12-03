@@ -2114,6 +2114,8 @@ export component AppWindow inherits Window {
     // Details of another peer never show under the active query.
     property <bool> side-whois-matches: side-whois-network == window-source-network
         && side-whois-nick == current-query-peer-nick;
+    property <bool> side-whois-ready: current-query && side-whois-matches
+        && side-whois-state == "ready";
     // Archive of one network (`/archive`). `archive-confirm-target` is the
     // row awaiting delete confirmation, set and cleared by the screen itself.
     in property <string> archive-network: "";
@@ -7078,7 +7080,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if current-query && side-whois-matches && side-whois-state == "ready" : ListView {
+            if side-whois-ready : ListView {
                 vertical-stretch: 1;
                 for row in side-whois-rows : Text {
                     text: row.label == ""
@@ -7089,7 +7091,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if current-query && !(side-whois-matches && side-whois-state == "ready") : Text {
+            if current-query && !side-whois-ready : Text {
                 text: side-whois-matches && side-whois-state == "unavailable"
                     ? @tr("No WHOIS details are available.")
                     : @tr("Loading WHOIS details…");
@@ -7100,8 +7102,7 @@ export component AppWindow inherits Window {
 
             // Keep the global Actions row anchored at the bottom even when
             // the selected window isn't joined and the roster is hidden.
-            if (!current-window-is-joined && !current-query)
-                || (current-query && !(side-whois-matches && side-whois-state == "ready")) : Rectangle {
+            if (!current-window-is-joined || current-query) && !side-whois-ready : Rectangle {
                 vertical-stretch: 1;
                 background: transparent;
             }

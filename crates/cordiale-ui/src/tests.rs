@@ -18723,7 +18723,7 @@ fn compose_row_and_actions_row_stay_anchored_to_the_bottom() {
         .expect("send button");
     assert!(tail.chars().all(|c| c == '}' || c.is_whitespace()));
     let spacer = slint
-        .split("if !current-window-is-joined || current-query : Rectangle {")
+        .split("if (!current-window-is-joined || current-query) && !side-whois-ready : Rectangle {")
         .nth(1)
         .and_then(|rest| rest.lines().nth(1))
         .expect("spacer");

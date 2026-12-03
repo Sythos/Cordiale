@@ -16,7 +16,8 @@ use super::*;
 /// How long received details stay current. A later selection asks again.
 pub(crate) const SIDE_WHOIS_FRESH: Duration = Duration::from_secs(300);
 
-/// How long an unanswered or refused request stops a new one.
+/// How long a request without details stops a new one: no reply, a refusal,
+/// or a reply that tells nothing about the peer.
 pub(crate) const SIDE_WHOIS_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +52,15 @@ impl Entry {
             Self::Unavailable { at } => now.duration_since(*at) < SIDE_WHOIS_RETRY,
         }
     }
+}
+
+/// Whether a reply tells anything about the peer. An unknown nick gives a
+/// bundle with only the 401 line.
+fn has_details(bundle: &WhoisBundle) -> bool {
+    whois_bundle_view(bundle)
+        .rows
+        .iter()
+        .any(|(label, value)| !label.is_empty() || !value.starts_with("401 "))
 }
 
 /// The peer of the active query.
@@ -127,18 +137,7 @@ impl SideWhois {
         };
         let (state, rows) = match self.entries.get(&target.key) {
             Some(Entry::Pending { .. }) => ("loading", Vec::new()),
-            Some(Entry::Ready { bundle, .. }) => {
-                let rows = whois_bundle_view(bundle).rows;
-                // An unknown nick gives a bundle with only the 401 line.
-                let details = rows
-                    .iter()
-                    .any(|(label, value)| !label.is_empty() || !value.starts_with("401 "));
-                if details {
-                    ("ready", rows)
-                } else {
-                    ("unavailable", Vec::new())
-                }
-            }
+            Some(Entry::Ready { bundle, .. }) => ("ready", whois_bundle_view(bundle).rows),
             Some(Entry::Unavailable { .. }) | None => ("unavailable", Vec::new()),
         };
         SideWhoisView {
@@ -165,13 +164,15 @@ impl SideWhois {
             network: bundle.network.clone(),
             nick: casemapping.fold(&bundle.target),
         };
-        self.entries.insert(
-            key,
+        let entry = if has_details(&bundle) {
             Entry::Ready {
                 bundle: Box::new(bundle),
                 at: now,
-            },
-        );
+            }
+        } else {
+            Entry::Unavailable { at: now }
+        };
+        self.entries.insert(key, entry);
     }
 
     /// Adds an avatar that the server cached after the reply.
@@ -559,6 +560,12 @@ mod tests {
         unknown.extra_lines = Some(vec![(401, "No such nick/channel".to_string())]);
         accept(&mut state, unknown, now);
         assert_eq!(state.panels.side_whois.view().state, "unavailable");
+
+        // Such a reply stops a new request only for the short time.
+        let side = &state.panels.side_whois;
+        let entry = &side.entries[&side.active.as_ref().expect("a query").key];
+        assert!(entry.is_current(now + Duration::from_secs(1)));
+        assert!(!entry.is_current(now + SIDE_WHOIS_RETRY));
     }
 
     #[test]
