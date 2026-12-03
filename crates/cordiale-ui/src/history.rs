@@ -683,6 +683,7 @@ pub(crate) fn replace_with_history_tail(
         server_time: first.server_time,
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     };
     messages.retain(|message| message.message_id.is_some_and(|id| id > newest));

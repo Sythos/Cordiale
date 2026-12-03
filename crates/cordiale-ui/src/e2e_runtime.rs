@@ -990,6 +990,7 @@ pub(crate) fn locked_row_with_drop(
         server_time: message.sent_at.checked_mul(1000),
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: true,
     }
 }
@@ -1007,6 +1008,7 @@ pub(crate) fn incoming_progress_row(nick: &str) -> RenderedMessage {
         server_time: None,
         presence_noise: false,
         rename_to: None,
+        event_nick: None,
         encrypted: false,
     }
 }
@@ -6300,6 +6302,7 @@ mod tests {
             server_time: None,
             presence_noise: false,
             rename_to: None,
+            event_nick: None,
             encrypted,
         };
         state
