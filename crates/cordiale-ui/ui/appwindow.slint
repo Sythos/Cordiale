@@ -5959,7 +5959,9 @@ export component AppWindow inherits Window {
                             }
 
                             HorizontalLayout {
-                                alignment: start;
+                                // A date separator spans the pane. A message row
+                                // packs its cells at the left.
+                                alignment: line.separator != "" ? LayoutAlignment.stretch : LayoutAlignment.start;
                                 spacing: 0px;
 
                                 // A date separator: a thin line on each side of the
@@ -6042,6 +6044,8 @@ export component AppWindow inherits Window {
                                 // Always present so the row can reach it; it draws
                                 // nothing and has no width when the row has no sender.
                                 row-menu := MemberContextMenu {
+                                    // No share of the width of a date separator.
+                                    horizontal-stretch: 0;
                                     target-nick: line.nick;
                                     source-network: window-source-network;
                                     source-window: window-source-target;

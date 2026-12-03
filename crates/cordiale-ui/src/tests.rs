@@ -18889,6 +18889,101 @@ fn rendered_date_separator_adds_one_row_with_no_blank_band() {
     );
 }
 
+/// The first and last run of `color` in the pixel row of the snapshot where
+/// that color spans the most columns, as `(start, end)` with the end
+/// excluded. In a divider row these are the lines on each side of the label:
+/// the label itself never reaches as far as the lines.
+fn divider_lines(
+    snapshot: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+    color: (u8, u8, u8),
+) -> ((usize, usize), (usize, usize)) {
+    let matches = |pixel: &slint::Rgba8Pixel| (pixel.r, pixel.g, pixel.b) == color;
+    let row = snapshot
+        .as_slice()
+        .chunks(snapshot.width() as usize)
+        .max_by_key(|row| {
+            let first = row.iter().position(matches)?;
+            Some(row.iter().rposition(matches)? - first)
+        })
+        .expect("a rendered window");
+    let first = row.iter().position(matches).expect("a divider line");
+    let last = row.iter().rposition(matches).expect("a divider line") + 1;
+    let first_end = first + row[first..].iter().take_while(|p| matches(p)).count();
+    let last_start = last - row[..last].iter().rev().take_while(|p| matches(p)).count();
+    ((first, first_end), (last_start, last))
+}
+
+#[test]
+fn rendered_date_separator_spans_the_pane_with_a_centered_label() {
+    set_headless_software_platform();
+    let row = |id, day, minute| RenderedMessage {
+        nick: Some("alice".to_string()),
+        text: "hello world".to_string(),
+        ..dated_row(id, (2026, 11, day), (9, minute), false)
+    };
+    let date_color = (255, 0, 255);
+    let unread_color = (0, 255, 0);
+    let long_label = "Wednesday, 2026-11-18 ".repeat(20);
+    for label in [None, Some(long_label.as_str())] {
+        let mut lines = chat_lines_model(&[row(1, 15, 0), row(2, 16, 1)], true);
+        assert_eq!(separator_positions(&lines), vec![1]);
+        lines[1].timestamp_color = slint::Color::from_rgb_u8(255, 0, 255);
+        if let Some(label) = label {
+            lines[1].separator = label.into();
+        }
+        // The unread divider spans the pane: it is the reference width.
+        lines[2].timestamp_color = slint::Color::from_rgb_u8(0, 255, 0);
+        lines[2].reply_id = "first-unread".into();
+
+        let ui = AppWindow::new().unwrap();
+        ui.set_screen("connected".into());
+        ui.set_has_selected_channel(true);
+        ui.set_theme("dark".into());
+        ui.set_chat_lines(Rc::new(slint::VecModel::from(lines)).into());
+        ui.show().unwrap();
+        let mut widths = Vec::new();
+        // A wide pane, a resize and a narrow pane.
+        for window_width in [1200., 900., 660.] {
+            ui.window()
+                .set_size(slint::LogicalSize::new(window_width, 700.));
+            let settle = || {
+                for _ in 0..3 {
+                    slint::platform::update_timers_and_animations();
+                    ui.window().take_snapshot().unwrap();
+                }
+            };
+            settle();
+            ui.set_unread_divider_label(ui.get_current_channel_label());
+            ui.set_unread_divider_count(1);
+            ui.set_unread_divider_id("first-unread".into());
+            settle();
+            let snapshot = ui.window().take_snapshot().unwrap();
+            let (left, right) = divider_lines(&snapshot, date_color);
+            let (unread_left, unread_right) = divider_lines(&snapshot, unread_color);
+            assert_eq!(
+                (left.0, right.1),
+                (unread_left.0, unread_right.1),
+                "the date separator does not span the pane at {window_width}"
+            );
+            let (left_width, right_width) = (left.1 - left.0, right.1 - right.0);
+            assert!(
+                // 8 pixels is the minimum, less one for rounding.
+                left.1 < right.0 && left_width >= 7 && right_width >= 7,
+                "no line on each side of the label: {left:?} {right:?}"
+            );
+            assert!(
+                left_width.abs_diff(right_width) <= 2,
+                "the label is not centered: {left:?} {right:?}"
+            );
+            widths.push(right.1 - left.0);
+        }
+        assert!(
+            widths[0] > widths[1] && widths[1] > widths[2],
+            "the separator does not follow the pane: {widths:?}"
+        );
+    }
+}
+
 #[test]
 fn rendered_rows_keep_their_height_after_selection_and_theme_change() {
     set_headless_software_platform();
