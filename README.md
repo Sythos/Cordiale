@@ -48,10 +48,10 @@ pick, as in Cicchetto.
 In the chat, a message is selectable in place, also with links or mixed
 colors: drag over the time, the nick or the text, or use Shift with the arrow
 keys, then press Ctrl+C (Cmd+C on macOS). A plain click on a nick still opens
-its action. In a row with a link and a sender, the text input takes the clicks:
-right-click the row and pick the link to open it. A row that mixes bold and
-plain text shows all its text in plain weight, so it can be selected in place
-too. Drag from one row past its
+its action. In a row with a link and a sender, or in a join, part or quit row
+with a link, the text input takes the clicks: right-click the row and pick the
+link to open it. A row that mixes bold and plain text shows all its text in
+plain weight, so it can be selected in place too. Drag from one row past its
 edge to pick whole rows;
 Ctrl+C copies them with time and nick, and Escape drops the pick.
 
@@ -59,6 +59,10 @@ Ctrl+C copies them with time and nick, and Escape drops the pick.
 snapshot contains the currently loaded messages with timestamps and nicknames.
 Select with the mouse or keyboard and use **Copy** or Ctrl+C (Cmd+C on macOS).
 **Back** or Escape returns to the chat; its formatted messages and links stay intact.
+
+Right-click a join, part or quit row to open the user menu for the nick of that
+event. The menu works after the user leaves the channel. It sends WHOIS, CTCP
+and Query to the network of the row, and it has no message actions.
 
 Right-click a sender in the chat and **Reply** drops a Cicchetto-style quote
 into that window's draft, ready to edit before sending; the same nick menu in
