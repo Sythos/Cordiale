@@ -3666,6 +3666,8 @@ async fn finish_connect(
             state.transcript.catch_up_anchors.clear();
             state.transcript.catch_up_attempts.clear();
             state.prefs.notification_prefs = None;
+            // The aliases belong to the account.
+            state.prefs.aliases = None;
             state.windows.current_query = false;
             state.windows.current_query_ready = false;
             state.windows.current_channel = None;
@@ -3741,6 +3743,9 @@ async fn finish_connect(
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                // The command picker must not list the aliases of an
+                // earlier account.
+                ui.set_settings_aliases(slint::ModelRc::default());
             });
             sync_presence_pins(state).await;
             handle_load_notification_prefs(state, ui).await;
@@ -3760,6 +3765,8 @@ async fn finish_connect(
                         }
                     });
                 }
+                load_picker_aliases(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session)
+                    .await;
                 load_personal_prefs(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session)
                     .await;
                 let ttl = prefs_client.fetch_upload_ttl(&prefs_token).await;
@@ -7389,15 +7396,7 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         None => false,
     };
 
-    let alias_rows: Option<Vec<AliasRow>> = aliases.map(|aliases| {
-        aliases
-            .into_iter()
-            .map(|(command, expansion)| AliasRow {
-                command: command.into(),
-                expansion: expansion.into(),
-            })
-            .collect()
-    });
+    let alias_rows = aliases.map(alias_rows);
 
     let (vhost_rows, vhost_state, vhost_error) = vhost_panel(vhost);
 
@@ -7517,6 +7516,38 @@ fn mark_prefs_loaded(session: u64) -> bool {
 pub(crate) fn loaded_prefs_session() -> Option<u64> {
     let loaded = PREFS_LOADED_SESSION.load(std::sync::atomic::Ordering::SeqCst);
     (loaded != 0 && prefs_session_matches(loaded)).then_some(loaded)
+}
+
+/// The aliases as the rows of Settings, which the command picker reads too.
+fn alias_rows(aliases: HashMap<String, String>) -> Vec<AliasRow> {
+    aliases
+        .into_iter()
+        .map(|(command, expansion)| AliasRow {
+            command: command.into(),
+            expansion: expansion.into(),
+        })
+        .collect()
+}
+
+/// Loads the account's aliases at sign-in, so the command picker lists them
+/// before the user opens Settings.
+async fn load_picker_aliases(
+    client: &GrappaClient,
+    token: &str,
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+) {
+    match client.fetch_aliases(token).await {
+        Ok(aliases) => {
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                if prefs_session_matches(session) {
+                    let rows = Rc::new(slint::VecModel::from(alias_rows(aliases)));
+                    ui.set_settings_aliases(rows.into());
+                }
+            });
+        }
+        Err(err) => persistence::log_line(&format!("aliases fetch failed: {err:?}")),
+    }
 }
 
 /// Loads the account's away/leave messages, auto-away delay and

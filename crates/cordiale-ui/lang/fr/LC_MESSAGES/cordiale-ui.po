@@ -4510,3 +4510,267 @@ msgstr "Colle un lien d’invitation à un canal de ce serveur."
 msgctxt "AppWindow"
 msgid "Invite link"
 msgstr "Lien d’invitation"
+
+msgctxt "AppWindow"
+msgid "Send an action to this window"
+msgstr "Envoyer une action dans cette fenêtre"
+
+msgctxt "AppWindow"
+msgid "Send a private message"
+msgstr "Envoyer un message privé"
+
+msgctxt "AppWindow"
+msgid "Send a notice"
+msgstr "Envoyer une notice"
+
+msgctxt "AppWindow"
+msgid "Open or close a private window"
+msgstr "Ouvrir ou fermer une fenêtre privée"
+
+msgctxt "AppWindow"
+msgid "Join one or more channels"
+msgstr "Rejoindre un ou plusieurs salons"
+
+msgctxt "AppWindow"
+msgid "Leave a channel"
+msgstr "Quitter un salon"
+
+msgctxt "AppWindow"
+msgid "Leave a channel and join it again"
+msgstr "Quitter un salon puis le rejoindre"
+
+msgctxt "AppWindow"
+msgid "Show, set or clear the topic"
+msgstr "Afficher, définir ou effacer le sujet"
+
+msgctxt "AppWindow"
+msgid "Change your nickname"
+msgstr "Changer de pseudo"
+
+msgctxt "AppWindow"
+msgid "Set or remove your away status"
+msgstr "Activer ou retirer l’état d’absence"
+
+msgctxt "AppWindow"
+msgid "Send a CTCP request"
+msgstr "Envoyer une requête CTCP"
+
+msgctxt "AppWindow"
+msgid "Measure the reply time of a target"
+msgstr "Mesurer le temps de réponse d’une cible"
+
+msgctxt "AppWindow"
+msgid "Give operator status"
+msgstr "Donner le statut d’opérateur"
+
+msgctxt "AppWindow"
+msgid "Remove operator status"
+msgstr "Retirer le statut d’opérateur"
+
+msgctxt "AppWindow"
+msgid "Give voice"
+msgstr "Donner la parole (voice)"
+
+msgctxt "AppWindow"
+msgid "Remove voice"
+msgstr "Retirer la parole (voice)"
+
+msgctxt "AppWindow"
+msgid "Remove a user from the channel"
+msgstr "Expulser un utilisateur du salon"
+
+msgctxt "AppWindow"
+msgid "Ban a user and remove it from the channel"
+msgstr "Bannir un utilisateur et l’expulser du salon"
+
+msgctxt "AppWindow"
+msgid "Ban a nickname or a mask"
+msgstr "Bannir un pseudo ou un masque"
+
+msgctxt "AppWindow"
+msgid "Remove a ban"
+msgstr "Retirer un bannissement"
+
+msgctxt "AppWindow"
+msgid "Show or change modes"
+msgstr "Afficher ou changer les modes"
+
+msgctxt "AppWindow"
+msgid "Show or change your user modes"
+msgstr "Afficher ou changer vos modes utilisateur"
+
+msgctxt "AppWindow"
+msgid "List the users of a channel"
+msgstr "Lister les utilisateurs d’un salon"
+
+msgctxt "AppWindow"
+msgid "Send a raw IRC line"
+msgstr "Envoyer une ligne IRC brute"
+
+msgctxt "AppWindow"
+msgid "Sign in as an IRC operator"
+msgstr "Se connecter comme opérateur IRC"
+
+msgctxt "AppWindow"
+msgid "Disconnect a user from the network (operator)"
+msgstr "Déconnecter un utilisateur du réseau (opérateur)"
+
+msgctxt "AppWindow"
+msgid "Ask for server statistics"
+msgstr "Demander les statistiques du serveur"
+
+msgctxt "AppWindow"
+msgid "Reload the server configuration (operator)"
+msgstr "Recharger la configuration du serveur (opérateur)"
+
+msgctxt "AppWindow"
+msgid "Connect a network"
+msgstr "Connecter un réseau"
+
+msgctxt "AppWindow"
+msgid "Disconnect a network"
+msgstr "Déconnecter un réseau"
+
+msgctxt "AppWindow"
+msgid "Disconnect a network and connect it again"
+msgstr "Déconnecter un réseau puis le reconnecter"
+
+msgctxt "AppWindow"
+msgid "Disconnect all networks and sign out"
+msgstr "Déconnecter tous les réseaux et fermer la session"
+
+msgctxt "AppWindow"
+msgid "Manage end-to-end encryption"
+msgstr "Gérer le chiffrement de bout en bout"
+
+msgctxt "AppWindow"
+msgid "Add a highlight word"
+msgstr "Ajouter un mot à mettre en évidence"
+
+msgctxt "AppWindow"
+msgid "Remove a highlight word"
+msgstr "Retirer un mot mis en évidence"
+
+msgctxt "AppWindow"
+msgid "Ignore messages from a mask"
+msgstr "Ignorer les messages d’un masque"
+
+msgctxt "AppWindow"
+msgid "Stop ignoring a mask"
+msgstr "Ne plus ignorer un masque"
+
+msgctxt "AppWindow"
+msgid "Share the current radio track"
+msgstr "Partager le morceau diffusé par la radio"
+
+msgctxt "AppWindow"
+msgid "Show or set the notification sound"
+msgstr "Afficher ou définir le son de notification"
+
+msgctxt "AppWindow"
+msgid "Watch when users come online"
+msgstr "Surveiller la connexion d’utilisateurs"
+
+msgctxt "AppWindow"
+msgid "Define or replace an alias"
+msgstr "Définir ou remplacer un alias"
+
+msgctxt "AppWindow"
+msgid "Remove an alias"
+msgstr "Supprimer un alias"
+
+msgctxt "AppWindow"
+msgid "Send an action to all joined channels"
+msgstr "Envoyer une action à tous les salons rejoints"
+
+msgctxt "AppWindow"
+msgid "Send a message to all joined channels"
+msgstr "Envoyer un message à tous les salons rejoints"
+
+msgctxt "AppWindow"
+msgid "Talk to ChanServ"
+msgstr "Écrire à ChanServ"
+
+msgctxt "AppWindow"
+msgid "Talk to NickServ"
+msgstr "Écrire à NickServ"
+
+msgctxt "AppWindow"
+msgid "Talk to MemoServ"
+msgstr "Écrire à MemoServ"
+
+msgctxt "AppWindow"
+msgid "Talk to OperServ"
+msgstr "Écrire à OperServ"
+
+msgctxt "AppWindow"
+msgid "Talk to HelpServ"
+msgstr "Écrire à HelpServ"
+
+msgctxt "AppWindow"
+msgid "Talk to RootServ"
+msgstr "Écrire à RootServ"
+
+msgctxt "AppWindow"
+msgid "Show the server links of the network"
+msgstr "Afficher les liens entre serveurs du réseau"
+
+msgctxt "AppWindow"
+msgid "Recover your identity on the network"
+msgstr "Récupérer votre identité sur le réseau"
+
+msgctxt "AppWindow"
+msgid "Show your mentions"
+msgstr "Afficher vos mentions"
+
+msgctxt "AppWindow"
+msgid "Show the archived windows"
+msgstr "Afficher les fenêtres archivées"
+
+msgctxt "AppWindow"
+msgid "Search the channel list"
+msgstr "Chercher dans la liste des salons"
+
+msgctxt "AppWindow"
+msgid "List the users with their details"
+msgstr "Lister les utilisateurs avec leurs détails"
+
+msgctxt "AppWindow"
+msgid "Show information about the server"
+msgstr "Afficher les informations du serveur"
+
+msgctxt "AppWindow"
+msgid "Show the server version"
+msgstr "Afficher la version du serveur"
+
+msgctxt "AppWindow"
+msgid "Show information about a user"
+msgstr "Afficher les informations d’un utilisateur"
+
+msgctxt "AppWindow"
+msgid "Show information about a user who left"
+msgstr "Afficher les informations d’un utilisateur parti"
+
+msgctxt "AppWindow"
+msgid "Show the ban list of a channel"
+msgstr "Afficher la liste des bannis d’un salon"
+
+msgctxt "AppWindow"
+msgid "Show the message of the day"
+msgstr "Afficher le message du jour"
+
+msgctxt "AppWindow"
+msgid "Show the server administrator details"
+msgstr "Afficher les coordonnées de l’administrateur"
+
+msgctxt "AppWindow"
+msgid "Invite a user to a channel"
+msgstr "Inviter un utilisateur dans un salon"
+
+msgctxt "AppWindow"
+msgid "Show user counts of the network"
+msgstr "Afficher le nombre d’utilisateurs du réseau"
+
+msgctxt "AppWindow"
+msgid "Alias for {}"
+msgstr "Alias de {}"

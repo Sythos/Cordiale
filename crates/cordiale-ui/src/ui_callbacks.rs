@@ -620,6 +620,7 @@ pub(crate) fn register_navigation_callbacks(
             ui.set_window_invite_inviter("".into());
             ui.set_recover_visible(false);
             ui.set_dcc_offers(slint::ModelRc::default());
+            ui.set_settings_aliases(slint::ModelRc::default());
             ui.set_personal_prefs_loaded(false);
             ui.set_server_upload_limits_known(false);
             ui.set_server_auto_away_default("".into());
@@ -1464,12 +1465,21 @@ pub(crate) fn register_composer_callbacks(
 /// just typed in the compose box.
 fn update_command_picker(ui: &AppWindow, usage: &command_usage::CommandUsage, text: &str) {
     let suggestions: Vec<CommandSuggestion> = command_usage::picker_prefix(text)
-        .map(|prefix| usage.suggestions(prefix))
+        .map(|prefix| {
+            use slint::Model as _;
+            let aliases = ui
+                .get_settings_aliases()
+                .iter()
+                .map(|row| (row.command.to_string(), row.expansion.to_string()))
+                .collect::<std::collections::HashMap<_, _>>();
+            usage.rows(prefix, &aliases)
+        })
         .unwrap_or_default()
         .into_iter()
-        .map(|info| CommandSuggestion {
-            name: info.name.into(),
-            syntax: info.syntax.into(),
+        .map(|row| CommandSuggestion {
+            name: row.name.into(),
+            syntax: row.syntax.into(),
+            expansion: row.expansion.into(),
         })
         .collect();
     ui.set_command_picker_open(!suggestions.is_empty());

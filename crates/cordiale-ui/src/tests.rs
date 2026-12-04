@@ -19881,6 +19881,56 @@ fn sending_a_message_asks_for_the_focus_in_the_compose_field() {
 }
 
 #[test]
+fn every_command_of_the_picker_has_a_description() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    for info in cordiale_core::slash::COMMANDS {
+        assert_ne!(
+            ui.invoke_command_help(info.name.into()),
+            "",
+            "{}",
+            info.name
+        );
+    }
+}
+
+#[test]
+fn the_picker_describes_commands_and_aliases() {
+    use slint::Model as _;
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    let aliases = HashMap::from([
+        ("hop".to_string(), "cycle $*".to_string()),
+        ("caf\u{e9}".to_string(), "join #cafe".to_string()),
+    ]);
+    ui.set_settings_aliases(Rc::new(slint::VecModel::from(alias_rows(aliases))).into());
+
+    ui.invoke_compose_text_changed("/join".into());
+    let command = ui.get_command_suggestions().row_data(0).unwrap();
+    assert_eq!(command.syntax, "/join <#channel>[,<#channel>] [key]");
+    assert_eq!(
+        ui.invoke_command_description(command),
+        ui.invoke_command_help("join".into())
+    );
+
+    ui.invoke_compose_text_changed("/hop".into());
+    let alias = ui.get_command_suggestions().row_data(0).unwrap();
+    assert_eq!(alias.name, "hop");
+    assert_eq!(alias.expansion, "/cycle $*");
+    assert!(ui.invoke_command_description(alias).contains("/cycle $*"));
+
+    // A name with a character outside ASCII keeps its row while typed.
+    ui.invoke_compose_text_changed("/caf\u{e9}".into());
+    let alias = ui.get_command_suggestions().row_data(0).unwrap();
+    assert_eq!(alias.name, "caf\u{e9}");
+    assert!(ui.invoke_command_description(alias).contains("/join #cafe"));
+}
+
+#[test]
 fn typing_continues_after_a_bracket_and_after_enter() {
     use slint::platform::WindowEvent;
     set_headless_software_platform();
