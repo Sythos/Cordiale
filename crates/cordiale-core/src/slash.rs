@@ -4,7 +4,7 @@
 //! reply screen (`/whois`, `/who`, ...) are recognized before this parser.
 //! User aliases are expanded first, by [`expand_aliases`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// One parsed slash command. `None` from [`parse`] means the line isn't a
 /// command at all and goes out as a plain message.
@@ -851,19 +851,7 @@ pub fn expand_aliases(
         if lower == "alias" || lower == "unalias" {
             break;
         }
-        let Some(template) = aliases
-            .iter()
-            .find_map(|(name, expansion)| {
-                name.trim_start_matches('/')
-                    .eq_ignore_ascii_case(&lower)
-                    .then_some(expansion.as_str())
-            })
-            .or_else(|| {
-                BUILTIN_ALIASES
-                    .iter()
-                    .find_map(|(name, expansion)| (*name == lower).then_some(*expansion))
-            })
-        else {
+        let Some(template) = alias_template(&lower, aliases) else {
             break;
         };
         if depth >= MAX_ALIAS_DEPTH {
@@ -891,6 +879,80 @@ pub fn expand_aliases(
     } else {
         format!("/{verb} {rest}")
     })
+}
+
+/// The template of the alias `name` (without the slash, lower case): the
+/// user's alias first, then the built-in one.
+fn alias_template<'a>(name: &str, aliases: &'a HashMap<String, String>) -> Option<&'a str> {
+    aliases
+        .iter()
+        .find_map(|(alias, expansion)| {
+            alias
+                .trim_start_matches('/')
+                .eq_ignore_ascii_case(name)
+                .then_some(expansion.as_str())
+        })
+        .or_else(|| {
+            BUILTIN_ALIASES
+                .iter()
+                .find_map(|(alias, expansion)| (*alias == name).then_some(*expansion))
+        })
+}
+
+/// One alias the compose line expands, for the command picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasInfo {
+    /// The name, without the slash, in lower case.
+    pub name: String,
+    /// The command the alias expands to, as written: the placeholders stay.
+    /// An alias that leads to another alias shows each step, joined by ` → `.
+    pub expansion: String,
+}
+
+/// The user and built-in aliases whose name starts with `prefix` (without
+/// the slash, any case), in name order. It only reads the templates: nothing
+/// is substituted or run.
+pub fn matching_aliases(prefix: &str, aliases: &HashMap<String, String>) -> Vec<AliasInfo> {
+    let prefix = prefix.to_ascii_lowercase();
+    let names: BTreeSet<String> = aliases
+        .keys()
+        .map(String::as_str)
+        .chain(BUILTIN_ALIASES.iter().map(|(name, _)| *name))
+        .map(|name| name.trim_start_matches('/').to_ascii_lowercase())
+        // `/alias` and `/unalias` are never expanded.
+        .filter(|name| !matches!(name.as_str(), "" | "alias" | "unalias"))
+        .filter(|name| !name.contains(char::is_whitespace) && name.starts_with(&prefix))
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let expansion = alias_preview(&name, aliases)?;
+            Some(AliasInfo { name, expansion })
+        })
+        .collect()
+}
+
+/// The steps the alias `name` goes through, or `None` when it is not an
+/// alias. A loop, or a chain deeper than [`MAX_ALIAS_DEPTH`], ends in `…`.
+fn alias_preview(name: &str, aliases: &HashMap<String, String>) -> Option<String> {
+    let mut seen = vec![name.to_string()];
+    let mut steps: Vec<String> = Vec::new();
+    let mut template = alias_template(name, aliases);
+    while let Some(current) = template {
+        let current = current.trim().trim_start_matches('/');
+        steps.push(format!("/{current}"));
+        let verb = split_word(current).0.to_ascii_lowercase();
+        if matches!(verb.as_str(), "alias" | "unalias") {
+            break;
+        }
+        template = alias_template(&verb, aliases);
+        if template.is_some() && (seen.contains(&verb) || steps.len() >= MAX_ALIAS_DEPTH) {
+            steps.push("…".to_string());
+            break;
+        }
+        seen.push(verb);
+    }
+    (!steps.is_empty()).then(|| steps.join(" → "))
 }
 
 /// Fills an alias template from the arguments typed after it and the window
@@ -1572,6 +1634,46 @@ mod tests {
                 assert!(seen.insert(*word), "{word}");
             }
         }
+    }
+
+    #[test]
+    fn matching_aliases_show_the_unexpanded_command() {
+        let aliases: HashMap<String, String> = [
+            ("/Hi", "/msg $1 hello $2-"),
+            ("greet", "hi bob"),
+            ("alias", "quit"),
+        ]
+        .into_iter()
+        .map(|(name, expansion)| (name.to_string(), expansion.to_string()))
+        .collect();
+        let found = |prefix: &str| -> Vec<(String, String)> {
+            matching_aliases(prefix, &aliases)
+                .into_iter()
+                .map(|alias| (alias.name, alias.expansion))
+                .collect()
+        };
+        let pair = |name: &str, expansion: &str| (name.to_string(), expansion.to_string());
+        assert_eq!(
+            found(""),
+            vec![
+                pair("greet", "/hi bob → /msg $1 hello $2-"),
+                pair("hi", "/msg $1 hello $2-"),
+                pair("onotice", "/notice @$C $*"),
+            ]
+        );
+        assert_eq!(found("HI"), vec![pair("hi", "/msg $1 hello $2-")]);
+        assert!(found("frob").is_empty());
+    }
+
+    #[test]
+    fn matching_aliases_prefer_the_user_and_stop_a_loop() {
+        let aliases: HashMap<String, String> = [("onotice", "say $*"), ("join", "join $1 key")]
+            .into_iter()
+            .map(|(name, expansion)| (name.to_string(), expansion.to_string()))
+            .collect();
+        let found = matching_aliases("", &aliases);
+        assert_eq!(found[0].expansion, "/join $1 key → …");
+        assert_eq!(found[1].expansion, "/say $*");
     }
 
     #[test]
