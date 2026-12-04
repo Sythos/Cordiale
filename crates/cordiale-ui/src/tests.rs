@@ -19903,7 +19903,10 @@ fn the_picker_describes_commands_and_aliases() {
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
     ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
-    let aliases = HashMap::from([("hop".to_string(), "cycle $*".to_string())]);
+    let aliases = HashMap::from([
+        ("hop".to_string(), "cycle $*".to_string()),
+        ("caf\u{e9}".to_string(), "join #cafe".to_string()),
+    ]);
     ui.set_settings_aliases(Rc::new(slint::VecModel::from(alias_rows(aliases))).into());
 
     ui.invoke_compose_text_changed("/join".into());
@@ -19919,6 +19922,12 @@ fn the_picker_describes_commands_and_aliases() {
     assert_eq!(alias.name, "hop");
     assert_eq!(alias.expansion, "/cycle $*");
     assert!(ui.invoke_command_description(alias).contains("/cycle $*"));
+
+    // A name with a character outside ASCII keeps its row while typed.
+    ui.invoke_compose_text_changed("/caf\u{e9}".into());
+    let alias = ui.get_command_suggestions().row_data(0).unwrap();
+    assert_eq!(alias.name, "caf\u{e9}");
+    assert!(ui.invoke_command_description(alias).contains("/join #cafe"));
 }
 
 #[test]

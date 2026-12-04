@@ -103,14 +103,12 @@ impl From<AliasInfo> for PickerRow {
     }
 }
 
-/// The prefix to filter the picker with, when `text` is a command name still
-/// being typed: a slash, then letters, with no space and no second slash.
+/// The prefix to filter the picker with, when `text` is a command or alias
+/// name still being typed: a slash, then no whitespace and no second slash
+/// right after it. An alias name can hold any other character.
 pub(crate) fn picker_prefix(text: &str) -> Option<&str> {
     let prefix = text.strip_prefix('/')?;
-    prefix
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric())
-        .then_some(prefix)
+    (!prefix.starts_with('/') && !prefix.contains(char::is_whitespace)).then_some(prefix)
 }
 
 #[cfg(test)]
@@ -197,6 +195,15 @@ mod tests {
     }
 
     #[test]
+    fn rows_match_an_alias_name_with_punctuation() {
+        let aliases = HashMap::from([("op_me".to_string(), "msg ChanServ op $C".to_string())]);
+        let rows = CommandUsage::default().rows("op_", &aliases);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, vec!["op_me"]);
+        assert_eq!(rows[0].expansion, "/msg ChanServ op $C");
+    }
+
+    #[test]
     fn clear_forgets_the_counts() {
         let mut usage = CommandUsage::default();
         usage.record("kb");
@@ -208,7 +215,11 @@ mod tests {
     fn picker_prefix_needs_a_bare_command_word() {
         assert_eq!(picker_prefix("/"), Some(""));
         assert_eq!(picker_prefix("/jo"), Some("jo"));
+        assert_eq!(picker_prefix("/op_me"), Some("op_me"));
+        assert_eq!(picker_prefix("/caf\u{e9}"), Some("caf\u{e9}"));
         assert_eq!(picker_prefix("/join "), None);
+        assert_eq!(picker_prefix("/jo\tx"), None);
+        assert_eq!(picker_prefix("/a\nb"), None);
         assert_eq!(picker_prefix("//jo"), None);
         assert_eq!(picker_prefix("hello"), None);
         assert_eq!(picker_prefix(""), None);
