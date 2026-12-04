@@ -126,10 +126,12 @@ struct NotifyRow {
 }
 
 // One entry of the slash-command picker above the compose box: the command
-// name without the slash and its short syntax.
+// name without the slash and its short syntax. An alias row has no syntax and
+// holds the command it expands to.
 struct CommandSuggestion {
     name: string,
     syntax: string,
+    expansion: string,
 }
 
 // One emoji in the `:shortcode` list or the picker grid: the Unicode text and
@@ -1921,6 +1923,8 @@ export component AppWindow inherits Window {
     in-out property <[CommandSuggestion]> command-suggestions: [];
     in-out property <bool> command-picker-open: false;
     in-out property <int> command-picker-index: 0;
+    // The name and syntax line, then the description line.
+    property <length> command-row-height: 42px;
     // The Rust side owns the filter and the usage order; the user's choice
     // fills the compose box but never sends it.
     // Another window brings its own draft: the list would be stale.
@@ -1962,6 +1966,80 @@ export component AppWindow inherits Window {
         compose-text-changed(compose-text);
         emoji-suggest-open = false;
         compose-focus-request += 1;
+    }
+    // The short purpose of each command, by main name. A test checks that
+    // every command of the table has one.
+    public pure function command-help(name: string) -> string {
+        if name == "me" { return @tr("Send an action to this window"); }
+        if name == "msg" { return @tr("Send a private message"); }
+        if name == "notice" { return @tr("Send a notice"); }
+        if name == "query" { return @tr("Open or close a private window"); }
+        if name == "join" { return @tr("Join one or more channels"); }
+        if name == "part" { return @tr("Leave a channel"); }
+        if name == "cycle" { return @tr("Leave a channel and join it again"); }
+        if name == "topic" { return @tr("Show, set or clear the topic"); }
+        if name == "nick" { return @tr("Change your nickname"); }
+        if name == "away" { return @tr("Set or remove your away status"); }
+        if name == "ctcp" { return @tr("Send a CTCP request"); }
+        if name == "ping" { return @tr("Measure the reply time of a target"); }
+        if name == "op" { return @tr("Give operator status"); }
+        if name == "deop" { return @tr("Remove operator status"); }
+        if name == "voice" { return @tr("Give voice"); }
+        if name == "devoice" { return @tr("Remove voice"); }
+        if name == "kick" { return @tr("Remove a user from the channel"); }
+        if name == "kb" { return @tr("Ban a user and remove it from the channel"); }
+        if name == "ban" { return @tr("Ban a nickname or a mask"); }
+        if name == "unban" { return @tr("Remove a ban"); }
+        if name == "mode" { return @tr("Show or change modes"); }
+        if name == "umode" { return @tr("Show or change your user modes"); }
+        if name == "names" { return @tr("List the users of a channel"); }
+        if name == "quote" { return @tr("Send a raw IRC line"); }
+        if name == "oper" { return @tr("Sign in as an IRC operator"); }
+        if name == "kill" { return @tr("Disconnect a user from the network (operator)"); }
+        if name == "stats" { return @tr("Ask for server statistics"); }
+        if name == "rehash" { return @tr("Reload the server configuration (operator)"); }
+        if name == "connect" { return @tr("Connect a network"); }
+        if name == "disconnect" { return @tr("Disconnect a network"); }
+        if name == "reconnect" { return @tr("Disconnect a network and connect it again"); }
+        if name == "quit" { return @tr("Disconnect all networks and sign out"); }
+        if name == "e2e" { return @tr("Manage end-to-end encryption"); }
+        if name == "hilight" { return @tr("Add a highlight word"); }
+        if name == "dehilight" { return @tr("Remove a highlight word"); }
+        if name == "ignore" { return @tr("Ignore messages from a mask"); }
+        if name == "unignore" { return @tr("Stop ignoring a mask"); }
+        if name == "np" { return @tr("Share the current radio track"); }
+        if name == "beep" { return @tr("Show or set the notification sound"); }
+        if name == "notify" { return @tr("Watch when users come online"); }
+        if name == "alias" { return @tr("Define or replace an alias"); }
+        if name == "unalias" { return @tr("Remove an alias"); }
+        if name == "ame" { return @tr("Send an action to all joined channels"); }
+        if name == "amsg" { return @tr("Send a message to all joined channels"); }
+        if name == "cs" { return @tr("Talk to ChanServ"); }
+        if name == "ns" { return @tr("Talk to NickServ"); }
+        if name == "ms" { return @tr("Talk to MemoServ"); }
+        if name == "os" { return @tr("Talk to OperServ"); }
+        if name == "hs" { return @tr("Talk to HelpServ"); }
+        if name == "rs" { return @tr("Talk to RootServ"); }
+        if name == "links" { return @tr("Show the server links of the network"); }
+        if name == "recover" { return @tr("Recover your identity on the network"); }
+        if name == "mentions" { return @tr("Show your mentions"); }
+        if name == "archive" { return @tr("Show the archived windows"); }
+        if name == "list" { return @tr("Search the channel list"); }
+        if name == "who" { return @tr("List the users with their details"); }
+        if name == "info" { return @tr("Show information about the server"); }
+        if name == "version" { return @tr("Show the server version"); }
+        if name == "whois" { return @tr("Show information about a user"); }
+        if name == "whowas" { return @tr("Show information about a user who left"); }
+        if name == "banlist" { return @tr("Show the ban list of a channel"); }
+        if name == "motd" { return @tr("Show the message of the day"); }
+        if name == "admin" { return @tr("Show the server administrator details"); }
+        if name == "invite" { return @tr("Invite a user to a channel"); }
+        if name == "lusers" { return @tr("Show user counts of the network"); }
+        return "";
+    }
+    // The line under the name. An alias row shows its command and never runs it.
+    public pure function command-description(suggestion: CommandSuggestion) -> string {
+        return suggestion.expansion == "" ? command-help(suggestion.name) : @tr("Alias for {}", suggestion.expansion);
     }
     function accept-command-suggestion(index: int) {
         if index >= 0 && index < command-suggestions.length {
@@ -6536,9 +6614,9 @@ export component AppWindow inherits Window {
             }
 
             // The slash-command picker, docked above the compose bar. It
-            // lists only the commands Cordiale runs, most used first.
+            // lists the commands Cordiale runs, most used first, and the aliases.
             if has-selected-channel && command-picker-open && command-suggestions.length > 0 : Rectangle {
-                height: min(command-suggestions.length * 26px, 156px) + 4px;
+                height: min(command-suggestions.length, 5) * command-row-height + 4px;
                 border-width: 1px;
                 border-color: #8080807f;
                 border-radius: 5px;
@@ -6547,17 +6625,17 @@ export component AppWindow inherits Window {
 
                 ListView {
                     // Keeps the highlighted row in view when Up or Down moves
-                    // it past the six rows shown, and after a new filter.
+                    // it past the five rows shown, and after a new filter.
                     property <int> selected-row: command-picker-index;
                     property <int> row-count: command-suggestions.length;
                     function reveal-selected() {
                         if self.visible-height > 0px {
-                            let top = selected-row * 26px;
+                            let top = selected-row * command-row-height;
                             if top < -self.content-y {
                                 self.content-y = -top;
                             }
-                            if top + 26px > -self.content-y + self.visible-height {
-                                self.content-y = self.visible-height - top - 26px;
+                            if top + command-row-height > -self.content-y + self.visible-height {
+                                self.content-y = self.visible-height - top - command-row-height;
                             }
                         }
                     }
@@ -6565,28 +6643,37 @@ export component AppWindow inherits Window {
                     changed row-count => { reveal-selected(); }
 
                     for suggestion[index] in command-suggestions : Rectangle {
-                        height: 26px;
+                        height: command-row-height;
                         background: index == command-picker-index ? #80808033 : transparent;
                         accessible-role: list-item;
-                        accessible-label: "/" + suggestion.name + ", " + suggestion.syntax;
+                        accessible-label: "/" + suggestion.name + (suggestion.syntax == "" ? "" : ", " + suggestion.syntax) + ", " + command-description(suggestion);
                         accessible-action-default => { accept-command-suggestion(index); }
 
-                        HorizontalLayout {
+                        VerticalLayout {
                             padding-left: 8px;
                             padding-right: 8px;
-                            spacing: 12px;
-                            Text {
-                                text: "/" + suggestion.name;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                                min-width: 90px;
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: "/" + suggestion.name;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    min-width: 90px;
+                                }
+                                Text {
+                                    text: suggestion.syntax;
+                                    color: palette-muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
                             }
                             Text {
-                                text: suggestion.syntax;
+                                text: command-description(suggestion);
+                                font-size: 11px;
                                 color: palette-muted;
-                                vertical-alignment: center;
                                 overflow: elide;
-                                horizontal-stretch: 1;
                             }
                         }
 

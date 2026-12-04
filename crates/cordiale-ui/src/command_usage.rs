@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use cordiale_core::slash::{matching_commands, CommandInfo};
+use cordiale_core::slash::{matching_aliases, matching_commands, AliasInfo, CommandInfo};
 
 #[derive(Default)]
 struct Usage {
@@ -52,6 +52,54 @@ impl CommandUsage {
             ))
         });
         found
+    }
+
+    /// The picker rows for `prefix`: the commands in the order of
+    /// [`Self::suggestions`], then the other aliases by name. An alias with
+    /// the name of a command takes its place, as it does when the line runs.
+    pub(crate) fn rows(&self, prefix: &str, aliases: &HashMap<String, String>) -> Vec<PickerRow> {
+        let mut others = matching_aliases("", aliases);
+        let mut rows: Vec<PickerRow> = self
+            .suggestions(prefix)
+            .into_iter()
+            .map(
+                |info| match others.iter().position(|alias| alias.name == info.name) {
+                    Some(index) => PickerRow::from(others.remove(index)),
+                    None => PickerRow {
+                        name: info.name.to_string(),
+                        syntax: info.syntax,
+                        expansion: String::new(),
+                    },
+                },
+            )
+            .collect();
+        let prefix = prefix.to_ascii_lowercase();
+        rows.extend(
+            others
+                .into_iter()
+                .filter(|alias| alias.name.starts_with(&prefix))
+                .map(PickerRow::from),
+        );
+        rows
+    }
+}
+
+/// One row of the picker: a command with its syntax, or an alias with the
+/// command it expands to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PickerRow {
+    pub(crate) name: String,
+    pub(crate) syntax: &'static str,
+    pub(crate) expansion: String,
+}
+
+impl From<AliasInfo> for PickerRow {
+    fn from(alias: AliasInfo) -> Self {
+        Self {
+            name: alias.name,
+            syntax: "",
+            expansion: alias.expansion,
+        }
     }
 }
 
@@ -124,6 +172,28 @@ mod tests {
                 Some(verb)
             );
         }
+    }
+
+    #[test]
+    fn rows_add_the_aliases_after_the_commands() {
+        let aliases = HashMap::from([("opme".to_string(), "msg ChanServ op $C".to_string())]);
+        let rows = CommandUsage::default().rows("o", &aliases);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, vec!["op", "oper", "os", "onotice", "opme"]);
+        assert_eq!(rows[0].syntax, "/op <nick> [nick...]");
+        assert_eq!(rows[0].expansion, "");
+        assert_eq!(rows[3].expansion, "/notice @$C $*");
+        assert_eq!(rows[4].syntax, "");
+        assert_eq!(rows[4].expansion, "/msg ChanServ op $C");
+    }
+
+    #[test]
+    fn an_alias_with_a_command_name_takes_the_place_of_the_command() {
+        let aliases = HashMap::from([("kb".to_string(), "kick $1 bye".to_string())]);
+        let rows = CommandUsage::default().rows("ki", &aliases);
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, vec!["kick", "kb", "kill"]);
+        assert_eq!(rows[1].expansion, "/kick $1 bye");
     }
 
     #[test]
