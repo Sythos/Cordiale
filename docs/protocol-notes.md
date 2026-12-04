@@ -12,11 +12,12 @@ Fonti:
 - **Riferimento funzionale (solo funzionalità, non architettura):**
   <https://github.com/vjt/grappa-irc/tree/main/cicchetto>.
 
-**Version status (checked on 2026-11-29):**
+**Version status (checked on 2026-12-04):**
 
 | Version | Protocol | Minimum | Source |
 | --- | --- | --- | --- |
 | Cordiale `main` | 68 | 1 | `crates/cordiale-core/src/protocol.rs` |
+| Cordiale release `v1.0.29` | 68 | 1 | The same file at the release tag (commit `216cd77`) |
 | Cordiale release `v1.0.28` | 68 | 1 | The same file at the release tag (commit `9498089`) |
 | Cordiale release `v1.0.27` | 67 | 1 | The same file at the release merge commit `8064aeb` |
 | Grappa `main` | 68 | 1 | `lib/grappa/protocol.ex` on `main` |
