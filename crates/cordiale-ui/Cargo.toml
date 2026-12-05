@@ -81,7 +81,7 @@ emojis = "0.9.1"
 # webauthn.h, with webauthn.dll itself loaded at run time.
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
