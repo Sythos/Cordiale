@@ -53,6 +53,8 @@ RequestExecutionLevel admin
 VIProductVersion "${PRODUCT_VERSION}"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "${COMPANY}"
+VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 ${COMPANY}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "PrivateBuild" "${BUILD_ID}"
