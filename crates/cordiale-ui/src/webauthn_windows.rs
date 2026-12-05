@@ -343,8 +343,8 @@ fn parent_hwnd(parent: Option<ParentWindow>) -> HWND {
 /// a cancellation. Everything else keeps its code for the log.
 fn ceremony_error(result: HRESULT) -> CeremonyError {
     if result == NTE_USER_CANCELLED
-        || result == HRESULT::from_win32(ERROR_CANCELLED.0)
-        || result == HRESULT::from_win32(ERROR_TIMEOUT.0)
+        || result == ERROR_CANCELLED.to_hresult()
+        || result == ERROR_TIMEOUT.to_hresult()
     {
         CeremonyError::Cancelled
     } else {
