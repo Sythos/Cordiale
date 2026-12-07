@@ -1948,6 +1948,7 @@ fn query_windows_snapshot_migrates_cache_on_case_only_nick_change() {
             presence_noise: false,
             rename_to: None,
             event_nick: None,
+            nick_spans: Vec::new(),
             encrypted: false,
         }],
     );
@@ -2077,6 +2078,7 @@ fn state_with_selected_query(
             presence_noise: false,
             rename_to: None,
             event_nick: None,
+            nick_spans: Vec::new(),
             encrypted: false,
         }],
     );
@@ -2779,6 +2781,7 @@ fn active_window_counts_clear_only_when_the_latest_row_is_visible() {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     };
     state.windows.current_channel = Some(channel.clone());
@@ -13923,6 +13926,7 @@ fn read_cursor_write_back_is_forward_only() {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     };
     assert_eq!(read_cursor_to_write(&mut state), None);
@@ -13971,6 +13975,7 @@ fn read_cursor_waits_until_the_newest_row_is_visible() {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     };
     state.windows.current_channel = Some(key.clone());
@@ -14010,6 +14015,7 @@ fn visible_bottom_read_clears_only_the_active_window() {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     };
     state.windows.current_channel = Some(active.clone());
@@ -14072,6 +14078,7 @@ fn locked_query_read_state_does_not_write_the_plain_query_cursor() {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: true,
     };
     state.windows.current_query = true;
@@ -14179,6 +14186,7 @@ fn catch_up_row(id: i64) -> RenderedMessage {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     }
 }
@@ -14449,6 +14457,7 @@ fn catch_up_anchors_cover_joined_channels_and_keep_the_first_one() {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     };
     let mut state = WorkerState::new();
@@ -14507,6 +14516,7 @@ fn history_tail_replaces_old_rows_keeps_live_ones_and_marks_the_hole() {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     };
     let mut messages = vec![line(1), line(2), line(900)];
@@ -14531,6 +14541,7 @@ fn history_tail_without_rows_leaves_the_window_alone() {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     }];
     replace_with_history_tail(&mut messages, Vec::new());
@@ -15197,6 +15208,7 @@ fn history_row(id: Option<i64>, server_time: Option<i64>) -> RenderedMessage {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     }
 }
@@ -16090,6 +16102,195 @@ fn event_row_with_a_link_in_the_reason_gets_the_text_overlay() {
     assert!(line.overlay_body.contains("https://example.org/x"));
 }
 
+/// The text of the nicks that an event row marks, in order.
+fn event_nick_texts(row: &RenderedMessage) -> Vec<&str> {
+    row.nick_spans
+        .iter()
+        .map(|span| &row.text[span.clone()])
+        .collect()
+}
+
+/// The runs of a rendered row as the chat line shows them.
+fn rendered_row_runs(row: &RenderedMessage, dark_theme: bool) -> Vec<(String, (u8, u8, u8), bool)> {
+    let default_color = if dark_theme {
+        (255, 255, 255)
+    } else {
+        (0, 0, 0)
+    };
+    event_row_runs(&row.text, &row.nick_spans, dark_theme, default_color)
+}
+
+/// The color of the chat nick of `nick` in a normal message row.
+fn chat_nick_color(nick: &str, dark_theme: bool) -> slint::Color {
+    chat_line_from_message(
+        &render_message(
+            &serde_json::json!({"kind": "privmsg", "sender": nick, "body": "hi", "id": 1}),
+            None,
+        ),
+        dark_theme,
+        "",
+    )
+    .nick_color
+}
+
+#[test]
+fn event_rows_show_each_user_nick_in_its_chat_color() {
+    let rows = [
+        (
+            serde_json::json!({"kind": "join", "sender": "alice", "channel": "#c"}),
+            vec!["alice"],
+        ),
+        (
+            serde_json::json!({"kind": "part", "sender": "alice", "channel": "#c", "body": "bye"}),
+            vec!["alice"],
+        ),
+        (
+            serde_json::json!({"kind": "quit", "sender": "alice", "body": "bye bob"}),
+            vec!["alice"],
+        ),
+        (
+            serde_json::json!({"kind": "kick", "sender": "bob", "meta": {"target": "alice"}, "body": "out"}),
+            vec!["alice", "bob"],
+        ),
+        (
+            serde_json::json!({"kind": "nick_change", "sender": "alice", "meta": {"new_nick": "al_ice"}}),
+            vec!["alice", "al_ice"],
+        ),
+        (
+            serde_json::json!({"kind": "mode", "sender": "bob", "meta": {"modes": "+ob", "args": ["alice", "*!*@bad.host"]}}),
+            vec!["bob", "alice"],
+        ),
+        (
+            serde_json::json!({"kind": "topic", "sender": "bob", "body": "news"}),
+            vec!["bob"],
+        ),
+        (
+            serde_json::json!({"kind": "action", "sender": "bob", "body": "\u{1}ACTION waves\u{1}"}),
+            vec!["bob"],
+        ),
+    ];
+    for (payload, nicks) in rows {
+        let row = render_message(&payload, None);
+        assert!(row.italic, "{payload}");
+        assert_eq!(event_nick_texts(&row), nicks, "{payload}");
+        for dark_theme in [true, false] {
+            let default_color = if dark_theme {
+                (255, 255, 255)
+            } else {
+                (0, 0, 0)
+            };
+            let runs = rendered_row_runs(&row, dark_theme);
+            // The runs show the same text as before, only with colors.
+            assert_eq!(visible_body_text(&runs), row.text, "{payload}");
+            for (text, color, bold) in &runs {
+                assert!(!bold, "{payload}");
+                if nicks.contains(&text.as_str()) {
+                    let chat = chat_nick_color(text, dark_theme);
+                    assert_eq!(
+                        *color,
+                        (chat.red(), chat.green(), chat.blue()),
+                        "{payload}: {text}"
+                    );
+                } else {
+                    // The arrow, the event text, the channel and the reason
+                    // keep the plain style.
+                    assert_eq!(*color, default_color, "{payload}: {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn event_rows_leave_fallbacks_servers_and_masks_plain() {
+    // No nick: the fallback word is not a user nick.
+    let join = render_message(&serde_json::json!({"kind": "join", "channel": "#c"}), None);
+    assert_eq!(join.text, "→ someone has joined #c");
+    assert!(join.nick_spans.is_empty());
+    // A server sets a mode: the server name and the ban mask stay plain.
+    let mode = render_message(
+        &serde_json::json!({"kind": "mode", "sender": "irc.example.net", "meta": {"modes": "+b", "args": ["*!*@x"]}}),
+        None,
+    );
+    assert_eq!(mode.text, "* irc.example.net sets +b *!*@x");
+    assert!(mode.nick_spans.is_empty());
+    // A key and a limit are not nicks.
+    let mode = render_message(
+        &serde_json::json!({"kind": "mode", "sender": "bob", "meta": {"modes": "+klv", "args": ["secret", "10", "carol"]}}),
+        None,
+    );
+    assert_eq!(mode.text, "* bob sets +klv secret 10 carol");
+    assert_eq!(event_nick_texts(&mode), ["bob", "carol"]);
+    // A chat message has no event nick ranges.
+    let chat = render_message(
+        &serde_json::json!({"kind": "privmsg", "sender": "bob", "body": "alice"}),
+        None,
+    );
+    assert!(chat.nick_spans.is_empty());
+}
+
+#[test]
+fn event_row_runs_ignore_ranges_outside_the_text() {
+    let white = (255, 255, 255);
+    // A rename row shows the text before the new nick: that range is out.
+    let runs = event_row_runs("* alice is now known as", &[2..7, 24..30], true, white);
+    assert_eq!(visible_body_text(&runs), "* alice is now known as");
+    assert_eq!(runs.iter().filter(|run| run.1 != white).count(), 1);
+    // No range: the text is one plain run, as before.
+    assert_eq!(
+        event_row_runs("plain", &[], true, white),
+        vec![("plain".to_string(), white, false)]
+    );
+}
+
+#[test]
+fn different_event_nicks_get_different_colors_in_both_themes() {
+    for dark_theme in [true, false] {
+        let color = |nick: &str| {
+            let row = render_message(
+                &serde_json::json!({"kind": "join", "sender": nick, "channel": "#c"}),
+                None,
+            );
+            rendered_row_runs(&row, dark_theme)
+                .into_iter()
+                .find(|run| run.0 == nick)
+                .map(|run| run.1)
+                .expect("nick run")
+        };
+        assert_ne!(color("alice"), color("bob"));
+        // The same nick has the same color in every event.
+        assert_eq!(color("alice"), color("alice"));
+    }
+}
+
+#[test]
+fn event_nick_colors_stay_readable_in_light_and_dark_themes() {
+    fn luminance((r, g, b): (u8, u8, u8)) -> f64 {
+        let channel = |value: u8| {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.039_28 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+    let contrast = |a: f64, b: f64| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    for index in 0..200 {
+        let nick = format!("user{index}");
+        let row = render_message(&serde_json::json!({"kind": "quit", "sender": nick}), None);
+        for (dark_theme, background) in [(true, (0, 0, 0)), (false, (255, 255, 255))] {
+            let run = rendered_row_runs(&row, dark_theme)
+                .into_iter()
+                .find(|run| run.0 == nick)
+                .expect("nick run");
+            let ratio = contrast(luminance(run.1), luminance(background));
+            assert!(ratio >= 3.0, "{nick} dark={dark_theme}: {ratio}");
+        }
+    }
+}
+
 #[test]
 fn event_row_right_click_opens_the_user_menu_without_a_member_list() {
     use slint::platform::{PointerEventButton, WindowEvent};
@@ -16656,6 +16857,7 @@ fn e2e_row(id: i64, nick: Option<&str>, italic: bool, encrypted: bool) -> Render
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted,
     }
 }

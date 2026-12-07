@@ -684,6 +684,7 @@ pub(crate) fn replace_with_history_tail(
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     };
     messages.retain(|message| message.message_id.is_some_and(|id| id > newest));
