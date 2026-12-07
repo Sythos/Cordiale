@@ -991,6 +991,7 @@ pub(crate) fn locked_row_with_drop(
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: true,
     }
 }
@@ -1009,6 +1010,7 @@ pub(crate) fn incoming_progress_row(nick: &str) -> RenderedMessage {
         presence_noise: false,
         rename_to: None,
         event_nick: None,
+        nick_spans: Vec::new(),
         encrypted: false,
     }
 }
@@ -6303,6 +6305,7 @@ mod tests {
             presence_noise: false,
             rename_to: None,
             event_nick: None,
+            nick_spans: Vec::new(),
             encrypted,
         };
         state

@@ -8942,6 +8942,9 @@ struct RenderedMessage {
     /// is the target of the row's user menu. It is not the author of a
     /// message, so `nick` stays `None`.
     event_nick: Option<String>,
+    /// The byte ranges of the user nicks in the `text` of an event line, in
+    /// order. The row shows each one in the color of that nick in chat.
+    nick_spans: Vec<std::ops::Range<usize>>,
     /// The message was sent or received through E2E. Only the code that
     /// validated and decrypted it, or sent it encrypted, sets this; parsed
     /// wire rows start as `false`, so an unknown state shows no lock.
@@ -9024,6 +9027,41 @@ fn reason_suffix(reason: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+/// Whether an event shows `nick` as a user nick in its own color: one valid
+/// nick token. A server name (it has a dot) and a ban mask stay plain text.
+fn colored_event_nick(nick: &str) -> bool {
+    valid_rename_target(nick) && !nick.contains('.')
+}
+
+/// The text of an event line and the byte ranges of the user nicks in it.
+#[derive(Default)]
+struct EventLine {
+    text: String,
+    nick_spans: Vec<std::ops::Range<usize>>,
+}
+
+impl EventLine {
+    fn text(mut self, text: &str) -> Self {
+        self.text.push_str(text);
+        self
+    }
+
+    /// Adds `nick`, or `fallback` when there is no nick. Only a user nick
+    /// gets a range, so the fallback and a server name stay plain text.
+    fn nick(mut self, nick: Option<&str>, fallback: &str) -> Self {
+        match nick {
+            Some(nick) if colored_event_nick(nick) => {
+                let start = self.text.len();
+                self.text.push_str(nick);
+                self.nick_spans.push(start..self.text.len());
+            }
+            Some(nick) => self.text.push_str(nick),
+            None => self.text.push_str(fallback),
+        }
+        self
+    }
+}
+
 /// Grappa preserves the CTCP ACTION wire body. Remove only its framing,
 /// keeping plain bodies and any mIRC formatting or whitespace intact.
 fn strip_ctcp_action(body: &str) -> &str {
@@ -9066,26 +9104,37 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
         .filter(|reason| !reason.is_empty());
 
     let mut rename_to = None;
+    // `→ nick has joined...`: the arrow, the nick and the rest of the line.
+    let membership = |arrow: &str, rest: String| {
+        Some(
+            EventLine::default()
+                .text(arrow)
+                .nick(nick, "someone")
+                .text(&rest),
+        )
+    };
     let event_text = match kind {
-        Some("join") => Some(format!(
-            "→ {} has joined{}{}",
-            nick.unwrap_or("someone"),
-            channel_suffix(payload),
-            mask_suffix(payload)
-        )),
-        Some("part") => Some(format!(
-            "← {} has left{}{}{}",
-            nick.unwrap_or("someone"),
-            channel_suffix(payload),
-            reason_suffix(reason),
-            mask_suffix(payload)
-        )),
-        Some("quit") => Some(format!(
-            "⇐ {} has quit{}{}",
-            nick.unwrap_or("someone"),
-            reason_suffix(reason),
-            mask_suffix(payload)
-        )),
+        Some("join") => membership(
+            "→ ",
+            format!(
+                " has joined{}{}",
+                channel_suffix(payload),
+                mask_suffix(payload)
+            ),
+        ),
+        Some("part") => membership(
+            "← ",
+            format!(
+                " has left{}{}{}",
+                channel_suffix(payload),
+                reason_suffix(reason),
+                mask_suffix(payload)
+            ),
+        ),
+        Some("quit") => membership(
+            "⇐ ",
+            format!(" has quit{}{}", reason_suffix(reason), mask_suffix(payload)),
+        ),
         // Real, observed shape (`docs/protocol-notes.md` doesn't mention
         // this kind at all): old nick in `sender` (already captured
         // above), new one in `meta.new_nick`.
@@ -9093,13 +9142,17 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             let new_nick = payload
                 .get("meta")
                 .and_then(|meta| meta.get("new_nick"))
-                .and_then(Value::as_str)
-                .unwrap_or("someone else");
-            rename_to = Some(new_nick.to_string()).filter(|nick| valid_rename_target(nick));
-            Some(format!(
-                "* {} is now known as {new_nick}",
-                nick.unwrap_or("someone")
-            ))
+                .and_then(Value::as_str);
+            rename_to = new_nick
+                .filter(|nick| valid_rename_target(nick))
+                .map(str::to_string);
+            Some(
+                EventLine::default()
+                    .text("* ")
+                    .nick(nick, "someone")
+                    .text(" is now known as ")
+                    .nick(new_nick, "someone else"),
+            )
         }
         // Real, observed shape: `meta.modes` is the mode-change string
         // (e.g. `"+o"`, `"+ov"`, `"-o"`) and `meta.args` the targets that
@@ -9112,15 +9165,27 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let targets = mode_args(payload);
-            let suffix = if targets.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", targets.join(" "))
-            };
-            Some(format!(
-                "* {} sets {modes}{suffix}",
-                nick.unwrap_or("someone")
-            ))
+            // Only the targets of member prefix modes (`+o`, `+v`...) are
+            // nicks; a ban mask, a key or a limit stays plain text.
+            let member_targets: Vec<String> =
+                cordiale_core::isupport::prefix_mode_changes(modes, &targets, None)
+                    .into_iter()
+                    .map(|(_, _, nick)| nick)
+                    .collect();
+            let mut member_targets = member_targets.iter().peekable();
+            let mut line = EventLine::default()
+                .text("* ")
+                .nick(nick, "someone")
+                .text(&format!(" sets {modes}"));
+            for target in &targets {
+                line = line.text(" ");
+                if member_targets.next_if(|nick| *nick == target).is_some() {
+                    line = line.nick(Some(target.as_str()), "");
+                } else {
+                    line = line.text(target);
+                }
+            }
+            Some(line)
         }
         // KICK: the kicker is the sender, the kicked nick is `meta.target`
         // and the optional reason is the body.
@@ -9128,28 +9193,33 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             let target = payload
                 .get("meta")
                 .and_then(|meta| meta.get("target"))
-                .and_then(Value::as_str)
-                .unwrap_or("someone");
-            let kicker = nick.unwrap_or("someone");
+                .and_then(Value::as_str);
+            let line = EventLine::default()
+                .text("⊘ ")
+                .nick(target, "someone")
+                .text(" was kicked by ")
+                .nick(nick, "someone");
             Some(match reason {
-                Some(reason) => format!("⊘ {target} was kicked by {kicker} ({reason})"),
-                None => format!("⊘ {target} was kicked by {kicker}"),
+                Some(reason) => line.text(&format!(" ({reason})")),
+                None => line,
             })
         }
         // TOPIC: the body is the new topic; an empty one clears it.
-        Some("topic") => Some(match body.filter(|topic| !topic.is_empty()) {
-            Some(topic) => format!(
-                "* {} changed the topic to: {topic}",
-                nick.unwrap_or("someone")
-            ),
-            None => format!("* {} cleared the topic", nick.unwrap_or("someone")),
-        }),
+        Some("topic") => {
+            let line = EventLine::default().text("* ").nick(nick, "someone");
+            Some(match body.filter(|topic| !topic.is_empty()) {
+                Some(topic) => line.text(&format!(" changed the topic to: {topic}")),
+                None => line.text(" cleared the topic"),
+            })
+        }
         // CTCP ACTION (`/me`) keeps its wire framing in live and history rows.
-        Some("action") => Some(format!(
-            "* {} {}",
-            nick.unwrap_or("someone"),
-            strip_ctcp_action(body.unwrap_or(""))
-        )),
+        Some("action") => Some(
+            EventLine::default()
+                .text("* ")
+                .nick(nick, "someone")
+                .text(" ")
+                .text(strip_ctcp_action(body.unwrap_or(""))),
+        ),
         _ => None,
     };
     // The undeliverable row of the E2E inbox: a notice for the device that
@@ -9157,11 +9227,12 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
     let event_text = event_text.or_else(|| {
         if kind == Some("server_event") {
             e2e_view::undeliverable_text(payload, nick.unwrap_or("someone"))
+                .map(|text| EventLine::default().text(&text))
         } else {
             None
         }
     });
-    if let Some(text) = event_text {
+    if let Some(EventLine { text, nick_spans }) = event_text {
         return RenderedMessage {
             timestamp,
             nick: None,
@@ -9172,6 +9243,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             presence_noise,
             rename_to,
             event_nick: membership_event_nick(kind, nick),
+            nick_spans,
             encrypted: false,
         };
     }
@@ -9193,6 +9265,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             presence_noise,
             rename_to: None,
             event_nick: None,
+            nick_spans: Vec::new(),
             encrypted: false,
         },
         (None, Some(body)) => RenderedMessage {
@@ -9205,6 +9278,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             presence_noise,
             rename_to: None,
             event_nick: None,
+            nick_spans: Vec::new(),
             encrypted: false,
         },
         _ => RenderedMessage {
@@ -9219,6 +9293,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             presence_noise,
             rename_to: None,
             event_nick: None,
+            nick_spans: Vec::new(),
             encrypted: false,
         },
     }
@@ -10905,6 +10980,57 @@ fn contains_word(body: &str, term: &str) -> bool {
     })
 }
 
+/// The mIRC runs of `text`, with `default_color` for text without a color.
+fn mirc_runs(
+    text: &str,
+    dark_theme: bool,
+    default_color: (u8, u8, u8),
+) -> Vec<(String, (u8, u8, u8), bool)> {
+    cordiale_core::formatting::parse_mirc_text(text)
+        .into_iter()
+        .map(|segment| {
+            let color = segment
+                .color
+                .map_or(default_color, |rgb| ensure_legible(rgb, dark_theme));
+            (segment.text, color, segment.bold)
+        })
+        .collect()
+}
+
+/// The runs of a row text. Each user nick of an event line (`nick_spans`) is
+/// its own run in the color of that nick in chat. The text around the nicks
+/// keeps its own style. A range outside `text` is ignored.
+fn event_row_runs(
+    text: &str,
+    nick_spans: &[std::ops::Range<usize>],
+    dark_theme: bool,
+    default_color: (u8, u8, u8),
+) -> Vec<(String, (u8, u8, u8), bool)> {
+    let mut runs = Vec::new();
+    let mut last = 0;
+    for span in nick_spans {
+        let Some(nick) = text.get(span.clone()) else {
+            continue;
+        };
+        if span.start < last || nick.is_empty() {
+            continue;
+        }
+        if span.start > last {
+            runs.extend(mirc_runs(
+                &text[last..span.start],
+                dark_theme,
+                default_color,
+            ));
+        }
+        runs.push((nick.to_string(), nick_color(nick, dark_theme), false));
+        last = span.end;
+    }
+    if last == 0 || last < text.len() {
+        runs.extend(mirc_runs(&text[last..], dark_theme, default_color));
+    }
+    runs
+}
+
 fn chat_line_from_message(
     message: &RenderedMessage,
     dark_theme: bool,
@@ -10941,17 +11067,7 @@ fn chat_line_from_message(
         !incoming && rename_target.is_empty() && !message.italic && message.nick.is_some(),
     );
     let channels = channels.as_ref();
-    let runs: Vec<(String, (u8, u8, u8), bool)> =
-        cordiale_core::formatting::parse_mirc_text(display_text)
-            .into_iter()
-            .map(|segment| {
-                let color = segment
-                    .color
-                    .map_or(default_color, |rgb| ensure_legible(rgb, dark_theme));
-                (segment.text, color, segment.bold)
-            })
-            .collect();
-    let mut runs = runs;
+    let mut runs = event_row_runs(display_text, &message.nick_spans, dark_theme, default_color);
     for run in &mut runs {
         run.0 = flatten_layout_breaks(&run.0);
     }
