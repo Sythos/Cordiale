@@ -5524,18 +5524,18 @@ dependencies = [
 
 [[package]]
 name = "rusty_h265"
-version = "0.8.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fe9b11c0ecb0d8bb33a5ae2353dfda9a373f1bd1d4790786c2b320a86e85ea1"
+checksum = "f93a33b6d968f1e54c2ff333ce6566a6805f3220253e2e1b7218cf244340d38e"
 dependencies = [
  "rusty_h265-accel",
 ]
 
 [[package]]
 name = "rusty_h265-accel"
-version = "0.8.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be4ea69dc27acb7aec92a262fbc09ea14b2533d11e05bcd085732c40d31e1a3f"
+checksum = "679f76f8d37b64e49d9820245aea31d83d76ddf5e58487b026174066c105ff3b"
 
 [[package]]
 name = "rusty_vp9"
