@@ -19,20 +19,27 @@ pub struct Rendered {
     pub rgba: Vec<u8>,
 }
 
-fn options() -> usvg::Options<'static> {
+fn options() -> usvg::Options {
     usvg::Options {
         resources_dir: None,
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(|_, _| None),
-        },
         ..usvg::Options::default()
+    }
+}
+
+/// Resolvers that keep data URL images and refuse every other image link.
+fn resolvers() -> usvg::Resolvers<'static> {
+    usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+        ..usvg::Resolvers::default()
     }
 }
 
 /// Renders `data` to a bitmap, or `None` when the file is not a valid SVG.
 pub fn render(data: &[u8]) -> Option<Rendered> {
-    let tree = usvg::Tree::from_data(data, &options()).ok()?;
+    let tree = usvg::Tree::from_data(data, &options(), &resolvers()).ok()?;
     let size = tree.size();
     let (width, height) = (size.width(), size.height());
     if !(width > 0.0 && height > 0.0) {
