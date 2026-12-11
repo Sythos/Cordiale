@@ -33,7 +33,6 @@ fn resolvers() -> usvg::Resolvers<'static> {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
             resolve_string: Box::new(|_, _, _| None),
         },
-        ..usvg::Resolvers::default()
     }
 }
 
