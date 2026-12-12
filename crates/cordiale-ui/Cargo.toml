@@ -116,7 +116,7 @@ video-shrink = ["cordiale-core/video-shrink"]
 # of the key-request and SAS tests; the UI itself does no crypto.
 [dev-dependencies]
 chacha20poly1305 = "0.11"
-vodozemac = "0.11.2"
+vodozemac = "0.12.0"
 # Reads the character map of the system symbol fonts in a test; Slint already
 # brings the crate in.
 ttf-parser = "0.25"
