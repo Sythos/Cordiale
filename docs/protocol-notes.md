@@ -12,11 +12,12 @@ Fonti:
 - **Riferimento funzionale (solo funzionalità, non architettura):**
   <https://github.com/vjt/grappa-irc/tree/main/cicchetto>.
 
-**Version status (checked on 2026-12-04):**
+**Version status (checked on 2026-12-17):**
 
 | Version | Protocol | Minimum | Source |
 | --- | --- | --- | --- |
-| Cordiale `main` | 68 | 1 | `crates/cordiale-core/src/protocol.rs` |
+| Cordiale `main` | 68 | 1 | `crates/cordiale-core/src/protocol.rs` (commit `461728f`) |
+| Cordiale release `v1.0.30` | 68 | 1 | The same file at the release tag (commit `332f8a2`) |
 | Cordiale release `v1.0.29` | 68 | 1 | The same file at the release tag (commit `216cd77`) |
 | Cordiale release `v1.0.28` | 68 | 1 | The same file at the release tag (commit `9498089`) |
 | Cordiale release `v1.0.27` | 67 | 1 | The same file at the release merge commit `8064aeb` |
@@ -25,6 +26,8 @@ Fonti:
 
 - Cordiale declares `CLIENT_PROTOCOL_VERSION` as `client_proto`. The minimum is `MIN_SUPPORTED_PROTOCOL_VERSION`.
 - The check reads the source files only. It does not read a live server.
+- On 2026-12-17 the files `lib/grappa/protocol.ex` (Grappa `main` and `v1.7.0`) and `protocol.rs` (Cordiale
+  `main` and `v1.0.30`) give protocol 68 and minimum 1. No constant changed.
 - The example values for `/api/config` in the Grappa `CLIENT_PROTOCOL.md` are illustrative. Read the real values
   from the source or from the endpoint.
 - The `meta.member_modes` gate starts at protocol 66. See the section "Protocol 68" for the latest change.
