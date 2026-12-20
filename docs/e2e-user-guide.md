@@ -267,8 +267,10 @@ Cordiale shows that only some devices were reached. A request can
 also end without a clear answer. In that case the server can hold the
 message or not.
 
+Cordiale shows the same notice for a message that waited for keys.
+
 The devices of the accepted requests are not sent again. The devices of
-the other requests have no copy of the message. Send the message again
+a refused request have no copy of the message. Send the message again
 if the peer needs it on those devices.
 
 ### Waiting for keys
