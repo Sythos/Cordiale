@@ -399,13 +399,19 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang pkg-config libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
+          sudo apt-get install --yes clang pkg-config libasound2-dev libfontconfig1-dev libgl1-mesa-dev libudev-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
 
       - name: Lint with Clippy (video-shrink)
         run: cargo clippy --package cordiale-core --all-targets --features video-shrink -- -D warnings
 
       - name: Run tests (video-shrink)
         run: cargo test --package cordiale-core --features video-shrink
+
+      - name: Lint desktop client with Clippy (video-shrink)
+        run: cargo clippy --package cordiale-ui --all-targets --features video-shrink -- -D warnings
+
+      - name: Run desktop client tests (video-shrink)
+        run: cargo test --package cordiale-ui --features video-shrink
 
   # The hw-decode feature (hardware video decoding in the media player) links
   # FFmpeg, so the default build never compiles it. Here it is checked against
