@@ -257,6 +257,10 @@ msgid "This chat is not ready for encryption. Nothing was sent."
 msgstr "Questa chat non è pronta per la cifratura. Non è stato inviato nulla."
 
 msgctxt "AppWindow"
+msgid "Only some devices were reached. The server accepted part of the message and refused or did not confirm the rest. Accepted is not delivered. The accepted part is not sent again."
+msgstr "Solo alcuni dispositivi sono stati raggiunti. Il server ha accettato una parte del messaggio e ha rifiutato o non ha confermato il resto. Accettato non vuol dire consegnato. La parte accettata non viene inviata di nuovo."
+
+msgctxt "AppWindow"
 msgid "The message was not encrypted or not sent. Nothing was sent as clear text."
 msgstr "Il messaggio non è stato cifrato o non è stato inviato. Nulla è stato inviato in chiaro."
 
