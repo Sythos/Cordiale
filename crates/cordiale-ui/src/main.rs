@@ -5767,21 +5767,34 @@ thread_local! {
 /// Largest image the confirmation decodes for its thumbnail.
 const PREVIEW_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// A thumbnail of an image file, `None` when it can't be decoded here.
-fn upload_preview(path: &std::path::Path) -> Option<slint::Image> {
-    if std::fs::metadata(path).ok()?.len() > PREVIEW_MAX_BYTES {
+/// Whether an image file of `len` bytes is small enough to decode.
+fn image_preview_fits(len: u64) -> bool {
+    len <= PREVIEW_MAX_BYTES
+}
+
+/// A thumbnail of an image file as RGBA pixels inside the preview bounds.
+/// `None` when the file is too large, missing or not a supported image.
+/// It reads and decodes the file, so it runs on a worker thread.
+fn image_preview_pixels(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    if !image_preview_fits(std::fs::metadata(path).ok()?.len()) {
         return None;
     }
-    if let Ok(decoded) = image::open(path) {
-        let thumb = decoded.thumbnail(640, 360).to_rgba8();
-        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-            thumb.as_raw(),
-            thumb.width(),
-            thumb.height(),
-        );
-        return Some(slint::Image::from_rgba8(buffer));
-    }
-    slint::Image::load_from_path(path).ok()
+    let decoded = match image::open(path) {
+        Ok(decoded) => decoded,
+        Err(_) => {
+            let is_svg = path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+            if !is_svg {
+                return None;
+            }
+            let drawing = svg_image::render(&std::fs::read(path).ok()?)?;
+            let frame = image::RgbaImage::from_raw(drawing.width, drawing.height, drawing.rgba)?;
+            image::DynamicImage::ImageRgba8(frame)
+        }
+    };
+    let thumb = decoded.thumbnail(640, 360).to_rgba8();
+    Some((thumb.width(), thumb.height(), thumb.into_raw()))
 }
 
 /// Largest video file that the confirmation reads for its poster frame.
@@ -5833,12 +5846,17 @@ fn video_preview_pixels(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
     Some((thumb.width(), thumb.height(), thumb.into_raw()))
 }
 
-/// Prepares the poster frame of `path` on a background thread. The result
-/// shows only while the confirmation of `generation` is still open.
-fn start_video_preview(ui: &AppWindow, path: std::path::PathBuf, generation: u64) {
+/// Prepares a preview of `path` with `prepare` on a background thread. The
+/// result shows only while the confirmation of `generation` is still open.
+fn start_preview(
+    ui: &AppWindow,
+    path: std::path::PathBuf,
+    generation: u64,
+    prepare: fn(&std::path::Path) -> Option<(u32, u32, Vec<u8>)>,
+) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let pixels = video_preview_pixels(&path);
+        let pixels = prepare(&path);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -5880,17 +5898,17 @@ fn confirm_and_attach(
             .unwrap_or_default();
         let category = mime_for_filename(&name).map(|(_, category)| category);
         let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-        let preview = match category {
-            Some(UploadCategory::Image) => upload_preview(&path),
+        let generation = next_preview_generation();
+        let prepare: Option<fn(&std::path::Path) -> Option<(u32, u32, Vec<u8>)>> = match category {
+            Some(UploadCategory::Image) => Some(image_preview_pixels),
+            Some(UploadCategory::Video) => Some(video_preview_pixels),
             _ => None,
         };
-        let generation = next_preview_generation();
-        let loading = category == Some(UploadCategory::Video);
-        ui.set_upload_confirm_has_preview(preview.is_some());
-        ui.set_upload_confirm_preview(preview.unwrap_or_default());
-        ui.set_upload_confirm_loading(loading);
-        if loading {
-            start_video_preview(ui, path.clone(), generation);
+        ui.set_upload_confirm_has_preview(false);
+        ui.set_upload_confirm_preview(slint::Image::default());
+        ui.set_upload_confirm_loading(prepare.is_some());
+        if let Some(prepare) = prepare {
+            start_preview(ui, path.clone(), generation, prepare);
         }
         let kind = match category {
             Some(UploadCategory::Image) => "image",
