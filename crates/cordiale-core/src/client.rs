@@ -7892,6 +7892,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_network_identity_reports_a_refusal_with_its_status() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/networks/libera/identity"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&mock_server)
+            .await;
+
+        let client = GrappaClient::new(mock_server.uri());
+        let err = client
+            .update_network_identity(
+                "abc123",
+                "libera",
+                &crate::profile::NetworkIdentityRequest::default(),
+            )
+            .await
+            .expect_err("a refusal is an error");
+        assert_eq!(err.status().map(|status| status.as_u16()), Some(422));
+    }
+
+    #[tokio::test]
+    async fn update_network_identity_reports_a_connection_failure_without_status() {
+        let client = GrappaClient::new("http://127.0.0.1:1".to_string());
+        let err = client
+            .update_network_identity(
+                "abc123",
+                "libera",
+                &crate::profile::NetworkIdentityRequest::default(),
+            )
+            .await
+            .expect_err("a connection failure is an error");
+        assert!(err.status().is_none());
+    }
+
+    #[tokio::test]
     async fn update_network_profile_sends_only_set_fields() {
         let mock_server = MockServer::start().await;
         Mock::given(method("PATCH"))

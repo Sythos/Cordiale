@@ -13308,6 +13308,13 @@ fn a_refused_profile_is_told_apart_from_a_failed_one() {
 }
 
 #[test]
+fn identity_save_status_tells_success_refusal_and_connection_failure_apart() {
+    assert_eq!(identity_save_status(None), "identity-saved");
+    assert_eq!(identity_save_status(Some(Some(422))), "identity-refused");
+    assert_eq!(identity_save_status(Some(None)), "identity-failed");
+}
+
+#[test]
 fn parse_nullable_setting_echo_keeps_null_distinct_from_missing() {
     let topic = "grappa:user:vjt";
     let kind = "quit_part_reason_changed";
