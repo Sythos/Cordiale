@@ -84,6 +84,10 @@ fn prepare(
         persistence::log_line(&format!("encrypted attachment read failed: {err}"));
         "attach-read-failed"
     };
+    if !reviewed_file::is_unchanged(path) {
+        reviewed_file::forget(path);
+        return Err("attach-source-changed");
+    }
     if category == UploadCategory::Video {
         if !video_processing::is_available() {
             return Err("e2e-file-strip-unavailable");
@@ -96,6 +100,9 @@ fn prepare(
                 _ => "e2e-file-strip-failed",
             }
         })?;
+        if !reviewed_file::take_is_unchanged(path) {
+            return Err("attach-source-changed");
+        }
         let bytes = std::fs::read(&video.path).map_err(read_failed)?;
         return clean_and_seal(&video.filename, video.mime, category, bytes, cap);
     }
@@ -104,6 +111,9 @@ fn prepare(
         return Err("attach-too-large");
     }
     let bytes = std::fs::read(path).map_err(read_failed)?;
+    if !reviewed_file::take_is_unchanged(path) {
+        return Err("attach-source-changed");
+    }
     clean_and_seal(&name, mime, category, bytes, cap)
 }
 

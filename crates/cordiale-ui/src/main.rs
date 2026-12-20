@@ -68,6 +68,7 @@ mod read_cursor_sync;
 mod reconnect_join;
 mod reply;
 mod reply_presence;
+mod reviewed_file;
 mod side_whois;
 mod slash;
 mod startup;
@@ -5286,6 +5287,10 @@ struct UploadFile {
 /// of the failure.
 fn stage_upload_file(path: &std::path::Path, cap: Option<u64>) -> Result<UploadFile, &'static str> {
     use std::io::Read;
+    if !reviewed_file::is_unchanged(path) {
+        reviewed_file::forget(path);
+        return Err("attach-source-changed");
+    }
     let meta = std::fs::metadata(path).map_err(|err| {
         persistence::log_line(&format!("attachment read failed: {err}"));
         "attach-read-failed"
@@ -5308,6 +5313,11 @@ fn stage_upload_file(path: &std::path::Path, cap: Option<u64>) -> Result<UploadF
     // cap, which is enough for the size check after the read.
     let limit = cap.map_or(u64::MAX, |cap| cap.saturating_add(1));
     std::io::copy(&mut source.take(limit), &mut copy).map_err(read_failed)?;
+    // The file must be the reviewed one after the copy as well. The copy
+    // is deleted when it drops here.
+    if !reviewed_file::take_is_unchanged(path) {
+        return Err("attach-source-changed");
+    }
     let copy = copy.into_temp_path();
     Ok(UploadFile {
         path: copy.to_path_buf(),
@@ -5655,6 +5665,15 @@ async fn shrink_and_upload(
         .as_ref()
         .expect("video shrink jobs must have a tracked notice")
         .clone();
+    if !reviewed_file::is_unchanged(&path) {
+        reviewed_file::forget(&path);
+        finish_shrink_notice(
+            &ui,
+            &shrink_notice,
+            Some(("attach-source-changed", original_name.clone())),
+        );
+        return;
+    }
     let Ok(original_len) = std::fs::metadata(&path).map(|meta| meta.len()) else {
         finish_shrink_notice(
             &ui,
@@ -5667,6 +5686,7 @@ async fn shrink_and_upload(
     let progress_notice = shrink_notice.clone();
     let progress_name = original_name.clone();
     let task_cancel = cancel.clone();
+    let source = path.clone();
     let shrunk = tokio::task::spawn_blocking(move || {
         video_processing::shrink(&path, &task_cancel.flag, &|percent| {
             update_shrink_notice(
@@ -5677,6 +5697,15 @@ async fn shrink_and_upload(
         })
     })
     .await;
+    // The encoder read the file: it must still be the reviewed one.
+    if !reviewed_file::take_is_unchanged(&source) {
+        finish_shrink_notice(
+            &ui,
+            &shrink_notice,
+            Some(("attach-source-changed", original_name.clone())),
+        );
+        return;
+    }
     let video = match shrunk {
         Ok(Ok(video)) => video,
         Ok(Err(error)) => {
@@ -5891,10 +5920,17 @@ fn confirm_and_attach(
         ui.set_upload_confirm_size(format_file_size(size).into());
         ui.set_upload_confirm_ttl_index(ui.get_pref_upload_ttl_index());
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
-        PENDING_UPLOAD.with(|pending| *pending.borrow_mut() = Some(path));
+        // The upload must send the file as this preview shows it.
+        reviewed_file::remember(&path);
+        let earlier = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(path));
+        if let Some(earlier) = earlier {
+            reviewed_file::forget(&earlier);
+        }
         ui.set_upload_confirm_open(true);
         return;
     }
+    // No preview: an older record of the same path must not apply.
+    reviewed_file::forget(&path);
     let options = upload_options(ui.get_pref_upload_ttl_index(), ui.get_pref_shrink_videos());
     let _ = tx.send(WorkerCommand::AttachFile(path, options));
 }
@@ -5911,6 +5947,23 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
     ui.set_upload_confirm_loading(false);
     ui.set_upload_confirm_preview(slint::Image::default());
     let path = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    if let Some(path) = &path {
+        if !send {
+            reviewed_file::forget(path);
+        } else if !reviewed_file::is_unchanged(path) {
+            // The file is not the one in the preview: nothing goes up, and
+            // the user attaches the file again to see it anew.
+            reviewed_file::forget(path);
+            ui.set_status_attach_name(
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            ui.set_status_kind("attach-source-changed".into());
+            return;
+        }
+    }
     if let Some(command) = upload_command(path, options, send) {
         let _ = tx.send(command);
     }

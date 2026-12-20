@@ -4126,6 +4126,8 @@ export component AppWindow inherits Window {
             return @tr("The upload of {} was refused for lack of space.", status-attach-name);
         } else if status-kind == "attach-read-failed" {
             return @tr("Couldn't read {}.", status-attach-name);
+        } else if status-kind == "attach-source-changed" {
+            return @tr("{} changed after the preview. Attach it again.", status-attach-name);
         } else if status-kind == "attach-no-window" {
             return @tr("Open a channel or private conversation before attaching a file.");
         } else if status-kind == "attach-failed" {

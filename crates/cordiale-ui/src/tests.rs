@@ -20535,3 +20535,64 @@ fn a_display_pref_change_keeps_only_the_changed_field() {
     );
     assert_eq!(display_prefs_for_field(99, &all), DisplayPrefs::default());
 }
+
+fn reviewed_temp_file(bytes: &[u8]) -> tempfile::TempPath {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("cordiale-reviewed-")
+        .tempfile()
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.into_temp_path()
+}
+
+#[test]
+fn a_source_that_changed_after_the_preview_is_not_uploaded() {
+    let path = reviewed_temp_file(b"the file in the preview");
+    assert!(reviewed_file::remember(&path));
+    assert!(reviewed_file::is_unchanged(&path));
+    // Another file takes the place of the reviewed one.
+    std::fs::write(&path, b"another file with other bytes").unwrap();
+    assert!(!reviewed_file::is_unchanged(&path));
+    assert!(matches!(
+        stage_upload_file(&path, None),
+        Err("attach-source-changed")
+    ));
+    // The record is gone: a new preview is needed to review the file again.
+    assert!(reviewed_file::is_unchanged(&path));
+}
+
+#[test]
+fn a_cancelled_review_leaves_no_record() {
+    let path = reviewed_temp_file(b"first");
+    assert!(reviewed_file::remember(&path));
+    reviewed_file::forget(&path);
+    std::fs::write(&path, b"second and longer").unwrap();
+    // Nothing is reviewed any more, so nothing blocks a later upload.
+    assert!(reviewed_file::is_unchanged(&path));
+    assert!(stage_upload_file(&path, None).is_ok());
+}
+
+#[test]
+fn a_delayed_upload_sends_the_reviewed_bytes_or_nothing() {
+    let path = reviewed_temp_file(b"reviewed bytes");
+    assert!(reviewed_file::remember(&path));
+    // The upload waits for a slot, then reads the unchanged file.
+    let staged = stage_upload_file(&path, None).unwrap();
+    assert_eq!(std::fs::read(&staged.path).unwrap(), b"reviewed bytes");
+    let copy = staged.path.clone();
+    drop(staged);
+    assert!(!copy.exists());
+    // A second upload of the same preview waits, and the file changes.
+    assert!(reviewed_file::remember(&path));
+    std::fs::write(&path, b"changed while waiting").unwrap();
+    assert!(matches!(
+        stage_upload_file(&path, None),
+        Err("attach-source-changed")
+    ));
+    // A source that vanished is a changed source too.
+    assert!(reviewed_file::remember(&path));
+    std::fs::remove_file(&path).ok();
+    assert!(!reviewed_file::is_unchanged(&path));
+    reviewed_file::forget(&path);
+}
