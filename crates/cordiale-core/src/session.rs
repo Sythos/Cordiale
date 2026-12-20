@@ -58,6 +58,9 @@ const HEARTBEAT_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// fails like any other connect error and goes to the reconnect back-off.
 /// Slow networks need a generous value. The heartbeat timeouts do not use it.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest wait for the reply to a topic join. A join with no reply by
+/// then is lost: the user topic reconnects, any other topic joins again.
+const JOIN_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The heartbeat of one connection: the ref of the heartbeat that has no
 /// reply yet, and the time it was sent. Every connection makes a new one, so
@@ -99,12 +102,77 @@ impl HeartbeatWatch {
     }
 }
 
+/// The joins of one connection that have no reply yet: topic to (`join_ref`
+/// of the join frame, time it was sent). Every connection makes a new one, so
+/// a late reply of an older socket never reaches it. Pure bookkeeping, so the
+/// rules are testable without a socket.
+#[derive(Debug, Default)]
+struct JoinWatch {
+    pending: HashMap<String, (String, Instant)>,
+}
+
+impl JoinWatch {
+    /// Records a join sent at `now`. A newer join of the same topic replaces
+    /// the older one, so the older reply and deadline no longer count.
+    fn sent(&mut self, topic: &str, join_ref: &str, now: Instant) {
+        self.pending
+            .insert(topic.to_string(), (join_ref.to_string(), now));
+    }
+
+    /// Clears the wait when `message` is the reply to the pending join of its
+    /// topic. A reply with another ref is stale and changes nothing.
+    fn reply(&mut self, message: &PhoenixMessage) -> bool {
+        let matches = message.event == "phx_reply"
+            && matches!(
+                (self.pending.get(&message.topic), message.message_ref.as_deref()),
+                (Some((pending, _)), Some(received)) if pending == received
+            );
+        if matches {
+            self.pending.remove(&message.topic);
+        }
+        matches
+    }
+
+    /// The topic is left, lost or ended: its join no longer has a deadline.
+    fn cancel(&mut self, topic: &str) {
+        self.pending.remove(topic);
+    }
+
+    /// The time after which the first pending join counts as lost.
+    fn deadline(&self, timeout: Duration) -> Option<Instant> {
+        self.pending
+            .values()
+            .map(|(_, sent_at)| *sent_at + timeout)
+            .min()
+    }
+
+    /// Removes and returns the (topic, `join_ref`) of every join whose
+    /// deadline has passed.
+    fn take_expired(&mut self, now: Instant, timeout: Duration) -> Vec<(String, String)> {
+        let expired: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, (_, sent_at))| *sent_at + timeout <= now)
+            .map(|(topic, _)| topic.clone())
+            .collect();
+        expired
+            .into_iter()
+            .filter_map(|topic| {
+                self.pending
+                    .remove(&topic)
+                    .map(|(join_ref, _)| (topic, join_ref))
+            })
+            .collect()
+    }
+}
+
 /// Heartbeat timing of a session.
 #[derive(Debug, Clone, Copy)]
 struct HeartbeatTiming {
     interval: Duration,
     reply_timeout: Duration,
     connect_timeout: Duration,
+    join_timeout: Duration,
 }
 
 impl Default for HeartbeatTiming {
@@ -113,6 +181,7 @@ impl Default for HeartbeatTiming {
             interval: HEARTBEAT_INTERVAL,
             reply_timeout: HEARTBEAT_REPLY_TIMEOUT,
             connect_timeout: CONNECT_TIMEOUT,
+            join_timeout: JOIN_REPLY_TIMEOUT,
         }
     }
 }
@@ -824,6 +893,7 @@ async fn run_session(
         };
 
         let mut refs = RefCounter::new();
+        let mut join_watch = JoinWatch::default();
 
         let mut user_join_ref = match join(&mut socket, &mut refs, &user_topic, true).await {
             Ok(join_ref) => join_ref,
@@ -839,6 +909,7 @@ async fn run_session(
                 continue 'reconnect;
             }
         };
+        join_watch.sent(&user_topic, &user_join_ref, Instant::now());
         joined_topics.insert(
             user_topic.clone(),
             JoinedTopic {
@@ -852,6 +923,7 @@ async fn run_session(
                 continue;
             }
             if let Ok(join_ref) = join(&mut socket, &mut refs, &topic, joined.presence).await {
+                join_watch.sent(&topic, &join_ref, Instant::now());
                 joined_topics.insert(
                     topic,
                     JoinedTopic {
@@ -914,6 +986,44 @@ async fn run_session(
                     continue 'reconnect;
                 }
 
+                // No reply to a topic join in time. Only the join with the
+                // matching ref counts: a newer join of the topic stays.
+                _ = async {
+                    match join_watch.deadline(timing.join_timeout) {
+                        Some(due) => tokio::time::sleep_until(due.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    for (topic, expired_ref) in
+                        join_watch.take_expired(Instant::now(), timing.join_timeout)
+                    {
+                        let current = joined_topics
+                            .get(&topic)
+                            .filter(|joined| joined.join_ref == expired_ref)
+                            .map(|joined| joined.presence);
+                        let Some(topic_presence) = current else {
+                            continue;
+                        };
+                        if topic == user_topic {
+                            let retry_in =
+                                backoff.next_delay(uptime(joined_at), None, random_unit());
+                            live_connection.store(0, Ordering::SeqCst);
+                            let _ = events.send(SessionEvent::Reconnecting {
+                                reason: "user topic join reply missing".to_string(),
+                                retry_in,
+                            });
+                            if !wait_before_reconnect(retry_in, &mut shutdown).await {
+                                return;
+                            }
+                            continue 'reconnect;
+                        }
+                        // Another topic: forget the lost join and join it
+                        // again with the usual rejoin delay.
+                        joined_topics.remove(&topic);
+                        rejoins.schedule(&topic, topic_presence, Instant::now());
+                    }
+                }
+
                 _ = async {
                     match rejoins.next_due() {
                         Some(due) => tokio::time::sleep_until(due.into()).await,
@@ -923,6 +1033,7 @@ async fn run_session(
                     for (topic, topic_presence) in rejoins.take_due(Instant::now()) {
                         match join(&mut socket, &mut refs, &topic, topic_presence).await {
                             Ok(join_ref) => {
+                                join_watch.sent(&topic, &join_ref, Instant::now());
                                 if topic == user_topic {
                                     user_join_ref = join_ref.clone();
                                 } else {
@@ -986,13 +1097,16 @@ async fn run_session(
                         }
                         Some(SessionCommand::JoinTopic { topic, presence }) => {
                             rejoins.cancel(&topic);
+                            join_watch.cancel(&topic);
                             let joined = join(&mut socket, &mut refs, &topic, presence).await;
                             if let Ok(join_ref) = joined {
+                                join_watch.sent(&topic, &join_ref, Instant::now());
                                 joined_topics.insert(topic, JoinedTopic { join_ref, presence });
                             }
                         }
                         Some(SessionCommand::LeaveTopic { topic }) => {
                             rejoins.cancel(&topic);
+                            join_watch.cancel(&topic);
                             if let Some(joined) = joined_topics.remove(&topic) {
                                 let message = leave_message(&topic, &joined, &mut refs);
                                 let _ = socket.send(&message).await;
@@ -1049,6 +1163,7 @@ async fn run_session(
                     match frame {
                         Ok(Some(message)) => {
                             heartbeat_watch.reply(&message);
+                            join_watch.reply(&message);
                             // The answer to an automatic rejoin of a topic
                             // other than the user topic.
                             if message.topic != user_topic && message.event == "phx_reply" {
@@ -1081,6 +1196,7 @@ async fn run_session(
                                 // while the socket stays open: mark the topic
                                 // as not joined and join it again later.
                                 Some(TopicEnd::Error) => {
+                                    join_watch.cancel(&message.topic);
                                     if let Some(lost) = joined_topics.remove(&message.topic) {
                                         if message.topic == user_topic {
                                             presence.topic_lost();
@@ -1091,7 +1207,26 @@ async fn run_session(
                                 // A close is final for that join: the topic
                                 // leaves the set, with no automatic rejoin.
                                 Some(TopicEnd::Close) if message.topic != user_topic => {
+                                    join_watch.cancel(&message.topic);
                                     joined_topics.remove(&message.topic);
+                                }
+                                // The user topic closed: the session is no
+                                // longer usable. Drop the connection and
+                                // presence state, and connect again like
+                                // after a closed socket.
+                                Some(TopicEnd::Close) => {
+                                    let retry_in =
+                                        backoff.next_delay(uptime(joined_at), None, random_unit());
+                                    live_connection.store(0, Ordering::SeqCst);
+                                    presence.topic_lost();
+                                    let _ = events.send(SessionEvent::Disconnected {
+                                        reason: "user topic closed".to_string(),
+                                        retry_in,
+                                    });
+                                    if !wait_before_reconnect(retry_in, &mut shutdown).await {
+                                        return;
+                                    }
+                                    continue 'reconnect;
                                 }
                                 _ => {}
                             }
@@ -2089,6 +2224,187 @@ mod tests {
         (url, connections_rx, server)
     }
 
+    /// A mock Grappa socket that acknowledges the user topic join and then
+    /// sends a `phx_close` frame on `close_topic` with `close_join_ref`
+    /// (`None` means the real join ref of the user topic), followed by a
+    /// `marker` frame on the user topic.
+    async fn mock_user_close_server(
+        close_topic: &'static str,
+        close_join_ref: Option<&'static str>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://{}/socket/websocket",
+            listener.local_addr().expect("address")
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            #[allow(clippy::result_large_err)]
+            let select_phoenix =
+                |_request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+            let mut socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                .await
+                .expect("handshake");
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let frame = PhoenixMessage::from_json(text.as_str()).expect("frame");
+                if frame.event != "phx_join" || frame.topic != "grappa:user:bob" {
+                    continue;
+                }
+                let outgoing = [
+                    PhoenixMessage {
+                        join_ref: frame.join_ref.clone(),
+                        message_ref: frame.message_ref.clone(),
+                        topic: frame.topic.clone(),
+                        event: "phx_reply".to_string(),
+                        payload: serde_json::json!({"status": "ok", "response": {}}),
+                    },
+                    PhoenixMessage {
+                        join_ref: close_join_ref
+                            .map(str::to_string)
+                            .or_else(|| frame.join_ref.clone()),
+                        message_ref: None,
+                        topic: close_topic.to_string(),
+                        event: "phx_close".to_string(),
+                        payload: serde_json::json!({}),
+                    },
+                    PhoenixMessage {
+                        join_ref: None,
+                        message_ref: None,
+                        topic: frame.topic.clone(),
+                        event: "marker".to_string(),
+                        payload: serde_json::json!({}),
+                    },
+                ];
+                for message in outgoing {
+                    let _ = socket
+                        .send(Message::from(message.to_json().expect("json")))
+                        .await;
+                }
+            }
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn phx_close_on_the_user_topic_ends_the_session() {
+        let (url, server) = mock_user_close_server("grappa:user:bob", None).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        match next_non_frame(&mut events).await {
+            SessionEvent::Disconnected { reason, .. } => assert_eq!(reason, "user topic closed"),
+            other => panic!("expected a disconnect: {other:?}"),
+        }
+        // The connection is cleared: a new request fails at once.
+        assert_eq!(
+            handle.send_request("grappa:user:bob", "raw", serde_json::json!({})),
+            Err(CommandFailure::NotConnected)
+        );
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn phx_close_on_an_unrelated_topic_keeps_the_session() {
+        let (url, server) = mock_user_close_server("other", None).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+
+        // The marker on the user topic arrives after the close frame.
+        loop {
+            match next_event(&mut events).await {
+                SessionEvent::Connected { .. } => {}
+                SessionEvent::Frame(frame) if frame.event == "marker" => break,
+                SessionEvent::Frame(_) => {}
+                other => panic!("the session must stay up: {other:?}"),
+            }
+        }
+        // A request is still accepted.
+        assert!(handle
+            .send_request("grappa:user:bob", "raw", serde_json::json!({}))
+            .is_ok());
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_late_phx_close_for_an_old_join_keeps_the_session() {
+        let (url, server) = mock_user_close_server("grappa:user:bob", Some("old-join")).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+
+        loop {
+            match next_event(&mut events).await {
+                SessionEvent::Connected { .. } => {}
+                SessionEvent::Frame(frame) if frame.event == "marker" => break,
+                SessionEvent::Frame(_) => {}
+                other => panic!("the session must stay up: {other:?}"),
+            }
+        }
+        assert!(handle
+            .send_request("grappa:user:bob", "raw", serde_json::json!({}))
+            .is_ok());
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_pending_request_fails_when_the_user_topic_closes() {
+        // The request is queued for the connection that the close ends.
+        let (url, server) = mock_user_close_server("grappa:user:bob", None).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        // Race the close: the send is refused at once, or the session
+        // reports the request as failed, or it reports the disconnect.
+        if let Ok(message_ref) =
+            handle.send_request("grappa:user:bob", "raw", serde_json::json!({}))
+        {
+            loop {
+                match next_event(&mut events).await {
+                    SessionEvent::CommandFailed {
+                        message_ref: failed_ref,
+                        ..
+                    } if failed_ref == message_ref => break,
+                    SessionEvent::Disconnected { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        // Either way the session ended: no new request is accepted.
+        loop {
+            if handle
+                .send_request("grappa:user:bob", "raw", serde_json::json!({}))
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        handle.shutdown();
+        server.abort();
+    }
+
     /// The next session event that is not a frame.
     async fn next_non_frame(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> SessionEvent {
         loop {
@@ -2106,6 +2422,7 @@ mod tests {
             interval: Duration::from_millis(100),
             reply_timeout: Duration::from_millis(300),
             connect_timeout: Duration::from_secs(5),
+            join_timeout: Duration::from_secs(5),
         };
         let (handle, mut events) =
             spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
@@ -2145,6 +2462,295 @@ mod tests {
         server.abort();
     }
 
+    fn join_reply(topic: &str, message_ref: &str) -> PhoenixMessage {
+        PhoenixMessage {
+            join_ref: Some(message_ref.to_string()),
+            message_ref: Some(message_ref.to_string()),
+            topic: topic.to_string(),
+            event: "phx_reply".to_string(),
+            payload: serde_json::json!({"status": "ok", "response": {}}),
+        }
+    }
+
+    #[test]
+    fn a_timely_join_reply_clears_the_wait() {
+        let timeout = Duration::from_secs(15);
+        let now = Instant::now();
+        let mut watch = JoinWatch::default();
+        assert!(watch.deadline(timeout).is_none());
+        watch.sent("net", "4", now);
+        assert_eq!(watch.deadline(timeout), Some(now + timeout));
+        assert!(watch.reply(&join_reply("net", "4")));
+        assert!(watch.deadline(timeout).is_none());
+        assert!(watch.take_expired(now + timeout * 2, timeout).is_empty());
+    }
+
+    #[test]
+    fn a_late_reply_cannot_clear_a_newer_join() {
+        let timeout = Duration::from_secs(15);
+        let now = Instant::now();
+        let mut watch = JoinWatch::default();
+        watch.sent("net", "4", now);
+        // The topic joins again: the older join no longer counts.
+        watch.sent("net", "9", now + Duration::from_secs(20));
+        assert!(!watch.reply(&join_reply("net", "4")));
+        assert!(!watch.reply(&join_reply("other", "9")));
+        assert_eq!(watch.deadline(timeout), Some(now + Duration::from_secs(35)));
+        assert!(watch.reply(&join_reply("net", "9")));
+    }
+
+    #[test]
+    fn an_expired_join_is_removed_alone_and_its_late_reply_is_ignored() {
+        let timeout = Duration::from_secs(15);
+        let now = Instant::now();
+        let mut watch = JoinWatch::default();
+        watch.sent("net", "4", now);
+        watch.sent("chan", "5", now + Duration::from_secs(10));
+        let expired = watch.take_expired(now + timeout, timeout);
+        assert_eq!(expired, vec![("net".to_string(), "4".to_string())]);
+        // The late reply finds no wait, and the other join stays.
+        assert!(!watch.reply(&join_reply("net", "4")));
+        assert_eq!(watch.deadline(timeout), Some(now + Duration::from_secs(25)));
+    }
+
+    #[test]
+    fn leaving_a_topic_cancels_its_pending_join() {
+        let timeout = Duration::from_secs(15);
+        let now = Instant::now();
+        let mut watch = JoinWatch::default();
+        watch.sent("net", "4", now);
+        watch.cancel("net");
+        assert!(watch.deadline(timeout).is_none());
+        assert!(watch.take_expired(now + timeout, timeout).is_empty());
+    }
+
+    /// A mock Grappa that accepts connections one after the other and always
+    /// answers heartbeats. It answers a `phx_join` of a topic by the script
+    /// of that topic: `user_script` for the user topic, `net_script` for the
+    /// topic `net`. Each entry is for one join in turn (across connections):
+    /// `ok` answers, `silent` sends nothing, `stale` sends only an `ok` reply
+    /// with the ref of the first join of that topic. A join past the script
+    /// gets `ok`. It reports each join as `(connection, topic, join_ref)`.
+    async fn mock_join_script_server(
+        user_script: &'static [&'static str],
+        net_script: &'static [&'static str],
+    ) -> (
+        String,
+        mpsc::UnboundedReceiver<(u32, String, String)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://{}/socket/websocket",
+            listener.local_addr().expect("address")
+        );
+        let (joins_tx, joins_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut number = 0;
+            let mut user_joins = 0;
+            let mut net_joins = 0;
+            let mut first_net_ref = String::new();
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                number += 1;
+                #[allow(clippy::result_large_err)]
+                let select_phoenix = |_request: &Request,
+                                      mut response: Response|
+                 -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+                let mut socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                    .await
+                    .expect("handshake");
+                while let Some(Ok(Message::Text(text))) = socket.next().await {
+                    let frame = PhoenixMessage::from_json(text.as_str()).expect("frame");
+                    let reply = if frame.event == HEARTBEAT_EVENT {
+                        heartbeat_reply(&frame.message_ref.clone().unwrap_or_default())
+                    } else if frame.event == "phx_join" {
+                        let join_ref = frame.join_ref.clone().unwrap_or_default();
+                        let _ = joins_tx.send((number, frame.topic.clone(), join_ref.clone()));
+                        let action = if frame.topic == "net" {
+                            net_joins += 1;
+                            if net_joins == 1 {
+                                first_net_ref = join_ref.clone();
+                            }
+                            net_script.get(net_joins - 1).copied().unwrap_or("ok")
+                        } else {
+                            user_joins += 1;
+                            user_script.get(user_joins - 1).copied().unwrap_or("ok")
+                        };
+                        match action {
+                            "ok" => join_reply(&frame.topic, &join_ref),
+                            "stale" => join_reply(&frame.topic, &first_net_ref),
+                            _ => continue,
+                        }
+                    } else {
+                        continue;
+                    };
+                    let _ = socket
+                        .send(Message::from(reply.to_json().expect("json")))
+                        .await;
+                }
+            }
+        });
+        (url, joins_rx, server)
+    }
+
+    async fn next_join(
+        joins: &mut mpsc::UnboundedReceiver<(u32, String, String)>,
+    ) -> (u32, String, String) {
+        tokio::time::timeout(Duration::from_secs(10), joins.recv())
+            .await
+            .expect("a join in time")
+            .expect("the server is running")
+    }
+
+    fn join_timing(join_timeout: Duration) -> HeartbeatTiming {
+        HeartbeatTiming {
+            interval: Duration::from_secs(30),
+            reply_timeout: Duration::from_secs(15),
+            connect_timeout: Duration::from_secs(5),
+            join_timeout,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_user_topic_join_reply_reconnects_and_recovers() {
+        let (url, mut joins, server) = mock_join_script_server(&["silent"], &[]).await;
+        let timing = join_timing(Duration::from_millis(300));
+        let (handle, mut events) =
+            spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
+
+        match next_non_frame(&mut events).await {
+            SessionEvent::Reconnecting { reason, .. } => {
+                assert_eq!(reason, "user topic join reply missing")
+            }
+            other => panic!("expected a reconnect: {other:?}"),
+        }
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        // Two connections, one user join on each.
+        assert_eq!(next_join(&mut joins).await.0, 1);
+        assert_eq!(next_join(&mut joins).await.0, 2);
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_missing_join_reply_of_another_topic_joins_it_again_without_reconnect() {
+        let (url, mut joins, server) = mock_join_script_server(&[], &["silent"]).await;
+        let timing = join_timing(Duration::from_millis(300));
+        let (handle, mut events) =
+            spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        handle.join_topic("net", true);
+
+        let (_, topic, first_ref) = next_join(&mut joins).await;
+        assert_ne!(topic, "net");
+        let (_, topic, first_ref_net) = next_join(&mut joins).await;
+        assert_eq!(topic, "net");
+        assert_ne!(first_ref, first_ref_net);
+        // The rejoin has a new ref and the same connection.
+        let (connection, topic, second_ref) = next_join(&mut joins).await;
+        assert_eq!((connection, topic.as_str()), (1, "net"));
+        assert_ne!(first_ref_net, second_ref);
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_delayed_reply_of_an_expired_join_does_not_end_the_newer_wait() {
+        // Join 1 gets no reply. Join 2 gets only the old reply of join 1,
+        // so its own deadline must still end it and join 3 must follow.
+        let (url, mut joins, server) = mock_join_script_server(&[], &["silent", "stale"]).await;
+        let timing = join_timing(Duration::from_millis(300));
+        let (handle, mut events) =
+            spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        handle.join_topic("net", true);
+
+        let mut net_refs = Vec::new();
+        while net_refs.len() < 3 {
+            let (_, topic, join_ref) = next_join(&mut joins).await;
+            if topic == "net" {
+                net_refs.push(join_ref);
+            }
+        }
+        assert_ne!(net_refs[0], net_refs[1]);
+        assert_ne!(net_refs[1], net_refs[2]);
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_pending_join_before_the_deadline() {
+        let (url, mut joins, server) = mock_join_script_server(&["silent"], &[]).await;
+        let timing = join_timing(Duration::from_millis(500));
+        let (handle, mut events) =
+            spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
+        let _ = next_join(&mut joins).await;
+        handle.shutdown();
+        // The session ends at once: no reconnect after the deadline. The
+        // reply to the first heartbeat can still be in the channel.
+        let limit = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::time::timeout_at(limit, events.recv())
+                .await
+                .expect("the session stops")
+            {
+                None => break,
+                Some(SessionEvent::Frame(_)) => {}
+                Some(other) => panic!("unexpected event: {other:?}"),
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn leaving_a_topic_cancels_its_pending_join_before_the_deadline() {
+        let (url, mut joins, server) = mock_join_script_server(&[], &["silent"]).await;
+        let timing = join_timing(Duration::from_millis(500));
+        let (handle, mut events) =
+            spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        handle.join_topic("net", true);
+        let _ = next_join(&mut joins).await;
+        let (_, topic, _) = next_join(&mut joins).await;
+        assert_eq!(topic, "net");
+        handle.leave_topic("net");
+        // No rejoin follows the expired deadline of the left topic.
+        let more = tokio::time::timeout(Duration::from_millis(2500), joins.recv()).await;
+        assert!(more.is_err(), "unexpected join: {more:?}");
+
+        handle.shutdown();
+        server.abort();
+    }
+
     /// A mock endpoint that accepts TCP connections and never answers the
     /// upgrade request.
     async fn mock_stalled_upgrade_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -2171,6 +2777,7 @@ mod tests {
             interval: Duration::from_millis(100),
             reply_timeout: Duration::from_millis(300),
             connect_timeout: Duration::from_millis(200),
+            join_timeout: Duration::from_secs(5),
         };
         let (handle, mut events) =
             spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);

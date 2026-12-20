@@ -6936,6 +6936,77 @@ fn repeated_channel_link_clicks_send_one_join_request() {
     assert_eq!(join_request_paths(&seen).len(), 2);
 }
 
+/// Puts a stale window state with its metadata on `libera` `#cordiale`.
+fn set_stale_link_state(state: &mut WorkerState, window: ChannelWindowState) {
+    let key = window_state_key("libera", "#cordiale");
+    state.windows.window_states.insert(key.clone(), window);
+    state.windows.window_failures.insert(
+        key.clone(),
+        WindowFailure {
+            reason: None,
+            numeric: None,
+        },
+    );
+    state.windows.window_kicks.insert(
+        key.clone(),
+        WindowKick {
+            by: None,
+            reason: None,
+        },
+    );
+    state.windows.invited_by.insert(key, "nick".to_string());
+}
+
+#[test]
+fn quick_channel_link_clicks_on_a_stale_state_send_one_join_request() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+    for stale in [
+        ChannelWindowState::Failed,
+        ChannelWindowState::Kicked,
+        ChannelWindowState::Invited,
+    ] {
+        let (url, seen) = recording_server_with(|_| (202, "{}"));
+        let mut state = channel_link_state(&url);
+        set_stale_link_state(&mut state, stale);
+        // The server accepts the request, but no server event arrived yet.
+        assert!(runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert!(!runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert_eq!(join_request_paths(&seen).len(), 1, "{stale:?}");
+        let key = window_state_key("libera", "#cordiale");
+        assert_eq!(
+            state.windows.window_states.get(&key),
+            Some(&ChannelWindowState::Pending),
+            "{stale:?}"
+        );
+        assert!(!state.windows.window_failures.contains_key(&key));
+        assert!(!state.windows.window_kicks.contains_key(&key));
+        assert!(!state.windows.invited_by.contains_key(&key));
+    }
+}
+
+#[test]
+fn a_refused_channel_link_join_keeps_a_stale_state() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+    for stale in [
+        ChannelWindowState::Failed,
+        ChannelWindowState::Kicked,
+        ChannelWindowState::Invited,
+    ] {
+        let (url, seen) = recording_server_with(|_| (500, "{}"));
+        let mut state = channel_link_state(&url);
+        set_stale_link_state(&mut state, stale);
+        assert!(!runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert_eq!(join_request_paths(&seen).len(), 1, "{stale:?}");
+        let key = window_state_key("libera", "#cordiale");
+        assert_eq!(state.windows.window_states.get(&key), Some(&stale));
+        assert!(state.windows.window_failures.contains_key(&key));
+        assert!(state.windows.window_kicks.contains_key(&key));
+        assert!(state.windows.invited_by.contains_key(&key));
+    }
+}
+
 #[test]
 fn a_channel_link_on_an_unknown_network_or_without_a_session_sends_nothing() {
     let ui = slint::Weak::<AppWindow>::default();
@@ -10446,6 +10517,29 @@ fn watchlist_reply_and_network_nick() {
 }
 
 #[test]
+fn identity_view_loads_the_only_network_of_a_shared_link_account() {
+    let networks = vec![serde_json::json!({
+        "slug": "libera", "nick": "ada", "location": "Turin"
+    })];
+    let (nick, fields, _avatar) = identity_view(&networks, "libera");
+    assert_eq!(nick, "ada");
+    assert_eq!(fields.location, "Turin");
+}
+
+#[test]
+fn identity_view_is_empty_when_the_account_does_not_have_the_network() {
+    let first = vec![serde_json::json!({
+        "slug": "libera", "nick": "ada", "location": "Turin"
+    })];
+    let second = vec![serde_json::json!({"slug": "oftc", "nick": "bob"})];
+    assert_eq!(identity_view(&first, "libera").0, "ada");
+    let (nick, fields, avatar) = identity_view(&second, "libera");
+    assert!(nick.is_empty());
+    assert_eq!(fields, ProfileFields::default());
+    assert!(!avatar);
+}
+
+#[test]
 fn now_playing_text_follows_cicchetto_states() {
     use cordiale_core::radio::Track;
     let at = std::time::Instant::now();
@@ -13354,6 +13448,52 @@ fn identity_save_status_tells_success_refusal_and_connection_failure_apart() {
     assert_eq!(identity_save_status(None), "identity-saved");
     assert_eq!(identity_save_status(Some(Some(422))), "identity-refused");
     assert_eq!(identity_save_status(Some(None)), "identity-failed");
+}
+
+#[test]
+fn identity_save_result_keeps_the_edits_after_a_refusal() {
+    let (kind, saved) = identity_save_result(Err(Some(422)));
+    assert_eq!(kind, "identity-refused");
+    assert_eq!(saved, None);
+}
+
+#[test]
+fn identity_save_result_keeps_the_edits_after_a_connection_failure() {
+    let (kind, saved) = identity_save_result(Err(None));
+    assert_eq!(kind, "identity-failed");
+    assert_eq!(saved, None);
+}
+
+#[test]
+fn identity_save_result_returns_the_saved_nick_after_a_retry_succeeds() {
+    let failed = identity_save_result(Err(None));
+    assert_eq!(failed, ("identity-failed", None));
+    let row = serde_json::json!({"slug": "libera", "nick": "ada"});
+    let retried = identity_save_result(Ok(row));
+    assert_eq!(retried, ("identity-saved", Some("ada".to_string())));
+    // A reply without a nick reports success and leaves the field alone.
+    let bare = identity_save_result(Ok(serde_json::json!({})));
+    assert_eq!(bare, ("identity-saved", None));
+}
+
+#[test]
+fn identity_save_keeps_a_nick_edited_while_the_request_is_pending() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+
+    ui.set_identity_nick("ada".into());
+    apply_identity_save(&ui, "identity-saved", "ada", Some("Ada".to_string()));
+    assert_eq!(ui.get_identity_nick().as_str(), "Ada");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-saved");
+
+    ui.set_identity_nick("grace".into());
+    apply_identity_save(&ui, "identity-saved", "ada", Some("ada".to_string()));
+    assert_eq!(ui.get_identity_nick().as_str(), "grace");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-saved");
+
+    apply_identity_save(&ui, "identity-failed", "ada", None);
+    assert_eq!(ui.get_identity_nick().as_str(), "grace");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-failed");
 }
 
 #[test]
@@ -17122,6 +17262,14 @@ fn the_open_window_is_locked_only_when_it_carries_the_label() {
     // A channel window is never a locked one.
     state.windows.current_query = false;
     assert_eq!(open_locked_window(&state), None);
+}
+
+#[test]
+fn a_partial_send_status_comes_last_after_the_queue_ran() {
+    assert_eq!(settle_status(false, false), None);
+    assert_eq!(settle_status(true, false), Some("e2e-send-failed"));
+    assert_eq!(settle_status(false, true), Some("e2e-send-partial"));
+    assert_eq!(settle_status(true, true), Some("e2e-send-partial"));
 }
 
 #[test]
