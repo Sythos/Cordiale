@@ -3089,7 +3089,7 @@ export component AppWindow inherits Window {
     callback admin-subject-grant(string, string); // kind, subject id
     callback admin-settings-save();
     callback theme-toggle-requested();
-    callback display-prefs-changed();
+    callback display-prefs-changed(int);
     // Grappa's push notifications (`/me/settings/notification-prefs`),
     // read when Settings > Notifications opens.
     in property <bool> notify-prefs-loaded: false;
@@ -7760,27 +7760,27 @@ export component AppWindow inherits Window {
                 CheckBox {
                     text: @tr("Colored nicklist");
                     checked <=> pref-colored-nicklist;
-                    toggled => { display-prefs-changed(); }
+                    toggled => { display-prefs-changed(0); }
                 }
                 CheckBox {
                     text: @tr("Bold mentions");
                     checked <=> pref-bold-mentions;
-                    toggled => { display-prefs-changed(); }
+                    toggled => { display-prefs-changed(1); }
                 }
                 CheckBox {
                     text: @tr("Strip formatting");
                     checked <=> pref-strip-formatting;
-                    toggled => { display-prefs-changed(); }
+                    toggled => { display-prefs-changed(2); }
                 }
                 CheckBox {
                     text: @tr("Show event badge");
                     checked <=> pref-show-event-badge;
-                    toggled => { display-prefs-changed(); }
+                    toggled => { display-prefs-changed(3); }
                 }
                 CheckBox {
                     text: @tr("Show bottom bar");
                     checked <=> pref-show-bottom-bar;
-                    toggled => { display-prefs-changed(); }
+                    toggled => { display-prefs-changed(4); }
                 }
                 HorizontalLayout {
                     spacing: 8px;
@@ -7802,7 +7802,7 @@ export component AppWindow inherits Window {
                         min-width: 220px;
                         selected => {
                             pref-date-format-set = true;
-                            display-prefs-changed();
+                            display-prefs-changed(5);
                         }
                     }
                 }
