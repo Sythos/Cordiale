@@ -7708,6 +7708,7 @@ async fn handle_identity_save(
     ) else {
         return;
     };
+    let submitted_nick = nick.clone();
     let request = cordiale_core::profile::NetworkIdentityRequest {
         nick: non_empty(nick),
         ident: non_empty(ident),
@@ -7723,12 +7724,25 @@ async fn handle_identity_save(
         });
     let (kind, saved_nick) = identity_save_result(reply);
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        // Only a successful reply changes the saved values.
-        if let Some(nick) = saved_nick {
+        apply_identity_save(&ui, kind, &submitted_nick, saved_nick);
+    });
+}
+
+/// Shows the outcome of an identity save. The saved nick replaces the editor
+/// text only if the editor still holds the submitted nick, so an edit made
+/// during the request stays.
+fn apply_identity_save(
+    ui: &AppWindow,
+    kind: &str,
+    submitted_nick: &str,
+    saved_nick: Option<String>,
+) {
+    if let Some(nick) = saved_nick {
+        if ui.get_identity_nick().as_str() == submitted_nick {
             ui.set_identity_nick(nick.into());
         }
-        ui.set_status_kind(kind.into());
-    });
+    }
+    ui.set_status_kind(kind.into());
 }
 
 /// Outcome of an identity update: the status-bar key and the nick that the

@@ -13382,6 +13382,26 @@ fn identity_save_result_returns_the_saved_nick_after_a_retry_succeeds() {
 }
 
 #[test]
+fn identity_save_keeps_a_nick_edited_while_the_request_is_pending() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+
+    ui.set_identity_nick("ada".into());
+    apply_identity_save(&ui, "identity-saved", "ada", Some("Ada".to_string()));
+    assert_eq!(ui.get_identity_nick().as_str(), "Ada");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-saved");
+
+    ui.set_identity_nick("grace".into());
+    apply_identity_save(&ui, "identity-saved", "ada", Some("ada".to_string()));
+    assert_eq!(ui.get_identity_nick().as_str(), "grace");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-saved");
+
+    apply_identity_save(&ui, "identity-failed", "ada", None);
+    assert_eq!(ui.get_identity_nick().as_str(), "grace");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-failed");
+}
+
+#[test]
 fn parse_nullable_setting_echo_keeps_null_distinct_from_missing() {
     let topic = "grappa:user:vjt";
     let kind = "quit_part_reason_changed";
