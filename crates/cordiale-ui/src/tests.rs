@@ -13356,6 +13356,32 @@ fn identity_save_status_tells_success_refusal_and_connection_failure_apart() {
 }
 
 #[test]
+fn identity_save_result_keeps_the_edits_after_a_refusal() {
+    let (kind, saved) = identity_save_result(Err(Some(422)));
+    assert_eq!(kind, "identity-refused");
+    assert_eq!(saved, None);
+}
+
+#[test]
+fn identity_save_result_keeps_the_edits_after_a_connection_failure() {
+    let (kind, saved) = identity_save_result(Err(None));
+    assert_eq!(kind, "identity-failed");
+    assert_eq!(saved, None);
+}
+
+#[test]
+fn identity_save_result_returns_the_saved_nick_after_a_retry_succeeds() {
+    let failed = identity_save_result(Err(None));
+    assert_eq!(failed, ("identity-failed", None));
+    let row = serde_json::json!({"slug": "libera", "nick": "ada"});
+    let retried = identity_save_result(Ok(row));
+    assert_eq!(retried, ("identity-saved", Some("ada".to_string())));
+    // A reply without a nick reports success and leaves the field alone.
+    let bare = identity_save_result(Ok(serde_json::json!({})));
+    assert_eq!(bare, ("identity-saved", None));
+}
+
+#[test]
 fn parse_nullable_setting_echo_keeps_null_distinct_from_missing() {
     let topic = "grappa:user:vjt";
     let kind = "quit_part_reason_changed";
