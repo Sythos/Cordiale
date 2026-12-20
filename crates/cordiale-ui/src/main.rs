@@ -6133,14 +6133,16 @@ fn set_command_status(ui: &slint::Weak<AppWindow>, kind: &'static str, hint: Str
 }
 
 fn handle_toggle_theme(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
-    let mut settings = persistence::load_settings().unwrap_or_default();
-    settings.theme = match settings.theme {
-        Theme::Light => Theme::Dark,
-        Theme::Dark => Theme::Light,
-    };
-    // The light/dark switch is the classic look: it leaves any color theme.
-    settings.color_theme = None;
-    let _ = persistence::save_settings(&settings);
+    let mut new_theme = state.prefs.theme;
+    let _ = persistence::update_settings(|settings| {
+        settings.theme = match settings.theme {
+            Theme::Light => Theme::Dark,
+            Theme::Dark => Theme::Light,
+        };
+        // The light/dark switch is the classic look: it leaves any color theme.
+        settings.color_theme = None;
+        new_theme = settings.theme;
+    });
     set_active_palette(None);
     push_theme_choices(state, ui, None);
     {
@@ -6148,7 +6150,6 @@ fn handle_toggle_theme(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
         let _ = ui.upgrade_in_event_loop(|ui| push_palette(&ui, None));
     }
 
-    let new_theme = settings.theme;
     state.prefs.theme = new_theme;
 
     // Re-render the currently open channel's history too: an mIRC-colored
@@ -6625,10 +6626,10 @@ enum NotificationEdit {
 /// Writes the Denoise choices (and which ones Grappa hasn't confirmed) to
 /// `settings.json`.
 fn save_presence_settings(state: &WorkerState) {
-    let mut settings = persistence::load_settings().unwrap_or_default();
-    settings.presence_pins = state.prefs.presence_pins.clone();
-    settings.presence_unsynced = state.prefs.presence_unsynced.clone();
-    let _ = persistence::save_settings(&settings);
+    let _ = persistence::update_settings(|settings| {
+        settings.presence_pins = state.prefs.presence_pins.clone();
+        settings.presence_unsynced = state.prefs.presence_unsynced.clone();
+    });
 }
 
 /// At sign-in the account's Denoise choices replace the local ones, except
@@ -6982,9 +6983,9 @@ fn forget_lifted_mutes(
 
 /// Writes the "muted at" records to `settings.json`.
 fn save_mute_settings(state: &WorkerState) {
-    let mut settings = persistence::load_settings().unwrap_or_default();
-    settings.mute_since = state.prefs.mute_since.clone();
-    let _ = persistence::save_settings(&settings);
+    let _ = persistence::update_settings(|settings| {
+        settings.mute_since = state.prefs.mute_since.clone();
+    });
 }
 
 /// Shows the mute bar for the open conversation, from the stored prefs.
@@ -13132,9 +13133,9 @@ async fn save_theme(
     if let Err(err) = client.set_active_theme(&token, saved.id, night).await {
         return report_theme_action(ui, Some(err));
     }
-    let mut settings = persistence::load_settings().unwrap_or_default();
-    settings.color_theme = Some("server".to_string());
-    let _ = persistence::save_settings(&settings);
+    let _ = persistence::update_settings(|settings| {
+        settings.color_theme = Some("server".to_string());
+    });
     load_color_themes(state, ui).await;
     let _ = ui.upgrade_in_event_loop(|ui| {
         ui.set_settings_section("themes".into());
@@ -15108,11 +15109,10 @@ fn auto_connect_identifier(server_url: &str) -> Option<String> {
 }
 
 fn set_auto_connect(enabled: bool) {
-    let mut settings = persistence::load_settings().unwrap_or_default();
-    if settings.auto_connect != enabled {
-        settings.auto_connect = enabled;
-        let _ = persistence::save_settings(&settings);
+    if persistence::load_settings().is_ok_and(|settings| settings.auto_connect == enabled) {
+        return;
     }
+    let _ = persistence::update_settings(|settings| settings.auto_connect = enabled);
 }
 
 fn show_reauthentication_required(ui: &slint::Weak<AppWindow>) {

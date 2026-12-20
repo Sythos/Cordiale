@@ -82,9 +82,7 @@ pub(crate) async fn handle_select_channel(
     refresh_network_groups(state, ui);
     push_mute_bar(state, ui);
 
-    let mut settings = persistence::load_settings().unwrap_or_default();
-    settings.last_channel = Some(key.clone());
-    let _ = persistence::save_settings(&settings);
+    let _ = persistence::update_settings(|settings| settings.last_channel = Some(key.clone()));
 
     let lines = state
         .transcript
@@ -375,9 +373,7 @@ pub(crate) async fn handle_dismiss_kicked_channel(
     }
 
     state.windows.current_channel = None;
-    let mut settings = persistence::load_settings().unwrap_or_default();
-    settings.last_channel = None;
-    let _ = persistence::save_settings(&settings);
+    let _ = persistence::update_settings(|settings| settings.last_channel = None);
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         let empty_members = Rc::new(slint::VecModel::from(Vec::<MemberRow>::new()));
