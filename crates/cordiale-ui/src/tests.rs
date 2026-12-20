@@ -116,17 +116,18 @@ fn the_upload_options_follow_the_lifetime_menu_and_the_shrink_switch() {
 #[test]
 fn only_send_starts_an_upload() {
     let path = std::path::PathBuf::from("clip.mp4");
+    let file = reviewed_file::ReviewedFile::unreviewed(path.clone());
     let options = upload_options(3, true);
     // Send hands the pending file and the chosen options to the worker.
-    match upload_command(Some(path.clone()), options, true) {
+    match upload_command(Some(file.clone()), options, true) {
         Some(WorkerCommand::AttachFile(sent, sent_options)) => {
-            assert_eq!(sent, path);
+            assert_eq!(sent.path(), path);
             assert_eq!(sent_options, options);
         }
         _ => panic!("send must start the upload"),
     }
     // Cancel starts nothing, and nor does Send with no pending file.
-    assert!(upload_command(Some(path), options, false).is_none());
+    assert!(upload_command(Some(file), options, false).is_none());
     assert!(upload_command(None, options, true).is_none());
 }
 
@@ -15932,7 +15933,8 @@ fn staged_upload_keeps_the_content_the_user_confirmed() {
     std::fs::create_dir_all(&dir).expect("test folder");
     let original = dir.join("picture.png");
     std::fs::write(&original, b"confirmed").expect("write original");
-    let staged = stage_upload_file(&original, None).expect("staged copy");
+    let unreviewed = reviewed_file::ReviewedFile::unreviewed(original.clone());
+    let staged = stage_upload_file(&unreviewed, None).expect("staged copy");
     std::fs::write(&original, b"replaced").expect("replace original");
     assert_eq!(
         std::fs::read(&staged.path).expect("read copy"),
@@ -15942,7 +15944,7 @@ fn staged_upload_keeps_the_content_the_user_confirmed() {
     drop(staged);
     assert!(!copy.exists());
     assert_eq!(
-        stage_upload_file(&original, Some(3)).err(),
+        stage_upload_file(&unreviewed, Some(3)).err(),
         Some("attach-too-large")
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -20549,50 +20551,76 @@ fn reviewed_temp_file(bytes: &[u8]) -> tempfile::TempPath {
 #[test]
 fn a_source_that_changed_after_the_preview_is_not_uploaded() {
     let path = reviewed_temp_file(b"the file in the preview");
-    assert!(reviewed_file::remember(&path));
-    assert!(reviewed_file::is_unchanged(&path));
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    assert!(reviewed.is_unchanged());
     // Another file takes the place of the reviewed one.
     std::fs::write(&path, b"another file with other bytes").unwrap();
-    assert!(!reviewed_file::is_unchanged(&path));
+    assert!(!reviewed.is_unchanged());
     assert!(matches!(
-        stage_upload_file(&path, None),
+        stage_upload_file(&reviewed, None),
         Err("attach-source-changed")
     ));
-    // The record is gone: a new preview is needed to review the file again.
-    assert!(reviewed_file::is_unchanged(&path));
+    // The refusal stays: only a new preview reviews the file again.
+    assert!(!reviewed.is_unchanged());
 }
 
 #[test]
-fn a_cancelled_review_leaves_no_record() {
+fn a_cancelled_review_does_not_touch_another_upload_of_the_same_path() {
     let path = reviewed_temp_file(b"first");
-    assert!(reviewed_file::remember(&path));
-    reviewed_file::forget(&path);
+    let first = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    let second = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    // The second preview is cancelled: its capture is dropped.
+    drop(second);
     std::fs::write(&path, b"second and longer").unwrap();
-    // Nothing is reviewed any more, so nothing blocks a later upload.
-    assert!(reviewed_file::is_unchanged(&path));
-    assert!(stage_upload_file(&path, None).is_ok());
+    assert!(matches!(
+        stage_upload_file(&first, None),
+        Err("attach-source-changed")
+    ));
 }
 
 #[test]
-fn a_delayed_upload_sends_the_reviewed_bytes_or_nothing() {
+fn two_uploads_of_one_path_keep_their_own_check() {
     let path = reviewed_temp_file(b"reviewed bytes");
-    assert!(reviewed_file::remember(&path));
-    // The upload waits for a slot, then reads the unchanged file.
-    let staged = stage_upload_file(&path, None).unwrap();
+    let first = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    let second = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    // The first upload reads the unchanged file and ends.
+    let staged = stage_upload_file(&first, None).unwrap();
     assert_eq!(std::fs::read(&staged.path).unwrap(), b"reviewed bytes");
     let copy = staged.path.clone();
     drop(staged);
     assert!(!copy.exists());
-    // A second upload of the same preview waits, and the file changes.
-    assert!(reviewed_file::remember(&path));
+    // The file changes while the second upload waits.
     std::fs::write(&path, b"changed while waiting").unwrap();
     assert!(matches!(
-        stage_upload_file(&path, None),
+        stage_upload_file(&second, None),
         Err("attach-source-changed")
     ));
-    // A source that vanished is a changed source too.
-    assert!(reviewed_file::remember(&path));
+}
+
+#[test]
+fn a_change_after_the_capture_is_seen_even_when_the_preview_read_the_file() {
+    let path = reviewed_temp_file(b"first image bytes");
+    // The capture comes first, then the preview reads the file.
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    let _ = upload_preview(&path);
+    std::fs::write(&path, b"another image with other bytes").unwrap();
+    assert!(!reviewed.is_unchanged());
+}
+
+#[test]
+fn a_source_that_vanished_is_a_changed_source() {
+    let path = reviewed_temp_file(b"reviewed bytes");
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
     std::fs::remove_file(&path).ok();
-    assert!(!reviewed_file::is_unchanged(&path));
-    reviewed_file::forget(&path);
+    assert!(!reviewed.is_unchanged());
+    assert!(reviewed_file::ReviewedFile::capture(path.to_path_buf()).is_err());
+}
+
+#[test]
+fn a_file_without_a_preview_is_never_refused_for_a_change() {
+    let path = reviewed_temp_file(b"first");
+    let file = reviewed_file::ReviewedFile::unreviewed(path.to_path_buf());
+    std::fs::write(&path, b"second and longer").unwrap();
+    assert!(file.is_unchanged());
+    assert!(stage_upload_file(&file, None).is_ok());
 }
