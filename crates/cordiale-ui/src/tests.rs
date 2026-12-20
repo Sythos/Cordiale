@@ -20535,3 +20535,80 @@ fn a_display_pref_change_keeps_only_the_changed_field() {
     );
     assert_eq!(display_prefs_for_field(99, &all), DisplayPrefs::default());
 }
+
+fn identity_edits(
+    network: &str,
+    nick: Option<&str>,
+    ident: Option<&str>,
+    realname: Option<&str>,
+) -> IdentityEdits {
+    IdentityEdits {
+        network: network.to_string(),
+        nick: nick.map(str::to_string),
+        ident: ident.map(str::to_string),
+        realname: realname.map(str::to_string),
+    }
+}
+
+#[test]
+fn identity_field_edit_is_none_until_the_user_edits() {
+    assert_eq!(identity_field_edit(false, String::new()), None);
+    assert_eq!(identity_field_edit(false, "kept".into()), None);
+    assert_eq!(identity_field_edit(true, "new".into()), Some("new".into()));
+    assert_eq!(
+        identity_field_edit(true, String::new()),
+        Some(String::new())
+    );
+}
+
+#[test]
+fn identity_clear_sends_an_empty_value_for_each_field() {
+    for (nick, ident, realname) in [
+        (Some(""), None, None),
+        (None, Some(""), None),
+        (None, None, Some("")),
+    ] {
+        let (network, request) = identity_edits("libera", nick, ident, realname)
+            .into_request()
+            .expect("a cleared field is a request");
+        assert_eq!(network, "libera");
+        assert_eq!(request.nick.as_deref(), nick);
+        assert_eq!(request.ident.as_deref(), ident);
+        assert_eq!(request.realname.as_deref(), realname);
+    }
+}
+
+#[test]
+fn identity_untouched_fields_are_not_sent() {
+    assert!(identity_edits("libera", None, None, None)
+        .into_request()
+        .is_none());
+    let (_, request) = identity_edits("libera", None, Some(""), None)
+        .into_request()
+        .expect("one field is edited");
+    let body = serde_json::to_value(&request).expect("serialize");
+    assert_eq!(body, serde_json::json!({ "ident": "" }));
+}
+
+#[test]
+fn identity_edit_sends_the_new_value() {
+    let (_, request) = identity_edits("libera", Some("alice"), None, Some("Alice A"))
+        .into_request()
+        .expect("edited fields are a request");
+    let body = serde_json::to_value(&request).expect("serialize");
+    assert_eq!(
+        body,
+        serde_json::json!({ "nick": "alice", "realname": "Alice A" })
+    );
+}
+
+#[test]
+fn identity_clear_keeps_the_network_it_was_made_on() {
+    let first = identity_edits("libera", None, Some(""), None);
+    let second = identity_edits("oftc", Some("bob"), None, None);
+    assert_eq!(first.into_request().expect("request").0, "libera");
+    assert_eq!(second.into_request().expect("request").0, "oftc");
+    assert!(identity_edits("", None, Some(""), None)
+        .into_request()
+        .is_none());
+}
