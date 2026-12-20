@@ -3234,6 +3234,18 @@ async fn read_e2e_row(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, row:
     }
 }
 
+/// The status after the queue ran. A partial send comes last: a dropped row
+/// has its own mark, a partial send has none.
+pub(crate) fn settle_status(dropped: bool, partial: bool) -> Option<&'static str> {
+    if partial {
+        Some("e2e-send-partial")
+    } else if dropped {
+        Some("e2e-send-failed")
+    } else {
+        None
+    }
+}
+
 /// Puts the engine back and shows what its last call changed: it asks for
 /// the keys of senders it could not read, adds the locked entries of peers
 /// that are ready or got a row, and redraws the open locked window.
@@ -3247,9 +3259,15 @@ async fn settle_engine(
         // Texts that wait for keys go out when the keys came, or end as a
         // `late` or `send_failed` drop. The engine marks the rows.
         let drops = engine.expire_queue();
-        let drops = [drops, engine.flush_queue(&client, &token, e2e_now()).await].concat();
-        if !drops.is_empty() {
-            set_e2e_status(ui, "e2e-send-failed");
+        let report = engine.flush_queue(&client, &token, e2e_now()).await;
+        let dropped = !drops.is_empty() || !report.drops.is_empty();
+        let partial = !report.partial.is_empty();
+        if partial {
+            // The log gets the fact, never the text.
+            persistence::log_line(&format!("e2e send was partial for {network}"));
+        }
+        if let Some(kind) = settle_status(dropped, partial) {
+            set_e2e_status(ui, kind);
         }
         send_copies(state, network, &mut engine, &client, &token).await;
         engine.send_list_messages(&client, &token).await;
@@ -4036,14 +4054,6 @@ pub(crate) async fn handle_send_locked(
     if result.is_ok() {
         set_chat_follow_bottom(state, ui);
     }
-    if let Ok(sent) = &result {
-        if sent.is_partial() {
-            // The engine does not send the accepted requests again. The
-            // status says that acceptance is not delivery.
-            persistence::log_line(&format!("e2e send was partial for {network}"));
-            set_e2e_status(ui, "e2e-send-partial");
-        }
-    }
     if let Err(error) = &result {
         // The log gets the kind of the failure, never the text.
         persistence::log_line(&format!("e2e send failed for {network}: {error:?}"));
@@ -4051,6 +4061,14 @@ pub(crate) async fn handle_send_locked(
         state.e2e.note_engine_error(&network, &nick, error);
     }
     settle_engine(state, ui, &network, engine).await;
+    // The status comes after the settle: a drop there must not hide it. The
+    // engine does not send the accepted requests again.
+    if let Ok(sent) = &result {
+        if sent.is_partial() {
+            persistence::log_line(&format!("e2e send was partial for {network}"));
+            set_e2e_status(ui, "e2e-send-partial");
+        }
+    }
     if result.is_ok() {
         mark_active_window_read(state, ui);
     }
