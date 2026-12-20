@@ -2921,7 +2921,7 @@ async fn run_worker(
                         ident,
                         realname,
                     }) => {
-                        handle_identity_save(&state, nick, ident, realname).await;
+                        handle_identity_save(&state, &ui, nick, ident, realname).await;
                     }
                     Some(WorkerCommand::ProfileSave(edited)) => {
                         handle_profile_save(&mut state, &ui, edited).await;
@@ -7682,7 +7682,24 @@ fn non_empty(value: String) -> Option<String> {
     }
 }
 
-async fn handle_identity_save(state: &WorkerState, nick: String, ident: String, realname: String) {
+/// Status-bar key for an identity save. `None` is a success. `Some(None)` is
+/// a failure without an HTTP answer (connection). `Some(Some(code))` is a
+/// refusal by the server.
+fn identity_save_status(failure: Option<Option<u16>>) -> &'static str {
+    match failure {
+        None => "identity-saved",
+        Some(Some(_)) => "identity-refused",
+        Some(None) => "identity-failed",
+    }
+}
+
+async fn handle_identity_save(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    nick: String,
+    ident: String,
+    realname: String,
+) {
     let (Some(client), Some(token), Some(network)) = (
         &state.conn.client,
         &state.conn.token,
@@ -7695,9 +7712,19 @@ async fn handle_identity_save(state: &WorkerState, nick: String, ident: String, 
         ident: non_empty(ident),
         realname: non_empty(realname),
     };
-    let _ = client
+    // The edit fields are never cleared here, so a failure keeps the edits.
+    let failure = match client
         .update_network_identity(token, network, &request)
-        .await;
+        .await
+    {
+        Ok(_) => None,
+        Err(err) => {
+            persistence::log_line(&format!("identity save failed: {err:?}"));
+            Some(err.status().map(|status| status.as_u16()))
+        }
+    };
+    let kind = identity_save_status(failure);
+    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_kind(kind.into()));
 }
 
 /// One change to the account's alias map.
