@@ -1556,6 +1556,31 @@ mod tests {
     }
 
     #[test]
+    fn updates_to_different_fields_both_stay_saved_in_either_order() {
+        let set_theme = |settings: &mut Settings| {
+            settings.color_theme = Some("server".to_string());
+        };
+        let set_volume = |settings: &mut Settings| settings.radio_volume = 33;
+
+        for (name, theme_first) in [("update-order-a", true), ("update-order-b", false)] {
+            let dir = scratch_dir(name);
+            let path = dir.join("settings.json");
+            if theme_first {
+                update_file(&path, set_theme);
+                update_file(&path, set_volume);
+            } else {
+                update_file(&path, set_volume);
+                update_file(&path, set_theme);
+            }
+
+            let saved: Settings = load_json_from(&path).expect("reload");
+            assert_eq!(saved.color_theme.as_deref(), Some("server"));
+            assert_eq!(saved.radio_volume, 33);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn concurrent_updates_do_not_lose_each_other() {
         let dir = scratch_dir("theme-update-threads");
         let path = dir.join("settings.json");
