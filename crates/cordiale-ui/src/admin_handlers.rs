@@ -106,6 +106,25 @@ pub(crate) async fn handle_admin_subject_search(
     }
 }
 
+/// The status hint and the status kind shown when an admin write fails.
+/// A failure without an HTTP status (a timeout or a dropped connection)
+/// reads "network error".
+pub(crate) fn admin_write_failure(
+    write: &AdminWrite,
+    err: &GrappaClientError,
+) -> (String, &'static str) {
+    let code = err.status().map(|status| status.as_u16());
+    let status = code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "network error".to_string());
+    let kind = if matches!(write, AdminWrite::DeleteVisitor(_)) {
+        admin_visitor_delete_failure_kind(code)
+    } else {
+        admin_failure_kind(code, matches!(write, AdminWrite::DeleteNetwork(_)))
+    };
+    (status, kind)
+}
+
 /// Runs an admin write, then refreshes the panel. Success clears the
 /// form it came from; a refusal shows the HTTP status (409 for a duplicate
 /// or a network still in use, 422 for invalid values).
@@ -212,6 +231,20 @@ pub(crate) async fn handle_admin_write(
         AdminWrite::TerminateSession(session_id) => {
             (client.terminate_admin_session(token, session_id).await, "")
         }
+        AdminWrite::DisconnectSession(session_id) => {
+            (client.disconnect_admin_session(token, session_id).await, "")
+        }
+        AdminWrite::SetUserIsAdmin { user_id, is_admin } => (
+            client
+                .set_admin_user_is_admin(token, user_id, *is_admin)
+                .await,
+            "",
+        ),
+        AdminWrite::DeleteUser(user_id) => (client.delete_admin_user(token, user_id).await, ""),
+        AdminWrite::ResetCircuit(network_id) => {
+            (client.reset_admin_circuit(token, network_id).await, "")
+        }
+        AdminWrite::RunReaper => (client.run_admin_reaper(token).await.map(|_| ()), ""),
         AdminWrite::EditServer {
             network_id,
             server_id,
@@ -312,17 +345,8 @@ pub(crate) async fn handle_admin_write(
             });
         }
         Err(err) => {
-            let status = err
-                .status()
-                .map(|status| status.as_u16().to_string())
-                .unwrap_or_else(|| "network error".to_string());
+            let (status, kind) = admin_write_failure(&write, &err);
             persistence::log_line(&format!("admin write failed: {status}"));
-            let code = err.status().map(|status| status.as_u16());
-            let kind = if matches!(write, AdminWrite::DeleteVisitor(_)) {
-                admin_visitor_delete_failure_kind(code)
-            } else {
-                admin_failure_kind(code, matches!(write, AdminWrite::DeleteNetwork(_)))
-            };
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 ui.set_status_command_hint(status.into());
                 ui.set_status_kind(kind.into());
@@ -1016,15 +1040,4 @@ pub(crate) async fn handle_admin_upload_delete(
         }
     };
     handle_admin_uploads_refresh(state, ui, error).await;
-}
-
-pub(crate) async fn handle_admin_disconnect_session(
-    state: &WorkerState,
-    ui: &slint::Weak<AppWindow>,
-    session_id: String,
-) {
-    if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-        let _ = client.disconnect_admin_session(token, &session_id).await;
-    }
-    handle_admin_refresh(state, ui).await;
 }

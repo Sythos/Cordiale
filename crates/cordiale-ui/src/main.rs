@@ -2634,7 +2634,8 @@ async fn run_worker(
                         handle_admin_upload_delete(&mut state, &ui, upload_id).await;
                     }
                     Some(WorkerCommand::AdminDisconnectSession(session_id)) => {
-                        handle_admin_disconnect_session(&state, &ui, session_id).await;
+                        handle_admin_write(&state, &ui, AdminWrite::DisconnectSession(session_id))
+                            .await;
                     }
                     Some(WorkerCommand::AdminReconnectSession(session_id)) => {
                         handle_admin_write(&state, &ui, AdminWrite::ReconnectSession(session_id))
@@ -2645,28 +2646,23 @@ async fn run_worker(
                             .await;
                     }
                     Some(WorkerCommand::AdminUserToggleAdmin(user_id, is_admin)) => {
-                        if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-                            let _ = client
-                                .set_admin_user_is_admin(token, &user_id, is_admin)
-                                .await;
-                        }
-                        handle_admin_refresh(&state, &ui).await;
+                        handle_admin_write(
+                            &state,
+                            &ui,
+                            AdminWrite::SetUserIsAdmin { user_id, is_admin },
+                        )
+                        .await;
                     }
                     Some(WorkerCommand::AdminUserDelete(user_id)) => {
-                        if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-                            let _ = client.delete_admin_user(token, &user_id).await;
-                        }
-                        handle_admin_refresh(&state, &ui).await;
+                        handle_admin_write(&state, &ui, AdminWrite::DeleteUser(user_id)).await;
                     }
                     Some(WorkerCommand::AdminVisitorDelete(visitor_id)) => {
                         handle_admin_write(&state, &ui, AdminWrite::DeleteVisitor(visitor_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminNetworkResetCircuit(network_id)) => {
-                        if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-                            let _ = client.reset_admin_circuit(token, &network_id).await;
-                        }
-                        handle_admin_refresh(&state, &ui).await;
+                        handle_admin_write(&state, &ui, AdminWrite::ResetCircuit(network_id))
+                            .await;
                     }
                     Some(WorkerCommand::AdminUserCreate {
                         name,
@@ -2905,10 +2901,7 @@ async fn run_worker(
                         .await;
                     }
                     Some(WorkerCommand::AdminReaperRun) => {
-                        if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-                            let _ = client.run_admin_reaper(token).await;
-                        }
-                        handle_admin_refresh(&state, &ui).await;
+                        handle_admin_write(&state, &ui, AdminWrite::RunReaper).await;
                     }
                     Some(WorkerCommand::SettingsNetworkSelected(network)) => {
                         load_identity_settings(&mut state, &ui, &network).await;
@@ -7286,6 +7279,14 @@ enum AdminWrite {
     RevokeGrant(String),
     ReconnectSession(String),
     TerminateSession(String),
+    DisconnectSession(String),
+    SetUserIsAdmin {
+        user_id: String,
+        is_admin: bool,
+    },
+    DeleteUser(String),
+    ResetCircuit(String),
+    RunReaper,
     EditServer {
         network_id: String,
         server_id: String,
