@@ -2175,9 +2175,11 @@ async fn run_worker(
                         .await;
                         if let Some(network) = state.prefs.settings_network.clone() {
                             let ui_for_network = ui.clone();
+                            let loaded_network = network.clone();
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
                     }
@@ -8004,13 +8006,23 @@ async fn load_identity_settings(
     let Ok(networks) = client.fetch_networks(token).await else {
         return;
     };
-    if let Some(nick) = network_nick(&networks, network) {
-        let _ = ui.upgrade_in_event_loop(move |ui| ui.set_identity_nick(nick.into()));
-    }
-    if let Some(row) = network_row(&networks, network) {
-        let fields = ProfileFields::from_credential(row);
-        show_profile(ui, &fields, has_avatar(row));
-        state.prefs.profile_baseline = fields;
+    let (nick, fields, avatar) = identity_view(&networks, network);
+    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_identity_nick(nick.into()));
+    show_profile(ui, &fields, avatar);
+    state.prefs.profile_baseline = fields;
+}
+
+/// The nick, profile fields and avatar flag of `network` in the active
+/// account's `GET /networks` list. A network the account does not have
+/// gives empty values, so no earlier account's profile stays on screen.
+fn identity_view(networks: &[Value], network: &str) -> (String, ProfileFields, bool) {
+    match network_row(networks, network) {
+        Some(row) => (
+            network_nick(networks, network).unwrap_or_default(),
+            ProfileFields::from_credential(row),
+            has_avatar(row),
+        ),
+        None => (String::new(), ProfileFields::default(), false),
     }
 }
 

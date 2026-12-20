@@ -10445,6 +10445,29 @@ fn watchlist_reply_and_network_nick() {
 }
 
 #[test]
+fn identity_view_loads_the_only_network_of_a_shared_link_account() {
+    let networks = vec![serde_json::json!({
+        "slug": "libera", "nick": "ada", "location": "Turin"
+    })];
+    let (nick, fields, _avatar) = identity_view(&networks, "libera");
+    assert_eq!(nick, "ada");
+    assert_eq!(fields.location, "Turin");
+}
+
+#[test]
+fn identity_view_is_empty_when_the_account_does_not_have_the_network() {
+    let first = vec![serde_json::json!({
+        "slug": "libera", "nick": "ada", "location": "Turin"
+    })];
+    let second = vec![serde_json::json!({"slug": "oftc", "nick": "bob"})];
+    assert_eq!(identity_view(&first, "libera").0, "ada");
+    let (nick, fields, avatar) = identity_view(&second, "libera");
+    assert!(nick.is_empty());
+    assert_eq!(fields, ProfileFields::default());
+    assert!(!avatar);
+}
+
+#[test]
 fn now_playing_text_follows_cicchetto_states() {
     use cordiale_core::radio::Track;
     let at = std::time::Instant::now();
