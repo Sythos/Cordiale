@@ -6573,6 +6573,61 @@ mod tests {
             .expect("update_display_prefs");
     }
 
+    /// Runs two single-field updates in the given order against a server
+    /// that keeps state, and returns the stored map.
+    async fn run_two_device_updates(first_is_bold: bool) -> serde_json::Value {
+        use std::sync::{Arc, Mutex};
+        use wiremock::{Request, Respond};
+
+        struct Store(Arc<Mutex<serde_json::Value>>);
+        impl Respond for Store {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                if request.method.as_str() == "PUT" {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).expect("json body");
+                    *self.0.lock().expect("lock") = body["display_prefs"].clone();
+                }
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"display_prefs": *self.0.lock().expect("lock")}),
+                )
+            }
+        }
+
+        let store = Arc::new(Mutex::new(
+            serde_json::json!({"bold_mentions": false, "colored_nicklist": false}),
+        ));
+        let mock_server = MockServer::start().await;
+        Mock::given(path("/me/settings/display-prefs"))
+            .respond_with(Store(store.clone()))
+            .mount(&mock_server)
+            .await;
+        let client = GrappaClient::new(mock_server.uri());
+        let bold = DisplayPrefs {
+            bold_mentions: Some(true),
+            ..DisplayPrefs::default()
+        };
+        let nicklist = DisplayPrefs {
+            colored_nicklist: Some(true),
+            ..DisplayPrefs::default()
+        };
+        let (a, b) = if first_is_bold {
+            (&bold, &nicklist)
+        } else {
+            (&nicklist, &bold)
+        };
+        client.update_display_prefs("tok", a).await.expect("first");
+        client.update_display_prefs("tok", b).await.expect("second");
+        let stored = store.lock().expect("lock");
+        stored.clone()
+    }
+
+    #[tokio::test]
+    async fn two_devices_update_different_display_prefs_in_either_order() {
+        let expected = serde_json::json!({"bold_mentions": true, "colored_nicklist": true});
+        assert_eq!(run_two_device_updates(true).await, expected);
+        assert_eq!(run_two_device_updates(false).await, expected);
+    }
+
     #[tokio::test]
     async fn personal_settings_use_their_wire_keys() {
         let mock_server = MockServer::start().await;

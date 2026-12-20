@@ -20377,3 +20377,32 @@ fn invite_joined_channel_keeps_the_sidebar_spelling() {
     };
     assert_eq!(invite_joined_channel(&state, &other), None);
 }
+
+#[test]
+fn a_display_pref_change_keeps_only_the_changed_field() {
+    let all = DisplayPrefs {
+        colored_nicklist: Some(true),
+        show_bottom_bar: Some(false),
+        strip_formatting: Some(true),
+        show_event_badge: Some(false),
+        bold_mentions: Some(true),
+        date_format: Some(DateFormat::ALL[1]),
+    };
+    let bold = display_prefs_for_field(1, &all);
+    assert_eq!(
+        bold,
+        DisplayPrefs {
+            bold_mentions: Some(true),
+            ..DisplayPrefs::default()
+        }
+    );
+    let date = display_prefs_for_field(5, &all);
+    assert_eq!(
+        date,
+        DisplayPrefs {
+            date_format: Some(DateFormat::ALL[1]),
+            ..DisplayPrefs::default()
+        }
+    );
+    assert_eq!(display_prefs_for_field(99, &all), DisplayPrefs::default());
+}
