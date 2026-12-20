@@ -2179,9 +2179,27 @@ pub(crate) fn register_settings_callbacks(
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
 ) {
     let tx_for_network_selected = worker_tx.clone();
+    let weak_for_network_selected = ui.as_weak();
     ui.on_settings_network_selected(move |network| {
-        let _ = tx_for_network_selected
-            .send(WorkerCommand::SettingsNetworkSelected(network.to_string()));
+        // The form and its network change together on the UI thread, so
+        // this pair always belongs to one network.
+        let leaving = weak_for_network_selected.upgrade().and_then(|ui| {
+            let shown = ui.get_identity_network().to_string();
+            (!shown.is_empty()).then(|| {
+                (
+                    shown,
+                    IdentityDraft {
+                        nick: ui.get_identity_nick().to_string(),
+                        ident: ui.get_identity_ident().to_string(),
+                        realname: ui.get_identity_realname().to_string(),
+                    },
+                )
+            })
+        });
+        let _ = tx_for_network_selected.send(WorkerCommand::SettingsNetworkSelected {
+            network: network.to_string(),
+            leaving,
+        });
     });
 
     let tx_for_identity = worker_tx.clone();
@@ -2189,6 +2207,7 @@ pub(crate) fn register_settings_callbacks(
     ui.on_identity_save_requested(move || {
         if let Some(ui) = weak_for_identity.upgrade() {
             let _ = tx_for_identity.send(WorkerCommand::IdentitySave {
+                network: ui.get_identity_network().to_string(),
                 nick: ui.get_identity_nick().to_string(),
                 ident: ui.get_identity_ident().to_string(),
                 realname: ui.get_identity_realname().to_string(),
