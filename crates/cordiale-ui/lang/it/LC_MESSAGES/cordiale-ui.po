@@ -3733,6 +3733,14 @@ msgid "Not available in this build."
 msgstr "Non disponibile in questa versione."
 
 msgctxt "AppWindow"
+msgid "Video processing is required in an encrypted chat. It removes the metadata."
+msgstr "In una chat cifrata l'elaborazione del video è obbligatoria. Rimuove i metadati."
+
+msgctxt "AppWindow"
+msgid "Video processing is not available in this build, so this video cannot be sent."
+msgstr "L'elaborazione del video non è disponibile in questa versione, quindi il video non può essere inviato."
+
+msgctxt "AppWindow"
 msgid "Shrinking {}…"
 msgstr "Riduzione di {}…"
 

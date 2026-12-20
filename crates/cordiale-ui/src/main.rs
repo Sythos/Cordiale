@@ -5904,6 +5904,7 @@ fn confirm_and_attach(
         ui.set_upload_confirm_size(format_file_size(size).into());
         ui.set_upload_confirm_ttl_index(ui.get_pref_upload_ttl_index());
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
+        ui.set_upload_confirm_e2e(ui.get_current_query_locked());
         // A new file replaces the one still waiting: remove that one.
         let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(path));
         if let Some(replaced) = replaced {
@@ -5928,6 +5929,16 @@ fn discard_pending_upload() {
 /// Closes the upload popup: with `send`, the pending file goes to the worker
 /// with the lifetime picked there; otherwise nothing is uploaded or posted.
 fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerCommand>, send: bool) {
+    // The Enter key also confirms: keep the popup open when it cannot send.
+    if send
+        && upload_confirm_blocked(
+            &ui.get_upload_confirm_kind(),
+            ui.get_upload_confirm_e2e(),
+            ui.get_video_shrink_available(),
+        )
+    {
+        return;
+    }
     let options = upload_options(
         ui.get_upload_confirm_ttl_index(),
         ui.get_upload_confirm_shrink(),
@@ -5944,6 +5955,12 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
     if let Some(command) = upload_command(path, options, send) {
         let _ = tx.send(command);
     }
+}
+
+/// True when the popup must not send: a video for an encrypted chat is always
+/// processed, so a build without the video encoder cannot send it.
+fn upload_confirm_blocked(kind: &str, e2e: bool, encoder_available: bool) -> bool {
+    kind == "video" && e2e && !encoder_available
 }
 
 /// The options for one upload, from a lifetime menu entry and the shrink switch.

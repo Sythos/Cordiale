@@ -94,6 +94,18 @@ fn an_image_preview_keeps_its_ratio_inside_the_bounds() {
 }
 
 #[test]
+fn the_upload_popup_blocks_only_an_encrypted_video_without_the_encoder() {
+    for kind in ["video", "image", "audio", "document"] {
+        for e2e in [false, true] {
+            for encoder in [false, true] {
+                let expected = kind == "video" && e2e && !encoder;
+                assert_eq!(upload_confirm_blocked(kind, e2e, encoder), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn the_upload_options_follow_the_lifetime_menu_and_the_shrink_switch() {
     assert_eq!(
         upload_options(0, false),
