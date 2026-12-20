@@ -687,6 +687,17 @@ pub struct SentText {
     pub msgid: Option<String>,
     /// The key of the send in the [`SendBook`], when the answer had a `msgid`.
     pub key: Option<SendKey>,
+    /// The requests of the send that the relay did not accept. When this is
+    /// not empty the send is partial: the other requests are accepted and the
+    /// engine does not send them again. Acceptance is not delivery.
+    pub failed: Vec<FailedGroup>,
+}
+
+impl SentText {
+    /// True when some requests of the send were accepted and others were not.
+    pub fn is_partial(&self) -> bool {
+        !self.failed.is_empty()
+    }
 }
 
 /// A text that waits for keys, or for a re-send after a NACK.
@@ -877,6 +888,30 @@ struct Sealed {
     prekey: bool,
     body: String,
     session: Session,
+}
+
+/// What the relay did with one request of a send that has several requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupResult {
+    /// The relay refused the request. The devices of the group have no copy.
+    Refused,
+    /// The request ended without a clear answer, for example a network error.
+    /// The relay may or may not hold the bodies. The engine does not repeat it.
+    Unknown,
+}
+
+/// A request of a send that did not end with an acceptance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedGroup {
+    /// The `did` of each device that the request was for.
+    pub dids: Vec<String>,
+    pub result: GroupResult,
+}
+
+/// The requests of one send: the accepted ones and the others.
+struct Emission {
+    sent: Vec<Emitted>,
+    failed: Vec<FailedGroup>,
 }
 
 /// A request that the relay accepted: the devices it holds a body for.
@@ -1379,7 +1414,7 @@ impl E2eEngine {
             .emit(client, token, nick, sealed, &own, E2eSendPriority::Control)
             .await
             .map_err(ChannelOpError::Send)?;
-        if emitted.is_empty() {
+        if emitted.sent.is_empty() {
             return Err(ChannelOpError::Send(EngineError::NotReady));
         }
         let network = self.network.clone();
@@ -1546,6 +1581,7 @@ impl E2eEngine {
         Ok(SentText {
             msgid: answer.msgid,
             key,
+            failed: Vec::new(),
         })
     }
 
@@ -2178,7 +2214,7 @@ impl E2eEngine {
             E2eSendPriority::Control,
         )
         .await
-        .is_ok_and(|emitted| !emitted.is_empty())
+        .is_ok_and(|emitted| !emitted.sent.is_empty())
     }
 
     /// Reads one inbox row. It never sends and never acknowledges: the
@@ -3330,6 +3366,7 @@ impl E2eEngine {
         Ok(SentText {
             msgid: None,
             key: Some(key),
+            failed: Vec::new(),
         })
     }
 
@@ -3445,7 +3482,10 @@ impl E2eEngine {
         let identity = self.state.olm_identity()?.ok_or(EngineError::NotReady)?;
         let own = self.own_wire(&identity)?;
         let sealed = self.seal(&identity, &entries, &Outgoing::Text(text), own.lv)?;
-        let emitted = self
+        let Emission {
+            sent: emitted,
+            failed,
+        } = self
             .emit(client, token, nick, sealed, &own, E2eSendPriority::Text)
             .await?;
         let first = emitted.first().ok_or(EngineError::NotReady)?;
@@ -3499,6 +3539,7 @@ impl E2eEngine {
         Ok(SentText {
             msgid: first_msgid,
             key,
+            failed,
         })
     }
 
@@ -3560,7 +3601,8 @@ impl E2eEngine {
     /// sends the first: a body that does not fit alone fails the call with
     /// nothing sent. After the plan, the first request decides the result:
     /// when it fails, the call fails. A later failure leaves that group
-    /// without the message.
+    /// without the message and the call lists it in `failed`. A request that
+    /// the relay accepted is never sent again.
     async fn emit(
         &mut self,
         client: &GrappaClient,
@@ -3569,7 +3611,7 @@ impl E2eEngine {
         sealed: Vec<Sealed>,
         own: &OwnWire,
         priority: E2eSendPriority,
-    ) -> Result<Vec<Emitted>, EngineError> {
+    ) -> Result<Emission, EngineError> {
         let line_budget = self
             .frame_budget_base
             .map(|base| frame_line_budget(base, nick));
@@ -3592,6 +3634,7 @@ impl E2eEngine {
             }
         }
         let mut emitted = Vec::new();
+        let mut failed = Vec::new();
         for chunk in plan {
             match self
                 .emit_group(client, token, nick, &chunk, own, priority)
@@ -3599,10 +3642,19 @@ impl E2eEngine {
             {
                 Ok(sent) => emitted.push(sent),
                 Err(err) if emitted.is_empty() => return Err(err),
-                Err(_) => {}
+                Err(err) => failed.push(FailedGroup {
+                    dids: chunk.iter().map(|sealed| sealed.did.clone()).collect(),
+                    result: match err {
+                        EngineError::Rejected(_) => GroupResult::Refused,
+                        _ => GroupResult::Unknown,
+                    },
+                }),
             }
         }
-        Ok(emitted)
+        Ok(Emission {
+            sent: emitted,
+            failed,
+        })
     }
 
     /// Sends one request with a body for each of `chunk`.
@@ -5683,6 +5735,84 @@ mod tests {
             }
             assert_requests_fit(&server, &alice.own_did, group - 1).await;
         }
+    }
+
+    /// Alice with two devices of Bob, and a frame budget that splits the
+    /// send in two requests.
+    fn split_alice(tag: &str) -> (E2eEngine, String) {
+        let mut alice = alice_with_bob_devices(tag, 2);
+        let text = "x".repeat(1500);
+        let (_, group) = probe_budgets(&alice, &text);
+        alice.set_frame_budget_base(group as u64 - 1 + "bob".len() as u64);
+        (alice, text)
+    }
+
+    async fn mount_refusal(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path(format!("/networks/{NET}/e2e/messages")))
+            .respond_with(ResponseTemplate::new(422).set_body_json(json!({"error": "too_late"})))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_send_with_all_requests_accepted_is_not_partial() {
+        let (mut alice, text) = split_alice("allok");
+        let server = MockServer::start().await;
+        mount_send(&server, "msgid1").await;
+        let sent = alice
+            .send_text(&GrappaClient::new(server.uri()), TOKEN, "bob", &text, 100)
+            .await
+            .expect("send");
+        assert_eq!(sent_groups(&server).await.len(), 2);
+        assert!(!sent.is_partial());
+        assert!(sent.failed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_whose_first_request_is_refused_fails_and_sends_no_more() {
+        let (mut alice, text) = split_alice("firstno");
+        let server = MockServer::start().await;
+        mount_refusal(&server).await;
+        let result = alice
+            .send_text(&GrappaClient::new(server.uri()), TOKEN, "bob", &text, 100)
+            .await;
+        assert!(matches!(result, Err(EngineError::Rejected(_))));
+        assert_eq!(sent_groups(&server).await.len(), 1);
+        assert!(alice
+            .history()
+            .messages(&conversation_id(NET, "bob"))
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_send_whose_later_request_is_refused_is_partial() {
+        let (mut alice, text) = split_alice("laterno");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/networks/{NET}/e2e/messages")))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_json(json!({"id": 1, "msgid": "msgid1"})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_refusal(&server).await;
+        let sent = alice
+            .send_text(&GrappaClient::new(server.uri()), TOKEN, "bob", &text, 100)
+            .await
+            .expect("send");
+        let groups = sent_groups(&server).await;
+        assert_eq!(groups.len(), 2);
+        assert!(sent.is_partial());
+        assert_eq!(sent.failed.len(), 1);
+        assert_eq!(sent.failed[0].result, GroupResult::Refused);
+        // The refused group is the second request. The accepted device is not
+        // in the failed list, and no request went out twice.
+        assert_eq!(sent.failed[0].dids, groups[1].1);
+        assert!(!sent.failed[0].dids.contains(&groups[0].1[0]));
+        let key = sent.key.expect("send key");
+        assert_eq!(alice.send_status(&key), Some(SendStatus::Accepted));
     }
 
     #[tokio::test]
