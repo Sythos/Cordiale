@@ -78,6 +78,25 @@ fn no_e2e_module_keeps_a_candidate_marker() {
 }
 
 #[test]
+fn the_contract_states_the_current_protocol_version() {
+    let contract = fs::read_to_string(
+        workspace_crates_dir()
+            .parent()
+            .expect("the workspace root")
+            .join("docs/e2e-contract.md"),
+    )
+    .expect("the contract document exists");
+    let expected = format!(
+        "`CLIENT_PROTOCOL_VERSION` is {}.",
+        cordiale_core::protocol::CLIENT_PROTOCOL_VERSION
+    );
+    assert!(
+        contract.contains(&expected),
+        "the contract must contain: {expected}"
+    );
+}
+
+#[test]
 fn every_test_that_the_contract_names_exists() {
     let contract = fs::read_to_string(
         workspace_crates_dir()

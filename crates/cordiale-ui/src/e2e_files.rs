@@ -735,6 +735,52 @@ mod tests {
         }
     }
 
+    /// Runs `prepare` on a file that is not a real video.
+    fn prepare_broken_video() -> Result<Prepared, &'static str> {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"this is not a video").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        prepare(
+            &path,
+            "video/mp4",
+            UploadCategory::Video,
+            None,
+            &cancel,
+            &|_| {},
+        )
+    }
+
+    #[test]
+    fn an_encrypted_video_that_cannot_be_encoded_is_not_sent() {
+        // Without the feature the encoder is missing. With it, the encoder
+        // runs and rejects the broken file. Both ways nothing is sealed.
+        let expected = if video_processing::is_available() {
+            "e2e-file-strip-failed"
+        } else {
+            "e2e-file-strip-unavailable"
+        };
+        assert_eq!(prepare_broken_video().err(), Some(expected));
+    }
+
+    #[test]
+    fn an_encrypted_document_does_not_need_the_video_encoder() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"plain text").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let prepared = prepare(
+            &path,
+            "text/plain",
+            UploadCategory::Document,
+            None,
+            &cancel,
+            &|_| {},
+        )
+        .expect("prepared");
+        assert_eq!(prepared.sealed.plain_len, 10);
+    }
+
     #[test]
     fn a_document_keeps_its_bytes_and_still_gets_a_new_key_each_time() {
         let bytes = b"%PDF-1.7 body".to_vec();

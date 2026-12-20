@@ -311,11 +311,25 @@ impl E2eHistoryStore {
     /// history gives `Ok(false)`. The file is written again; on a failure the
     /// row stays as it was.
     pub fn add_capture(&mut self, id: &str, capture: E2eCapture) -> Result<bool, E2eStoreError> {
+        self.add_captures(id, vec![capture])
+    }
+
+    /// Adds captured payloads to the row `id`, in order, with one write of
+    /// the file. A row that is not in the history gives `Ok(false)`. On a
+    /// failure the row stays as it was.
+    pub fn add_captures(
+        &mut self,
+        id: &str,
+        captures: Vec<E2eCapture>,
+    ) -> Result<bool, E2eStoreError> {
         let Some(position) = self.messages.iter().position(|row| row.id == id) else {
             return Ok(false);
         };
+        if captures.is_empty() {
+            return Ok(true);
+        }
         let mut rows = self.messages.clone();
-        rows[position].captures.push(capture);
+        rows[position].captures.extend(captures);
         if let Err(err) = self.rewrite_file(&rows) {
             wipe(rows);
             return Err(err);
@@ -1020,6 +1034,78 @@ mod tests {
         assert_eq!(rows[0].captures[0].verb, "pkmsg");
         assert_eq!(rows[0].captures[1].direction, CaptureDirection::Out);
         assert!(rows[1].captures.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_captures_are_saved_in_order_with_one_write_and_survive_a_reopen() {
+        let dir = scratch_dir("captures-batch");
+        let path = dir.join("history.bin");
+        let provider = fresh_key();
+        let mut store = E2eHistoryStore::open(path.clone(), &provider).expect("open");
+        store.append(message("1", "a", "text")).expect("append");
+        let before = fs::read(&path).expect("file");
+        let batch = vec![
+            capture("pkmsg", "m1", "P-ONE", CaptureDirection::Out),
+            capture("msg", "m2", "P-TWO", CaptureDirection::Out),
+            capture("msg", "m3", "P-THREE", CaptureDirection::Out),
+        ];
+        assert!(store.add_captures("1", batch).expect("add"));
+        // One rewrite gives one record for the row: the file has the same
+        // record count and no appended extra records.
+        let after = fs::read(&path).expect("file");
+        assert_ne!(before, after);
+        assert_eq!(store.records, 1);
+        store.close();
+
+        let store = E2eHistoryStore::open(path, &provider).expect("reopen");
+        let rows = store.messages("a");
+        assert_eq!(rows.len(), 1);
+        let payloads: Vec<&str> = rows[0]
+            .captures
+            .iter()
+            .map(|capture| capture.payload.as_str())
+            .collect();
+        assert_eq!(payloads, ["P-ONE", "P-TWO", "P-THREE"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captures_for_a_missing_row_change_nothing() {
+        let dir = scratch_dir("captures-missing");
+        let path = dir.join("history.bin");
+        let mut store = E2eHistoryStore::open(path.clone(), &fresh_key()).expect("open");
+        store.append(message("1", "a", "text")).expect("append");
+        let before = fs::read(&path).expect("file");
+        let batch = vec![
+            capture("msg", "m1", "x", CaptureDirection::In),
+            capture("msg", "m2", "y", CaptureDirection::In),
+        ];
+        assert!(!store.add_captures("none", batch).expect("missing row"));
+        assert_eq!(fs::read(&path).expect("file"), before);
+        assert!(store.messages("a")[0].captures.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_row_without_the_new_captures() {
+        let dir = scratch_dir("captures-write-fails");
+        let path = dir.join("history.bin");
+        let mut store = E2eHistoryStore::open(path.clone(), &fresh_key()).expect("open");
+        let mut row = message("1", "a", "text");
+        row.captures
+            .push(capture("pkmsg", "m0", "OLD", CaptureDirection::Out));
+        store.append(row).expect("append");
+        fs::remove_file(&path).expect("remove file");
+        fs::create_dir(&path).expect("directory in the way");
+        let batch = vec![
+            capture("msg", "m1", "NEW-1", CaptureDirection::Out),
+            capture("msg", "m2", "NEW-2", CaptureDirection::Out),
+        ];
+        assert!(store.add_captures("1", batch).is_err());
+        let rows = store.messages("a");
+        assert_eq!(rows[0].captures.len(), 1);
+        assert_eq!(rows[0].captures[0].payload, "OLD");
         let _ = fs::remove_dir_all(&dir);
     }
 
