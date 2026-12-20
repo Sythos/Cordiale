@@ -750,6 +750,7 @@ pub(crate) async fn handle_frame(
             if let Some(key) = members_refresh_key(state, &network) {
                 push_members_update(state, ui, &key);
             }
+            push_home(state, ui);
         }
         return;
     }
@@ -3568,7 +3569,7 @@ pub(crate) fn members_refresh_key(state: &WorkerState, network: &str) -> Option<
 
 /// Applies an own-nick change and returns the network it applies to, so the
 /// caller can refresh the moderation state of the selected channel.
-fn handle_own_nick_changed(
+pub(crate) fn handle_own_nick_changed(
     state: &mut WorkerState,
     carrier_topic: &str,
     payload: &Value,

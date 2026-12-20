@@ -10078,8 +10078,8 @@ fn refresh_network_groups(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
 /// sidebar (attached networks, their connection state and nick, the
 /// services verdict), so the two never disagree; `state.home` adds what
 /// only the home page shows.
-fn push_home(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
-    let inputs: Vec<home::HomeRowInput> = state
+fn home_row_inputs(state: &WorkerState) -> Vec<home::HomeRowInput> {
+    state
         .networks
         .network_ids
         .keys()
@@ -10097,7 +10097,11 @@ fn push_home(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
                     .is_some_and(|identity| identity.identified),
             }
         })
-        .collect();
+        .collect()
+}
+
+fn push_home(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
+    let inputs = home_row_inputs(state);
     let rows = home::home_rows(&state.home, inputs);
     let (named_nick, named_network) =
         home::registered_naming(&state.home, &rows).unwrap_or_default();

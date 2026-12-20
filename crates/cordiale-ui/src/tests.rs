@@ -1470,6 +1470,87 @@ fn own_nick_case_only_change_updates_spelling_without_rejoining() {
     assert!(state.conn.own_listener_ready.contains(&topic));
 }
 
+fn home_nick_state() -> WorkerState {
+    let mut state = WorkerState::new();
+    state.conn.identifier = Some("vjt".to_string());
+    for (network, id, nick) in [("libera", 1, "Foo"), ("oftc", 2, "Bar")] {
+        state.networks.network_ids.insert(network.to_string(), id);
+        state
+            .networks
+            .own_nicks
+            .insert(network.to_string(), nick.to_string());
+    }
+    state
+}
+
+fn home_nick_of(state: &WorkerState, network: &str) -> String {
+    home::home_rows(&state.home, home_row_inputs(state))
+        .into_iter()
+        .find(|row| row.network == network)
+        .map(|row| row.nick)
+        .unwrap_or_default()
+}
+
+fn own_nick_changed_payload(network_id: i64, nick: &str) -> Value {
+    serde_json::json!({"kind": "own_nick_changed", "network_id": network_id, "nick": nick})
+}
+
+#[test]
+fn own_nick_change_reaches_only_the_affected_home_row() {
+    let mut state = home_nick_state();
+
+    let network = handle_own_nick_changed(
+        &mut state,
+        "grappa:user:vjt",
+        &own_nick_changed_payload(1, "NewNick"),
+    );
+
+    assert_eq!(network.as_deref(), Some("libera"));
+    assert_eq!(home_nick_of(&state, "libera"), "NewNick");
+    assert_eq!(home_nick_of(&state, "oftc"), "Bar");
+}
+
+#[test]
+fn own_nick_case_change_reaches_the_home_row() {
+    let mut state = home_nick_state();
+
+    let network = handle_own_nick_changed(
+        &mut state,
+        "grappa:user:vjt",
+        &own_nick_changed_payload(1, "fOO"),
+    );
+
+    assert_eq!(network.as_deref(), Some("libera"));
+    assert_eq!(home_nick_of(&state, "libera"), "fOO");
+    assert_eq!(home_nick_of(&state, "oftc"), "Bar");
+}
+
+#[test]
+fn invalid_own_nick_change_leaves_home_rows_unchanged() {
+    let mut state = home_nick_state();
+    let invalid = [
+        ("grappa:user:other", own_nick_changed_payload(1, "NewNick")),
+        ("grappa:user:vjt", own_nick_changed_payload(99, "NewNick")),
+        ("grappa:user:vjt", own_nick_changed_payload(0, "NewNick")),
+        ("grappa:user:vjt", own_nick_changed_payload(1, "  ")),
+        (
+            "grappa:user:vjt",
+            serde_json::json!({"kind": "other", "network_id": 1, "nick": "NewNick"}),
+        ),
+        (
+            "grappa:user:vjt",
+            serde_json::json!({"kind": "own_nick_changed", "nick": "NewNick"}),
+        ),
+    ];
+
+    for (topic, payload) in invalid {
+        assert_eq!(handle_own_nick_changed(&mut state, topic, &payload), None);
+    }
+
+    assert_eq!(home_nick_of(&state, "libera"), "Foo");
+    assert_eq!(home_nick_of(&state, "oftc"), "Bar");
+}
+
 #[test]
 fn own_nick_listener_readiness_requires_ack_and_fails_closed_without_it() {
     let mut state = WorkerState::new();
