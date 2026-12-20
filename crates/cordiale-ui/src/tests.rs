@@ -6194,6 +6194,47 @@ fn a_refused_admin_write_is_told_apart() {
 }
 
 #[test]
+fn a_failed_admin_action_reports_a_refusal_and_a_lost_connection() {
+    use cordiale_core::client::StatusCode;
+    let writes = [
+        AdminWrite::SetUserIsAdmin {
+            user_id: "7".into(),
+            is_admin: true,
+        },
+        AdminWrite::DeleteUser("7".into()),
+        AdminWrite::ResetCircuit("3".into()),
+        AdminWrite::RunReaper,
+        AdminWrite::DisconnectSession("user:a:1".into()),
+    ];
+    for write in &writes {
+        let refused = GrappaClientError::Rejected {
+            status: StatusCode::FORBIDDEN,
+            code: None,
+            retry_after: None,
+        };
+        assert_eq!(
+            admin_write_failure(write, &refused),
+            ("403".to_string(), "admin-forbidden")
+        );
+        let invalid = GrappaClientError::Rejected {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: None,
+            retry_after: None,
+        };
+        assert_eq!(
+            admin_write_failure(write, &invalid),
+            ("422".to_string(), "admin-action-failed")
+        );
+        // No HTTP status: a timeout or a dropped connection.
+        let lost = GrappaClientError::InvalidUrl("x".into());
+        assert_eq!(
+            admin_write_failure(write, &lost),
+            ("network error".to_string(), "admin-action-failed")
+        );
+    }
+}
+
+#[test]
 fn a_failed_visitor_delete_says_to_retry() {
     // Timeouts and dropped connections look like a slow bulk delete.
     for status in [Some(500), Some(503), None] {
@@ -13305,6 +13346,13 @@ fn a_refused_profile_is_told_apart_from_a_failed_one() {
     assert_eq!(profile_error_status(Some(422)), "profile-invalid");
     assert_eq!(profile_error_status(Some(404)), "profile-failed");
     assert_eq!(profile_error_status(None), "profile-failed");
+}
+
+#[test]
+fn identity_save_status_tells_success_refusal_and_connection_failure_apart() {
+    assert_eq!(identity_save_status(None), "identity-saved");
+    assert_eq!(identity_save_status(Some(Some(422))), "identity-refused");
+    assert_eq!(identity_save_status(Some(None)), "identity-failed");
 }
 
 #[test]

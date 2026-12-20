@@ -2634,7 +2634,8 @@ async fn run_worker(
                         handle_admin_upload_delete(&mut state, &ui, upload_id).await;
                     }
                     Some(WorkerCommand::AdminDisconnectSession(session_id)) => {
-                        handle_admin_disconnect_session(&state, &ui, session_id).await;
+                        handle_admin_write(&state, &ui, AdminWrite::DisconnectSession(session_id))
+                            .await;
                     }
                     Some(WorkerCommand::AdminReconnectSession(session_id)) => {
                         handle_admin_write(&state, &ui, AdminWrite::ReconnectSession(session_id))
@@ -2645,28 +2646,23 @@ async fn run_worker(
                             .await;
                     }
                     Some(WorkerCommand::AdminUserToggleAdmin(user_id, is_admin)) => {
-                        if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-                            let _ = client
-                                .set_admin_user_is_admin(token, &user_id, is_admin)
-                                .await;
-                        }
-                        handle_admin_refresh(&state, &ui).await;
+                        handle_admin_write(
+                            &state,
+                            &ui,
+                            AdminWrite::SetUserIsAdmin { user_id, is_admin },
+                        )
+                        .await;
                     }
                     Some(WorkerCommand::AdminUserDelete(user_id)) => {
-                        if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-                            let _ = client.delete_admin_user(token, &user_id).await;
-                        }
-                        handle_admin_refresh(&state, &ui).await;
+                        handle_admin_write(&state, &ui, AdminWrite::DeleteUser(user_id)).await;
                     }
                     Some(WorkerCommand::AdminVisitorDelete(visitor_id)) => {
                         handle_admin_write(&state, &ui, AdminWrite::DeleteVisitor(visitor_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminNetworkResetCircuit(network_id)) => {
-                        if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-                            let _ = client.reset_admin_circuit(token, &network_id).await;
-                        }
-                        handle_admin_refresh(&state, &ui).await;
+                        handle_admin_write(&state, &ui, AdminWrite::ResetCircuit(network_id))
+                            .await;
                     }
                     Some(WorkerCommand::AdminUserCreate {
                         name,
@@ -2905,10 +2901,7 @@ async fn run_worker(
                         .await;
                     }
                     Some(WorkerCommand::AdminReaperRun) => {
-                        if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-                            let _ = client.run_admin_reaper(token).await;
-                        }
-                        handle_admin_refresh(&state, &ui).await;
+                        handle_admin_write(&state, &ui, AdminWrite::RunReaper).await;
                     }
                     Some(WorkerCommand::SettingsNetworkSelected(network)) => {
                         load_identity_settings(&mut state, &ui, &network).await;
@@ -2921,7 +2914,7 @@ async fn run_worker(
                         ident,
                         realname,
                     }) => {
-                        handle_identity_save(&state, nick, ident, realname).await;
+                        handle_identity_save(&state, &ui, nick, ident, realname).await;
                     }
                     Some(WorkerCommand::ProfileSave(edited)) => {
                         handle_profile_save(&mut state, &ui, edited).await;
@@ -7286,6 +7279,14 @@ enum AdminWrite {
     RevokeGrant(String),
     ReconnectSession(String),
     TerminateSession(String),
+    DisconnectSession(String),
+    SetUserIsAdmin {
+        user_id: String,
+        is_admin: bool,
+    },
+    DeleteUser(String),
+    ResetCircuit(String),
+    RunReaper,
     EditServer {
         network_id: String,
         server_id: String,
@@ -7682,7 +7683,24 @@ fn non_empty(value: String) -> Option<String> {
     }
 }
 
-async fn handle_identity_save(state: &WorkerState, nick: String, ident: String, realname: String) {
+/// Status-bar key for an identity save. `None` is a success. `Some(None)` is
+/// a failure without an HTTP answer (connection). `Some(Some(code))` is a
+/// refusal by the server.
+fn identity_save_status(failure: Option<Option<u16>>) -> &'static str {
+    match failure {
+        None => "identity-saved",
+        Some(Some(_)) => "identity-refused",
+        Some(None) => "identity-failed",
+    }
+}
+
+async fn handle_identity_save(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    nick: String,
+    ident: String,
+    realname: String,
+) {
     let (Some(client), Some(token), Some(network)) = (
         &state.conn.client,
         &state.conn.token,
@@ -7695,9 +7713,19 @@ async fn handle_identity_save(state: &WorkerState, nick: String, ident: String, 
         ident: non_empty(ident),
         realname: non_empty(realname),
     };
-    let _ = client
+    // The edit fields are never cleared here, so a failure keeps the edits.
+    let failure = match client
         .update_network_identity(token, network, &request)
-        .await;
+        .await
+    {
+        Ok(_) => None,
+        Err(err) => {
+            persistence::log_line(&format!("identity save failed: {err:?}"));
+            Some(err.status().map(|status| status.as_u16()))
+        }
+    };
+    let kind = identity_save_status(failure);
+    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_kind(kind.into()));
 }
 
 /// One change to the account's alias map.

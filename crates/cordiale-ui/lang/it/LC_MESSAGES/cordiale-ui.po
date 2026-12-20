@@ -4774,3 +4774,15 @@ msgstr "Mostra il numero di utenti della rete"
 msgctxt "AppWindow"
 msgid "Alias for {}"
 msgstr "Alias di {}"
+
+msgctxt "AppWindow"
+msgid "Identity saved."
+msgstr "Identità salvata."
+
+msgctxt "AppWindow"
+msgid "The server refused the identity change. Your edits are kept."
+msgstr "Il server ha rifiutato la modifica dell’identità. Le tue modifiche restano."
+
+msgctxt "AppWindow"
+msgid "Couldn't reach the server. Your edits are kept."
+msgstr "Impossibile raggiungere il server. Le tue modifiche restano."
