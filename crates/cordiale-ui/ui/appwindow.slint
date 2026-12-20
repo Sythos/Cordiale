@@ -2751,6 +2751,7 @@ export component AppWindow inherits Window {
     callback chat-link-clicked(string);
     callback media-open-in-browser();
     callback media-download();
+    callback media-open-download-folder();
     callback media-share();
     // The player controls of a video or a sound: play or pause, move to a
     // time in seconds, set the volume (0 to 1). `media-closed` runs when the
@@ -2766,11 +2767,15 @@ export component AppWindow inherits Window {
     in-out property <float> media-volume: 1;
     // The file is kept in memory, so Download works even when it can't play.
     in property <bool> media-saveable: false;
+    // True after the current item was saved; a new item or a close resets it.
+    in-out property <bool> media-downloaded: false;
     changed media-open => {
+        media-downloaded = false;
         if (!media-open) {
             media-closed();
         }
     }
+    changed media-url => { media-downloaded = false; }
     in property <string> media-url: "";
     in property <string> media-title: "";
     in property <string> media-kind: "";
@@ -3835,9 +3840,13 @@ export component AppWindow inherits Window {
         } else if status-kind == "avatar-saved" {
             return @tr("Avatar updated.");
         } else if status-kind == "media-saved" {
-            return @tr("Image saved.");
+            return @tr("File saved to the Downloads folder.");
         } else if status-kind == "media-save-failed" {
-            return @tr("Couldn't save the image.");
+            return @tr("Couldn't save the file.");
+        } else if status-kind == "media-no-downloads" {
+            return @tr("Couldn't find the Downloads folder.");
+        } else if status-kind == "media-folder-failed" {
+            return @tr("Couldn't open the Downloads folder.");
         } else if status-kind == "media-link-copied" {
             return @tr("Image link copied.");
         } else if status-kind == "media-link-failed" {
@@ -10746,6 +10755,17 @@ export component AppWindow inherits Window {
                     text: "💾  " + @tr("Download");
                     enabled: media-kind == "image" || media-kind == "audio" || media-kind == "video" || media-saveable;
                     clicked => { media-download(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                vertical-stretch: 0;
+
+                CompactButton {
+                    text: "📂  " + @tr("Open download folder");
+                    a11y-label: @tr("Open the folder of the downloaded file");
+                    enabled: media-downloaded;
+                    clicked => { media-open-download-folder(); }
                 }
             }
             VerticalLayout {

@@ -44,6 +44,7 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::TlsError;
 use tokio_tungstenite::tungstenite::http::header::{RETRY_AFTER, USER_AGENT};
@@ -57,11 +58,23 @@ use crate::backoff::parse_retry_after;
 use crate::phoenix::PhoenixMessage;
 use crate::GRAPPA_USER_AGENT;
 
+/// The longest wait for one write to finish. A peer that stops reading fills
+/// the send buffer: without a limit the write never ends.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 pub enum PhoenixSocketError {
     InvalidRequest(String),
     Connect(tokio_tungstenite::tungstenite::Error),
     Codec(serde_json::Error),
+    /// A write did not finish in time. The frame may be partly written, so
+    /// the socket is not usable any more.
+    WriteTimedOut,
+    /// Shutdown ended a waiting write. The socket is not usable any more.
+    WriteCancelled,
+    /// Shutdown came before the write started. No byte is written and the
+    /// socket stays usable, so a closing client can still send its goodbye.
+    WriteNotStarted,
 }
 
 // `session.rs` puts this in a `SessionEvent::Reconnecting`/`Disconnected`
@@ -76,6 +89,9 @@ impl std::fmt::Display for PhoenixSocketError {
             PhoenixSocketError::InvalidRequest(message) => write!(f, "invalid request: {message}"),
             PhoenixSocketError::Connect(err) => write!(f, "{err}"),
             PhoenixSocketError::Codec(err) => write!(f, "malformed message: {err}"),
+            PhoenixSocketError::WriteTimedOut => write!(f, "write timed out"),
+            PhoenixSocketError::WriteCancelled => write!(f, "write cancelled by shutdown"),
+            PhoenixSocketError::WriteNotStarted => write!(f, "write not started: shutdown"),
         }
     }
 }
@@ -91,6 +107,15 @@ pub struct UpgradeRequired {
 }
 
 impl PhoenixSocketError {
+    /// Whether the error comes from an incomplete write. The delivery result
+    /// of that frame is unknown.
+    pub fn is_write_failure(&self) -> bool {
+        matches!(
+            self,
+            PhoenixSocketError::WriteTimedOut | PhoenixSocketError::WriteCancelled
+        )
+    }
+
     /// Whether the upgrade was refused because the bearer is missing, invalid
     /// or revoked. Grappa answers a bad bearer with 403 (`CLIENT_PROTOCOL.md`
     /// §3a); retrying the same bearer can never succeed, unlike a network
@@ -211,6 +236,27 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
 
 pub struct PhoenixSocket {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    write_timeout: Duration,
+    /// Ends a waiting write when it turns `true` or its sender is dropped.
+    shutdown: Option<watch::Receiver<bool>>,
+    /// Set after a write that did not finish. Every later use of the socket
+    /// fails with this error, so the caller drops the socket.
+    broken: Option<WriteBreak>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WriteBreak {
+    TimedOut,
+    Cancelled,
+}
+
+impl WriteBreak {
+    fn error(self) -> PhoenixSocketError {
+        match self {
+            WriteBreak::TimedOut => PhoenixSocketError::WriteTimedOut,
+            WriteBreak::Cancelled => PhoenixSocketError::WriteCancelled,
+        }
+    }
 }
 
 impl PhoenixSocket {
@@ -256,15 +302,71 @@ impl PhoenixSocket {
             .await
             .map_err(PhoenixSocketError::Connect)?;
 
-        Ok(PhoenixSocket { stream })
+        Ok(PhoenixSocket {
+            stream,
+            write_timeout: WRITE_TIMEOUT,
+            shutdown: None,
+            broken: None,
+        })
     }
 
+    /// Sets the longest wait for one write.
+    pub fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout;
+    }
+
+    /// Lets shutdown end a waiting `send`.
+    pub fn set_shutdown(&mut self, shutdown: watch::Receiver<bool>) {
+        self.shutdown = Some(shutdown);
+    }
+
+    /// Writes one frame. A write that is waiting ends with an error when it
+    /// does not finish in time or when shutdown comes first. After such an
+    /// error the frame may be partly written: the socket is broken, and the
+    /// caller must not send the frame again. When shutdown is set before the
+    /// write starts, the result is `WriteNotStarted` and the socket stays
+    /// usable.
     pub async fn send(&mut self, message: &PhoenixMessage) -> Result<(), PhoenixSocketError> {
+        self.write(message, true).await
+    }
+
+    /// Like `send`, but shutdown does not end the write. Only the write
+    /// timeout limits it. The goodbye frame of a closing client uses this.
+    pub async fn send_final(&mut self, message: &PhoenixMessage) -> Result<(), PhoenixSocketError> {
+        self.write(message, false).await
+    }
+
+    async fn write(
+        &mut self,
+        message: &PhoenixMessage,
+        cancellable: bool,
+    ) -> Result<(), PhoenixSocketError> {
+        if let Some(broken) = self.broken {
+            return Err(broken.error());
+        }
         let json = message.to_json().map_err(PhoenixSocketError::Codec)?;
-        self.stream
-            .send(Message::from(json))
-            .await
-            .map_err(PhoenixSocketError::Connect)
+        let mut shutdown = self.shutdown.clone().filter(|_| cancellable);
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(PhoenixSocketError::WriteNotStarted);
+        }
+        let write = tokio::time::timeout(self.write_timeout, self.stream.send(Message::from(json)));
+        let outcome = match shutdown.as_mut() {
+            // `biased`: the write is polled first, so shutdown only ends a
+            // write that is already waiting.
+            Some(shutdown) => tokio::select! {
+                biased;
+                result = write =>result.map_err(|_| WriteBreak::TimedOut),
+                _ = shutdown.changed() => Err(WriteBreak::Cancelled),
+            },
+            None => write.await.map_err(|_| WriteBreak::TimedOut),
+        };
+        match outcome {
+            Ok(result) => result.map_err(PhoenixSocketError::Connect),
+            Err(broken) => {
+                self.broken = Some(broken);
+                Err(broken.error())
+            }
+        }
     }
 
     /// Waits for the next Phoenix frame. `Ok(None)` means the connection
@@ -272,6 +374,9 @@ impl PhoenixSocket {
     /// Phoenix only speaks JSON text frames, `tokio-tungstenite` answers
     /// pings automatically.
     pub async fn next_message(&mut self) -> Result<Option<PhoenixMessage>, PhoenixSocketError> {
+        if let Some(broken) = self.broken {
+            return Err(broken.error());
+        }
         loop {
             match self.stream.next().await {
                 None => return Ok(None),
@@ -541,5 +646,154 @@ mod tests {
             .expect("prefix");
         let decoded = STANDARD_NO_PAD.decode(encoded).expect("valid base64");
         assert_eq!(decoded, b"s3cr3t-t0ken/with+special=chars");
+    }
+
+    /// A mock peer that finishes the upgrade and then never reads: the send
+    /// buffer of the client fills up. Dropping the returned sender frees it.
+    async fn mock_non_reading_server() -> (
+        String,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("ws://{}/socket/websocket", listener.local_addr().unwrap());
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            #[allow(clippy::result_large_err)]
+            let select_phoenix =
+                |_request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+            let _socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                .await
+                .expect("handshake");
+            let _ = release_rx.await;
+        });
+        (url, release_tx, server)
+    }
+
+    fn big_message() -> PhoenixMessage {
+        PhoenixMessage {
+            join_ref: None,
+            message_ref: Some("1".to_string()),
+            topic: "grappa:user:bob".to_string(),
+            event: "raw".to_string(),
+            payload: serde_json::json!({ "data": "x".repeat(1 << 20) }),
+        }
+    }
+
+    /// Sends frames until one write fails. The peer never reads, so the
+    /// buffers fill and a write stalls.
+    async fn send_until_failure(socket: &mut PhoenixSocket) -> PhoenixSocketError {
+        let message = big_message();
+        for _ in 0..512 {
+            if let Err(err) = socket.send(&message).await {
+                return err;
+            }
+        }
+        panic!("the writes never stalled");
+    }
+
+    #[tokio::test]
+    async fn a_normal_write_finishes_within_the_limit() {
+        let (url, _release, server) = mock_non_reading_server().await;
+        let mut socket = PhoenixSocket::connect(&url, "token")
+            .await
+            .expect("connect");
+        socket.set_write_timeout(Duration::from_secs(5));
+        let mut small = big_message();
+        small.payload = serde_json::json!({});
+        socket.send(&small).await.expect("a small write succeeds");
+        socket.send(&small).await.expect("the socket stays usable");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_times_out_and_breaks_the_socket() {
+        let (url, _release, server) = mock_non_reading_server().await;
+        let mut socket = PhoenixSocket::connect(&url, "token")
+            .await
+            .expect("connect");
+        socket.set_write_timeout(Duration::from_millis(200));
+        let err = send_until_failure(&mut socket).await;
+        assert!(matches!(err, PhoenixSocketError::WriteTimedOut), "{err}");
+        assert!(err.is_write_failure());
+        // The frame may be partly written: the socket takes no more frames,
+        // and the read side reports the same failure.
+        let again = socket.send(&big_message()).await.expect_err("broken");
+        assert!(matches!(again, PhoenixSocketError::WriteTimedOut));
+        let read = socket.next_message().await.expect_err("broken");
+        assert!(matches!(read, PhoenixSocketError::WriteTimedOut));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_waiting_write() {
+        let (url, _release, server) = mock_non_reading_server().await;
+        let mut socket = PhoenixSocket::connect(&url, "token")
+            .await
+            .expect("connect");
+        socket.set_write_timeout(Duration::from_secs(60));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        socket.set_shutdown(shutdown_rx);
+        let writer = tokio::spawn(async move { send_until_failure(&mut socket).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        shutdown_tx.send(true).expect("receiver alive");
+        let err = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the write stops promptly")
+            .expect("task");
+        assert!(matches!(err, PhoenixSocketError::WriteCancelled), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_final_write_ignores_shutdown_but_not_the_timeout() {
+        let (url, _release, server) = mock_non_reading_server().await;
+        let mut socket = PhoenixSocket::connect(&url, "token")
+            .await
+            .expect("connect");
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        socket.set_shutdown(shutdown_rx);
+        let mut small = big_message();
+        small.payload = serde_json::json!({});
+        socket
+            .send_final(&small)
+            .await
+            .expect("shutdown does not stop it");
+        // A write that has not started is refused, and the socket stays usable.
+        let refused = socket.send(&small).await.expect_err("shutdown is set");
+        assert!(matches!(refused, PhoenixSocketError::WriteNotStarted));
+        assert!(!refused.is_write_failure());
+        socket
+            .send_final(&small)
+            .await
+            .expect("the socket is not broken");
+        server.abort();
+
+        let (url, _release, server) = mock_non_reading_server().await;
+        let mut socket = PhoenixSocket::connect(&url, "token")
+            .await
+            .expect("connect");
+        socket.set_write_timeout(Duration::from_millis(200));
+        let message = big_message();
+        let mut failure = None;
+        for _ in 0..512 {
+            if let Err(err) = socket.send_final(&message).await {
+                failure = Some(err);
+                break;
+            }
+        }
+        assert!(matches!(failure, Some(PhoenixSocketError::WriteTimedOut)));
+        server.abort();
     }
 }

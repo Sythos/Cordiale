@@ -11941,10 +11941,10 @@ fn open_in_browser(href: &str) {
 
 /// Opens a folder in the system's file manager, creating it first if it
 /// doesn't exist yet.
-fn open_folder(dir: &std::path::Path) {
+fn open_folder(dir: &std::path::Path) -> bool {
     if let Err(err) = std::fs::create_dir_all(dir) {
         persistence::log_line(&format!("folder not created: {err}"));
-        return;
+        return false;
     }
     let mut command = if cfg!(target_os = "windows") {
         std::process::Command::new("explorer")
@@ -11955,7 +11955,9 @@ fn open_folder(dir: &std::path::Path) {
     };
     if let Err(err) = command.arg(dir).spawn() {
         persistence::log_line(&format!("folder not opened: {err}"));
+        return false;
     }
+    true
 }
 
 /// A clicked link that isn't opened: the viewer says so, as it does for a

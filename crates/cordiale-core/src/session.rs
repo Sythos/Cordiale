@@ -47,7 +47,7 @@ use crate::e2e_device_routes::{InboxRow, IncomingEvent, IncomingLostEvent};
 use crate::e2e_pacing::{SendBook, SendDropped};
 use crate::e2e_pairing::{PairingOffer, PairingPush};
 use crate::phoenix::{PhoenixMessage, RefCounter, HEARTBEAT_EVENT, HEARTBEAT_TOPIC};
-use crate::websocket::{PhoenixSocket, PhoenixSocketError};
+use crate::websocket::{PhoenixSocket, PhoenixSocketError, WRITE_TIMEOUT};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// The longest wait for the reply to a heartbeat. A connection with no reply
@@ -173,6 +173,8 @@ struct HeartbeatTiming {
     reply_timeout: Duration,
     connect_timeout: Duration,
     join_timeout: Duration,
+    /// The longest wait for one write to the socket.
+    write_timeout: Duration,
 }
 
 impl Default for HeartbeatTiming {
@@ -182,6 +184,7 @@ impl Default for HeartbeatTiming {
             reply_timeout: HEARTBEAT_REPLY_TIMEOUT,
             connect_timeout: CONNECT_TIMEOUT,
             join_timeout: JOIN_REPLY_TIMEOUT,
+            write_timeout: WRITE_TIMEOUT,
         }
     }
 }
@@ -892,6 +895,14 @@ async fn run_session(
             }
         };
 
+        // A write that does not finish in time, or a waiting write that
+        // shutdown ends, breaks the socket: the read branch then reports one
+        // failure and the loop reconnects. A command is never sent again on
+        // the new connection. A write that shutdown refuses before it starts
+        // leaves the socket usable, so the closing frame can still go out.
+        socket.set_write_timeout(timing.write_timeout);
+        socket.set_shutdown(shutdown.clone());
+
         let mut refs = RefCounter::new();
         let mut join_watch = JoinWatch::default();
 
@@ -950,20 +961,27 @@ async fn run_session(
                         event: HEARTBEAT_EVENT.to_string(),
                         payload: serde_json::json!({}),
                     };
-                    if let Err(err) = socket.send(&heartbeat_msg).await {
-                        let retry_in =
-                            backoff.next_delay(uptime(joined_at), None, random_unit());
-                        live_connection.store(0, Ordering::SeqCst);
-                        let _ = events.send(SessionEvent::Disconnected {
-                            reason: format!("heartbeat send failed: {err}"),
-                            retry_in,
-                        });
-                        if !wait_before_reconnect(retry_in, &mut shutdown).await {
-                            return;
+                    match socket.send(&heartbeat_msg).await {
+                        Ok(()) => {
+                            heartbeat_watch.sent(heartbeat_msg.message_ref.clone(), Instant::now());
                         }
-                        continue 'reconnect;
+                        // Shutdown came first and nothing was written: the
+                        // loop goes on and reads the `Close` or `Shutdown`.
+                        Err(PhoenixSocketError::WriteNotStarted) => {}
+                        Err(err) => {
+                            let retry_in =
+                                backoff.next_delay(uptime(joined_at), None, random_unit());
+                            live_connection.store(0, Ordering::SeqCst);
+                            let _ = events.send(SessionEvent::Disconnected {
+                                reason: format!("heartbeat send failed: {err}"),
+                                retry_in,
+                            });
+                            if !wait_before_reconnect(retry_in, &mut shutdown).await {
+                                return;
+                            }
+                            continue 'reconnect;
+                        }
                     }
-                    heartbeat_watch.sent(heartbeat_msg.message_ref.clone(), Instant::now());
                 }
 
                 // No reply to a heartbeat in time: the path is dead even
@@ -1090,7 +1108,9 @@ async fn run_session(
                                     &user_join_ref,
                                     &mut refs,
                                 );
-                                let _ = socket.send(&message).await;
+                                // `close` sets the shutdown flag first: only
+                                // the write timeout may limit this write.
+                                let _ = socket.send_final(&message).await;
                             }
                             let _ = flushed.send(());
                             return;
@@ -1282,8 +1302,9 @@ async fn run_session(
                             let retry_in =
                                 backoff.next_delay(uptime(joined_at), None, random_unit());
                             live_connection.store(0, Ordering::SeqCst);
+                            let kind = if err.is_write_failure() { "write" } else { "read" };
                             let _ = events.send(SessionEvent::Disconnected {
-                                reason: format!("read failed: {err}"),
+                                reason: format!("{kind} failed: {err}"),
                                 retry_in,
                             });
                             if !wait_before_reconnect(retry_in, &mut shutdown).await {
@@ -2422,7 +2443,7 @@ mod tests {
             interval: Duration::from_millis(100),
             reply_timeout: Duration::from_millis(300),
             connect_timeout: Duration::from_secs(5),
-            join_timeout: Duration::from_secs(5),
+            ..HeartbeatTiming::default()
         };
         let (handle, mut events) =
             spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
@@ -2622,6 +2643,7 @@ mod tests {
             reply_timeout: Duration::from_secs(15),
             connect_timeout: Duration::from_secs(5),
             join_timeout,
+            ..HeartbeatTiming::default()
         }
     }
 
@@ -2647,6 +2669,258 @@ mod tests {
         assert_eq!(next_join(&mut joins).await.0, 2);
 
         handle.shutdown();
+        server.abort();
+    }
+
+    /// A mock Grappa that acknowledges every join. On the first connection it
+    /// then stops reading, so the send buffer of the client fills up. Later
+    /// connections read normally. It reports the connection number of every
+    /// `raw` command it reads.
+    async fn mock_non_reading_then_reading_server() -> (
+        String,
+        mpsc::UnboundedReceiver<u32>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://{}/socket/websocket",
+            listener.local_addr().expect("address")
+        );
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut number = 0;
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                number += 1;
+                #[allow(clippy::result_large_err)]
+                let select_phoenix = |_request: &Request,
+                                      mut response: Response|
+                 -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+                let mut socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                    .await
+                    .expect("handshake");
+                let raw_tx = raw_tx.clone();
+                let reads_on = number >= 2;
+                tokio::spawn(async move {
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let frame = PhoenixMessage::from_json(text.as_str()).expect("frame");
+                        if frame.event == "raw" {
+                            let _ = raw_tx.send(number);
+                            continue;
+                        }
+                        if frame.event != "phx_join" {
+                            continue;
+                        }
+                        let reply = PhoenixMessage {
+                            join_ref: frame.join_ref.clone(),
+                            message_ref: frame.message_ref.clone(),
+                            topic: frame.topic.clone(),
+                            event: "phx_reply".to_string(),
+                            payload: serde_json::json!({"status": "ok", "response": {}}),
+                        };
+                        let _ = socket
+                            .send(Message::from(reply.to_json().expect("json")))
+                            .await;
+                        if !reads_on {
+                            // Hold the socket open and read nothing more.
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                });
+            }
+        });
+        (url, raw_rx, server)
+    }
+
+    #[tokio::test]
+    async fn a_stalled_write_reports_one_failure_and_recovers_without_a_resend() {
+        let (url, mut raw, server) = mock_non_reading_then_reading_server().await;
+        let timing = HeartbeatTiming {
+            write_timeout: Duration::from_millis(300),
+            ..HeartbeatTiming::default()
+        };
+        let (handle, mut events) =
+            spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+
+        // The peer reads nothing: the writes fill the buffers and then stall.
+        let big = serde_json::json!({ "data": "x".repeat(1 << 20) });
+        for _ in 0..256 {
+            if handle
+                .send_request("grappa:user:bob", "raw", big.clone())
+                .is_err()
+            {
+                break;
+            }
+        }
+        // Each command reports at most one failure.
+        let mut failed = std::collections::HashSet::new();
+        let reason = loop {
+            match next_non_frame(&mut events).await {
+                SessionEvent::CommandFailed {
+                    message_ref,
+                    failure,
+                } => {
+                    assert_eq!(failure, CommandFailure::SendFailed);
+                    assert!(failed.insert(message_ref));
+                }
+                SessionEvent::Disconnected { reason, .. } => break reason,
+                other => panic!("expected a disconnect: {other:?}"),
+            }
+        };
+        assert!(reason.contains("write timed out"), "{reason}");
+        assert!(!failed.is_empty());
+
+        // The session reconnects and works again. The requests that were
+        // still queued belong to the old connection: they fail at once and
+        // go out on no connection.
+        loop {
+            match next_non_frame(&mut events).await {
+                SessionEvent::Connected { .. } => break,
+                SessionEvent::CommandFailed {
+                    message_ref,
+                    failure: CommandFailure::NotConnected,
+                } => assert!(failed.insert(message_ref)),
+                other => panic!("expected a new connection: {other:?}"),
+            }
+        }
+        // A command whose delivery is unknown is not sent again.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(raw.try_recv().is_err());
+        handle
+            .send_request("grappa:user:bob", "raw", serde_json::json!({}))
+            .expect("the session is connected");
+        let number = tokio::time::timeout(Duration::from_secs(5), raw.recv())
+            .await
+            .expect("the new command arrives")
+            .expect("server alive");
+        assert_eq!(number, 2);
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    /// A mock Grappa that acknowledges every join and reports the event name
+    /// of every other frame it reads.
+    async fn mock_reporting_server() -> (
+        String,
+        mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://{}/socket/websocket",
+            listener.local_addr().expect("address")
+        );
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            #[allow(clippy::result_large_err)]
+            let select_phoenix =
+                |_request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+            let mut socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                .await
+                .expect("handshake");
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let frame = PhoenixMessage::from_json(text.as_str()).expect("frame");
+                if frame.event != "phx_join" {
+                    let _ = events_tx.send(frame.event.clone());
+                    continue;
+                }
+                let reply = PhoenixMessage {
+                    join_ref: frame.join_ref.clone(),
+                    message_ref: frame.message_ref.clone(),
+                    topic: frame.topic.clone(),
+                    event: "phx_reply".to_string(),
+                    payload: serde_json::json!({"status": "ok", "response": {}}),
+                };
+                let _ = socket
+                    .send(Message::from(reply.to_json().expect("json")))
+                    .await;
+            }
+        });
+        (url, events_rx, server)
+    }
+
+    #[tokio::test]
+    async fn close_still_sends_the_goodbye_after_a_command_that_shutdown_refused() {
+        let (url, mut frames, server) = mock_reporting_server().await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        // Both go to the session before it runs again, so the shutdown flag
+        // is set when it reaches the request.
+        let sent = handle
+            .send_request("grappa:user:bob", "raw", serde_json::json!({}))
+            .expect("the session is connected");
+        let flushed = handle.close();
+        tokio::time::timeout(Duration::from_secs(5), flushed)
+            .await
+            .expect("the goodbye is flushed in time")
+            .expect("the session answers");
+
+        let mut seen = Vec::new();
+        while !seen.contains(&"client_closing".to_string()) {
+            let name = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("the goodbye arrives")
+                .expect("server alive");
+            seen.push(name);
+        }
+        assert!(!seen.contains(&"raw".to_string()), "{seen:?}");
+
+        // The refused request reports one failure, and the link does not
+        // count as lost.
+        let mut failed = false;
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(300), events.recv()).await
+        {
+            match event {
+                SessionEvent::Frame(_) => {}
+                SessionEvent::CommandFailed {
+                    message_ref,
+                    failure,
+                } => {
+                    assert_eq!(message_ref, sent);
+                    assert_eq!(failure, CommandFailure::SendFailed);
+                    assert!(!failed);
+                    failed = true;
+                }
+                other => panic!("the link must not count as lost: {other:?}"),
+            }
+        }
+        assert!(failed);
         server.abort();
     }
 
@@ -2777,7 +3051,7 @@ mod tests {
             interval: Duration::from_millis(100),
             reply_timeout: Duration::from_millis(300),
             connect_timeout: Duration::from_millis(200),
-            join_timeout: Duration::from_secs(5),
+            ..HeartbeatTiming::default()
         };
         let (handle, mut events) =
             spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);

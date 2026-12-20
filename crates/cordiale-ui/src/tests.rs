@@ -18098,42 +18098,124 @@ fn media_save_names_the_file_after_the_link() {
     assert_eq!(media_save::file_name("..", "webp"), "image.webp");
 }
 
+/// The saved media file is one global slot, so these tests run one at a time.
+static MEDIA_SAVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn media_save_writes_the_open_image_and_reports_outcomes() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let folder = tempfile::tempdir().expect("test folder");
     let dir = folder.path();
-    let path = dir.join("media-save-test.png");
     media_save::forget();
     assert_eq!(
-        media_save::save_open_image_to(&path),
+        media_save::save_to_dir(dir, "media.png"),
         media_save::Outcome::Failed
     );
+    assert!(media_save::saved_dir().is_none());
 
     media_save::remember("PNG/", vec![1, 2, 3]);
     assert_eq!(
-        media_save::save_open_image_to(&path),
+        media_save::save_to_dir(dir, "photo.png"),
         media_save::Outcome::Done
     );
-    assert_eq!(std::fs::read(&path).expect("saved file"), vec![1, 2, 3]);
-    let _ = std::fs::remove_file(&path);
-
-    let missing = dir.join("no-such-folder").join("media.png");
     assert_eq!(
-        media_save::save_open_image_to(&missing),
+        std::fs::read(dir.join("photo.png")).expect("saved file"),
+        vec![1, 2, 3]
+    );
+    assert_eq!(media_save::saved_dir().as_deref(), Some(dir));
+
+    // A second save with the same name keeps the first file.
+    assert_eq!(
+        media_save::save_to_dir(dir, "photo.png"),
+        media_save::Outcome::Done
+    );
+    assert_eq!(
+        std::fs::read(dir.join("photo (1).png")).expect("second file"),
+        vec![1, 2, 3]
+    );
+
+    // An unsafe title is cleaned and an empty title gets a media name.
+    media_save::remember("mp4", vec![9]);
+    assert_eq!(
+        media_save::save_to_dir(dir, "a/b:c"),
+        media_save::Outcome::Done
+    );
+    assert!(dir.join("abc.mp4").is_file());
+    assert_eq!(media_save::save_to_dir(dir, ""), media_save::Outcome::Done);
+    assert!(dir.join("video.mp4").is_file());
+    media_save::remember("mp3", vec![9]);
+    assert_eq!(media_save::save_to_dir(dir, ""), media_save::Outcome::Done);
+    assert!(dir.join("audio.mp3").is_file());
+
+    // A failed write reports a failure and the saved folder resets on a new item.
+    let missing = dir.join("no-such-folder");
+    media_save::remember("png", vec![1]);
+    assert_eq!(
+        media_save::save_to_dir(&missing, "media.png"),
+        media_save::Outcome::Failed
+    );
+    assert!(media_save::saved_dir().is_none());
+    assert_eq!(
+        media_save::save_to_dir(dir, "again.png"),
+        media_save::Outcome::Done
+    );
+    media_save::remember("png", vec![2]);
+    assert!(media_save::saved_dir().is_none());
+    media_save::forget();
+}
+
+#[test]
+fn media_open_download_folder_uses_the_saved_folder_only() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path();
+    media_save::remember("png", vec![1]);
+    // Nothing saved yet: the opener is not called.
+    let mut called = false;
+    assert_eq!(
+        media_save::open_download_folder(|_| {
+            called = true;
+            true
+        }),
+        media_save::Outcome::Failed
+    );
+    assert!(!called);
+
+    assert_eq!(
+        media_save::save_to_dir(dir, "a.png"),
+        media_save::Outcome::Done
+    );
+    let mut opened = None;
+    assert_eq!(
+        media_save::open_download_folder(|path| {
+            opened = Some(path.to_path_buf());
+            true
+        }),
+        media_save::Outcome::Done
+    );
+    assert_eq!(opened.as_deref(), Some(dir));
+    assert_eq!(
+        media_save::open_download_folder(|_| false),
         media_save::Outcome::Failed
     );
     media_save::forget();
     assert_eq!(
-        media_save::save_open_image_to(&path),
+        media_save::open_download_folder(|_| true),
         media_save::Outcome::Failed
     );
 }
 
 #[test]
-fn media_save_status_keys_treat_a_cancel_as_normal() {
-    use media_save::Outcome::{Cancelled, Done, Failed};
-    assert_eq!(media_save::status_key(&Cancelled, true), None);
-    assert_eq!(media_save::status_key(&Cancelled, false), None);
+fn media_save_status_keys_report_every_outcome() {
+    use media_save::Outcome::{Done, Failed, NoFolder};
+    assert_eq!(
+        media_save::status_key(&NoFolder, true),
+        Some("media-no-downloads")
+    );
     assert_eq!(media_save::status_key(&Done, true), Some("media-saved"));
     assert_eq!(
         media_save::status_key(&Failed, true),
