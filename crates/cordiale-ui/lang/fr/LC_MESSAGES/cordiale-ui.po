@@ -3853,12 +3853,28 @@ msgid "Copy the image link"
 msgstr "Copier le lien de l'image"
 
 msgctxt "AppWindow"
-msgid "Image saved."
-msgstr "Image enregistrée."
+msgid "File saved to the Downloads folder."
+msgstr "Fichier enregistré dans le dossier Téléchargements."
 
 msgctxt "AppWindow"
-msgid "Couldn't save the image."
-msgstr "Impossible d'enregistrer l'image."
+msgid "Couldn't save the file."
+msgstr "Impossible d'enregistrer le fichier."
+
+msgctxt "AppWindow"
+msgid "Couldn't find the Downloads folder."
+msgstr "Impossible de trouver le dossier Téléchargements."
+
+msgctxt "AppWindow"
+msgid "Couldn't open the Downloads folder."
+msgstr "Impossible d'ouvrir le dossier Téléchargements."
+
+msgctxt "AppWindow"
+msgid "Open download folder"
+msgstr "Ouvrir le dossier de téléchargement"
+
+msgctxt "AppWindow"
+msgid "Open the folder of the downloaded file"
+msgstr "Ouvrir le dossier du fichier téléchargé"
 
 msgctxt "AppWindow"
 msgid "Image link copied."

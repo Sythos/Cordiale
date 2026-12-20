@@ -3853,12 +3853,28 @@ msgid "Copy the image link"
 msgstr "Copia il link dell'immagine"
 
 msgctxt "AppWindow"
-msgid "Image saved."
-msgstr "Immagine salvata."
+msgid "File saved to the Downloads folder."
+msgstr "File salvato nella cartella Download."
 
 msgctxt "AppWindow"
-msgid "Couldn't save the image."
-msgstr "Impossibile salvare l'immagine."
+msgid "Couldn't save the file."
+msgstr "Impossibile salvare il file."
+
+msgctxt "AppWindow"
+msgid "Couldn't find the Downloads folder."
+msgstr "Impossibile trovare la cartella Download."
+
+msgctxt "AppWindow"
+msgid "Couldn't open the Downloads folder."
+msgstr "Impossibile aprire la cartella Download."
+
+msgctxt "AppWindow"
+msgid "Open download folder"
+msgstr "Apri cartella download"
+
+msgctxt "AppWindow"
+msgid "Open the folder of the downloaded file"
+msgstr "Apri la cartella del file scaricato"
 
 msgctxt "AppWindow"
 msgid "Image link copied."
