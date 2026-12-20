@@ -1645,19 +1645,22 @@ pub(crate) fn register_notification_callbacks(
 ) {
     let tx_for_prefs = worker_tx.clone();
     let weak_for_prefs = ui.as_weak();
-    ui.on_display_prefs_changed(move || {
+    ui.on_display_prefs_changed(move |field| {
         if let Some(ui) = weak_for_prefs.upgrade() {
-            let prefs = DisplayPrefs {
-                colored_nicklist: Some(ui.get_pref_colored_nicklist()),
-                show_bottom_bar: Some(ui.get_pref_show_bottom_bar()),
-                strip_formatting: Some(ui.get_pref_strip_formatting()),
-                show_event_badge: Some(ui.get_pref_show_event_badge()),
-                bold_mentions: Some(ui.get_pref_bold_mentions()),
-                date_format: ui.get_pref_date_format_set().then(|| {
-                    let index = usize::try_from(ui.get_pref_date_format_index()).unwrap_or(0);
-                    DateFormat::ALL[index.min(DateFormat::ALL.len() - 1)]
-                }),
-            };
+            let index = usize::try_from(ui.get_pref_date_format_index()).unwrap_or(0);
+            let prefs = display_prefs_for_field(
+                field,
+                &DisplayPrefs {
+                    colored_nicklist: Some(ui.get_pref_colored_nicklist()),
+                    show_bottom_bar: Some(ui.get_pref_show_bottom_bar()),
+                    strip_formatting: Some(ui.get_pref_strip_formatting()),
+                    show_event_badge: Some(ui.get_pref_show_event_badge()),
+                    bold_mentions: Some(ui.get_pref_bold_mentions()),
+                    date_format: ui
+                        .get_pref_date_format_set()
+                        .then(|| DateFormat::ALL[index.min(DateFormat::ALL.len() - 1)]),
+                },
+            );
             let _ = tx_for_prefs.send(WorkerCommand::SaveDisplayPrefs(prefs));
         }
     });
@@ -2312,4 +2315,28 @@ pub(crate) fn register_settings_callbacks(
     ui.on_watch_pattern_remove_requested(move |pattern| {
         let _ = tx_for_watch_remove.send(WorkerCommand::WatchPatternRemove(pattern.to_string()));
     });
+}
+
+/// Field numbers used by the `display-prefs-changed` callback.
+const PREF_COLORED_NICKLIST: i32 = 0;
+const PREF_BOLD_MENTIONS: i32 = 1;
+const PREF_STRIP_FORMATTING: i32 = 2;
+const PREF_SHOW_EVENT_BADGE: i32 = 3;
+const PREF_SHOW_BOTTOM_BAR: i32 = 4;
+const PREF_DATE_FORMAT: i32 = 5;
+
+/// Keeps only the display preference the user changed. The other fields
+/// stay unset, so the save does not send stale values for them.
+pub(crate) fn display_prefs_for_field(field: i32, all: &DisplayPrefs) -> DisplayPrefs {
+    let mut only = DisplayPrefs::default();
+    match field {
+        PREF_COLORED_NICKLIST => only.colored_nicklist = all.colored_nicklist,
+        PREF_BOLD_MENTIONS => only.bold_mentions = all.bold_mentions,
+        PREF_STRIP_FORMATTING => only.strip_formatting = all.strip_formatting,
+        PREF_SHOW_EVENT_BADGE => only.show_event_badge = all.show_event_badge,
+        PREF_SHOW_BOTTOM_BAR => only.show_bottom_bar = all.show_bottom_bar,
+        PREF_DATE_FORMAT => only.date_format = all.date_format,
+        _ => {}
+    }
+    only
 }
