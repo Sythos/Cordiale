@@ -31,9 +31,9 @@ pub(crate) fn register_radio_callbacks(
     let tx_for_radio_volume = worker_tx.clone();
     ui.on_radio_volume_changed(move |volume| {
         let volume = volume.clamp(0, 100);
-        let mut settings = persistence::load_settings().unwrap_or_default();
-        settings.radio_volume = u8::try_from(volume).unwrap_or(100);
-        let _ = persistence::save_settings(&settings);
+        let _ = persistence::update_settings(|settings| {
+            settings.radio_volume = u8::try_from(volume).unwrap_or(100);
+        });
         let _ = tx_for_radio_volume.send(WorkerCommand::RadioVolume(volume));
     });
 
@@ -42,9 +42,8 @@ pub(crate) fn register_radio_callbacks(
         let Some(ui) = weak_for_shrink_pref.upgrade() else {
             return;
         };
-        let mut settings = persistence::load_settings().unwrap_or_default();
-        settings.shrink_videos = ui.get_pref_shrink_videos();
-        let _ = persistence::save_settings(&settings);
+        let shrink_videos = ui.get_pref_shrink_videos();
+        let _ = persistence::update_settings(|settings| settings.shrink_videos = shrink_videos);
     });
 
     // The device of each entry of the Audio output list; entry 0 is the host
@@ -90,9 +89,9 @@ pub(crate) fn register_radio_callbacks(
             .flatten();
         // A device that went away since the list was read gives the default.
         let resolved = audio_output::resolve(chosen.as_deref(), &audio_output::HostDevices);
-        let mut settings = persistence::load_settings().unwrap_or_default();
-        settings.audio_output = resolved.target.clone();
-        let _ = persistence::save_settings(&settings);
+        let _ = persistence::update_settings(|settings| {
+            settings.audio_output = resolved.target.clone();
+        });
         audio_output::shared().set(resolved.target);
         let _ = tx_for_audio_apply.send(WorkerCommand::AudioOutputChanged);
         ui.set_audio_output_status(resolved.status.key().into());
@@ -123,16 +122,18 @@ pub(crate) fn register_radio_callbacks(
             ui.set_status_kind("radio-station-invalid".into());
             return;
         };
-        let mut settings = persistence::load_settings().unwrap_or_default();
-        match usize::try_from(index)
-            .ok()
-            .filter(|index| *index < settings.radio_stations.len())
-        {
-            Some(index) => settings.radio_stations[index] = station,
-            None => settings.radio_stations.push(station),
-        }
-        let _ = persistence::save_settings(&settings);
-        push_radio_stations(&ui, &settings.radio_stations);
+        let mut stations = Vec::new();
+        let _ = persistence::update_settings(|settings| {
+            match usize::try_from(index)
+                .ok()
+                .filter(|index| *index < settings.radio_stations.len())
+            {
+                Some(index) => settings.radio_stations[index] = station,
+                None => settings.radio_stations.push(station),
+            }
+            stations = settings.radio_stations.clone();
+        });
+        push_radio_stations(&ui, &stations);
         ui.set_radio_edit_index(-1);
         ui.set_radio_form_name("".into());
         ui.set_radio_form_url("".into());
@@ -144,15 +145,17 @@ pub(crate) fn register_radio_callbacks(
         let Some(ui) = weak_for_radio_delete.upgrade() else {
             return;
         };
-        let mut settings = persistence::load_settings().unwrap_or_default();
-        if let Some(index) = usize::try_from(index)
-            .ok()
-            .filter(|index| *index < settings.radio_stations.len())
-        {
-            settings.radio_stations.remove(index);
-            let _ = persistence::save_settings(&settings);
-        }
-        push_radio_stations(&ui, &settings.radio_stations);
+        let mut stations = Vec::new();
+        let _ = persistence::update_settings(|settings| {
+            if let Some(index) = usize::try_from(index)
+                .ok()
+                .filter(|index| *index < settings.radio_stations.len())
+            {
+                settings.radio_stations.remove(index);
+            }
+            stations = settings.radio_stations.clone();
+        });
+        push_radio_stations(&ui, &stations);
         ui.set_radio_edit_index(-1);
     });
 }
@@ -1715,14 +1718,17 @@ pub(crate) fn register_notification_callbacks(
         let Some(ui) = weak_for_local_sounds.upgrade() else {
             return;
         };
-        let mut settings = persistence::load_settings().unwrap_or_default();
-        settings.sound_direct =
-            notification_sound::choice_key(ui.get_local_sound_direct_index()).to_string();
-        settings.sound_mention =
+        let direct = notification_sound::choice_key(ui.get_local_sound_direct_index()).to_string();
+        let mention =
             notification_sound::choice_key(ui.get_local_sound_mention_index()).to_string();
-        settings.sound_volume = u8::try_from(ui.get_local_sound_volume().clamp(0, 100))
-            .unwrap_or(settings.sound_volume);
-        let _ = persistence::save_settings(&settings);
+        let volume = ui.get_local_sound_volume().clamp(0, 100);
+        let mut settings = persistence::Settings::default();
+        let _ = persistence::update_settings(|current| {
+            current.sound_direct = direct;
+            current.sound_mention = mention;
+            current.sound_volume = u8::try_from(volume).unwrap_or(current.sound_volume);
+            settings = current.clone();
+        });
         notification_sound::configure(
             &settings.sound_direct,
             &settings.sound_mention,
