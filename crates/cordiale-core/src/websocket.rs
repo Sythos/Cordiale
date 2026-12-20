@@ -72,6 +72,9 @@ pub enum PhoenixSocketError {
     WriteTimedOut,
     /// Shutdown ended a waiting write. The socket is not usable any more.
     WriteCancelled,
+    /// Shutdown came before the write started. No byte is written and the
+    /// socket stays usable, so a closing client can still send its goodbye.
+    WriteNotStarted,
 }
 
 // `session.rs` puts this in a `SessionEvent::Reconnecting`/`Disconnected`
@@ -88,6 +91,7 @@ impl std::fmt::Display for PhoenixSocketError {
             PhoenixSocketError::Codec(err) => write!(f, "malformed message: {err}"),
             PhoenixSocketError::WriteTimedOut => write!(f, "write timed out"),
             PhoenixSocketError::WriteCancelled => write!(f, "write cancelled by shutdown"),
+            PhoenixSocketError::WriteNotStarted => write!(f, "write not started: shutdown"),
         }
     }
 }
@@ -316,10 +320,12 @@ impl PhoenixSocket {
         self.shutdown = Some(shutdown);
     }
 
-    /// Writes one frame. The write ends with an error when it does not finish
-    /// in time or when shutdown comes first. After such an error the frame
-    /// may be partly written: the socket is broken, and the caller must not
-    /// send the frame again.
+    /// Writes one frame. A write that is waiting ends with an error when it
+    /// does not finish in time or when shutdown comes first. After such an
+    /// error the frame may be partly written: the socket is broken, and the
+    /// caller must not send the frame again. When shutdown is set before the
+    /// write starts, the result is `WriteNotStarted` and the socket stays
+    /// usable.
     pub async fn send(&mut self, message: &PhoenixMessage) -> Result<(), PhoenixSocketError> {
         self.write(message, true).await
     }
@@ -341,13 +347,15 @@ impl PhoenixSocket {
         let json = message.to_json().map_err(PhoenixSocketError::Codec)?;
         let mut shutdown = self.shutdown.clone().filter(|_| cancellable);
         if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
-            self.broken = Some(WriteBreak::Cancelled);
-            return Err(PhoenixSocketError::WriteCancelled);
+            return Err(PhoenixSocketError::WriteNotStarted);
         }
         let write = tokio::time::timeout(self.write_timeout, self.stream.send(Message::from(json)));
         let outcome = match shutdown.as_mut() {
+            // `biased`: the write is polled first, so shutdown only ends a
+            // write that is already waiting.
             Some(shutdown) => tokio::select! {
-                result = write => result.map_err(|_| WriteBreak::TimedOut),
+                biased;
+                result = write =>result.map_err(|_| WriteBreak::TimedOut),
                 _ = shutdown.changed() => Err(WriteBreak::Cancelled),
             },
             None => write.await.map_err(|_| WriteBreak::TimedOut),
@@ -762,8 +770,14 @@ mod tests {
             .send_final(&small)
             .await
             .expect("shutdown does not stop it");
-        let cancelled = socket.send(&small).await.expect_err("shutdown is set");
-        assert!(matches!(cancelled, PhoenixSocketError::WriteCancelled));
+        // A write that has not started is refused, and the socket stays usable.
+        let refused = socket.send(&small).await.expect_err("shutdown is set");
+        assert!(matches!(refused, PhoenixSocketError::WriteNotStarted));
+        assert!(!refused.is_write_failure());
+        socket
+            .send_final(&small)
+            .await
+            .expect("the socket is not broken");
         server.abort();
 
         let (url, _release, server) = mock_non_reading_server().await;
