@@ -2175,9 +2175,11 @@ async fn run_worker(
                         .await;
                         if let Some(network) = state.prefs.settings_network.clone() {
                             let ui_for_network = ui.clone();
+                            let loaded_network = network.clone();
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
                     }
@@ -5117,6 +5119,9 @@ async fn handle_attach_file(
         );
         return;
     }
+    // A generated file is removed when the last reader drops this owner,
+    // also on a failure below. A file the user picked is never removed.
+    let owned = temp_files::Owned::new(path.clone());
     // The window open when the upload starts is where the link goes, even
     // if another one is opened while the file is on its way.
     let Some((network, channel)) = state.windows.current_channel.clone() else {
@@ -5172,13 +5177,17 @@ async fn handle_attach_file(
         };
         // The encoder takes as long as the video does: its own task keeps
         // session frames and other commands moving meanwhile.
-        tokio::spawn(shrink_and_upload(
+        let work = shrink_and_upload(
             job,
             path,
             video_cap,
             state.conn.shrink_cancel.clone(),
             queued,
-        ));
+        );
+        tokio::spawn(async move {
+            let _owned = owned;
+            work.await;
+        });
         return;
     }
     let cap = state
@@ -5209,14 +5218,18 @@ async fn handle_attach_file(
     };
     // A slow upload takes up to ten minutes: its own task keeps session
     // frames and other commands moving meanwhile.
-    tokio::spawn(stage_and_upload(
+    let work = stage_and_upload(
         job,
         mime,
         category,
         (path, cap),
         state.conn.shrink_cancel.clone(),
         queued,
-    ));
+    );
+    tokio::spawn(async move {
+        let _owned = owned;
+        work.await;
+    });
 }
 
 /// How many uploads may be on the wire at once. The others wait for a slot.
@@ -5891,12 +5904,25 @@ fn confirm_and_attach(
         ui.set_upload_confirm_size(format_file_size(size).into());
         ui.set_upload_confirm_ttl_index(ui.get_pref_upload_ttl_index());
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
-        PENDING_UPLOAD.with(|pending| *pending.borrow_mut() = Some(path));
+        // A new file replaces the one still waiting: remove that one.
+        let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(path));
+        if let Some(replaced) = replaced {
+            temp_files::discard_generated(&replaced);
+        }
         ui.set_upload_confirm_open(true);
         return;
     }
     let options = upload_options(ui.get_pref_upload_ttl_index(), ui.get_pref_shrink_videos());
     let _ = tx.send(WorkerCommand::AttachFile(path, options));
+}
+
+/// Forgets the file that waits for the confirmation and removes it when the
+/// app generated it. The popup state is reset with the screen.
+fn discard_pending_upload() {
+    let path = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    if let Some(path) = path {
+        temp_files::discard_generated(&path);
+    }
 }
 
 /// Closes the upload popup: with `send`, the pending file goes to the worker
@@ -5911,6 +5937,10 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
     ui.set_upload_confirm_loading(false);
     ui.set_upload_confirm_preview(slint::Image::default());
     let path = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    // Cancel: nothing reads a generated file any more.
+    if let Some(path) = path.as_deref().filter(|_| !send) {
+        temp_files::discard_generated(path);
+    }
     if let Some(command) = upload_command(path, options, send) {
         let _ = tx.send(command);
     }
@@ -5952,6 +5982,7 @@ fn clipboard_upload(ui: &AppWindow) -> Option<std::path::PathBuf> {
         let path = temp_files::private_subdir().ok()?.join("image.png");
         if let Err(err) = pixels.save_with_format(&path, image::ImageFormat::Png) {
             persistence::log_line(&format!("pasted image not saved: {err}"));
+            temp_files::discard_generated(&path);
             return None;
         }
         return Some(path);
@@ -5972,7 +6003,10 @@ fn clipboard_upload(ui: &AppWindow) -> Option<std::path::PathBuf> {
         return None;
     }
     let path = temp_files::private_subdir().ok()?.join("paste.txt");
-    std::fs::write(&path, text).ok()?;
+    if std::fs::write(&path, text).is_err() {
+        temp_files::discard_generated(&path);
+        return None;
+    }
     Some(path)
 }
 
@@ -7709,24 +7743,59 @@ async fn handle_identity_save(
     ) else {
         return;
     };
+    let submitted_nick = nick.clone();
     let request = cordiale_core::profile::NetworkIdentityRequest {
         nick: non_empty(nick),
         ident: non_empty(ident),
         realname: non_empty(realname),
     };
     // The edit fields are never cleared here, so a failure keeps the edits.
-    let failure = match client
+    let reply = client
         .update_network_identity(token, network, &request)
         .await
-    {
-        Ok(_) => None,
-        Err(err) => {
+        .map_err(|err| {
             persistence::log_line(&format!("identity save failed: {err:?}"));
-            Some(err.status().map(|status| status.as_u16()))
+            err.status().map(|status| status.as_u16())
+        });
+    let (kind, saved_nick) = identity_save_result(reply);
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        apply_identity_save(&ui, kind, &submitted_nick, saved_nick);
+    });
+}
+
+/// Shows the outcome of an identity save. The saved nick replaces the editor
+/// text only if the editor still holds the submitted nick, so an edit made
+/// during the request stays.
+fn apply_identity_save(
+    ui: &AppWindow,
+    kind: &str,
+    submitted_nick: &str,
+    saved_nick: Option<String>,
+) {
+    if let Some(nick) = saved_nick {
+        if ui.get_identity_nick().as_str() == submitted_nick {
+            ui.set_identity_nick(nick.into());
         }
-    };
-    let kind = identity_save_status(failure);
-    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_kind(kind.into()));
+    }
+    ui.set_status_kind(kind.into());
+}
+
+/// Outcome of an identity update: the status-bar key and the nick that the
+/// server saved. `Err` holds the HTTP status of a refusal, or `None` for a
+/// connection failure. Only a success returns a nick, so a failure leaves
+/// the edits as typed.
+fn identity_save_result(reply: Result<Value, Option<u16>>) -> (&'static str, Option<String>) {
+    match reply {
+        Ok(row) => {
+            let nick = row
+                .get("nick")
+                .and_then(Value::as_str)
+                .filter(|nick| !nick.is_empty())
+                .map(str::to_string);
+            (identity_save_status(None), nick)
+        }
+        Err(status) => (identity_save_status(Some(status)), None),
+    }
 }
 
 /// One change to the account's alias map.
@@ -8004,13 +8073,23 @@ async fn load_identity_settings(
     let Ok(networks) = client.fetch_networks(token).await else {
         return;
     };
-    if let Some(nick) = network_nick(&networks, network) {
-        let _ = ui.upgrade_in_event_loop(move |ui| ui.set_identity_nick(nick.into()));
-    }
-    if let Some(row) = network_row(&networks, network) {
-        let fields = ProfileFields::from_credential(row);
-        show_profile(ui, &fields, has_avatar(row));
-        state.prefs.profile_baseline = fields;
+    let (nick, fields, avatar) = identity_view(&networks, network);
+    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_identity_nick(nick.into()));
+    show_profile(ui, &fields, avatar);
+    state.prefs.profile_baseline = fields;
+}
+
+/// The nick, profile fields and avatar flag of `network` in the active
+/// account's `GET /networks` list. A network the account does not have
+/// gives empty values, so no earlier account's profile stays on screen.
+fn identity_view(networks: &[Value], network: &str) -> (String, ProfileFields, bool) {
+    match network_row(networks, network) {
+        Some(row) => (
+            network_nick(networks, network).unwrap_or_default(),
+            ProfileFields::from_credential(row),
+            has_avatar(row),
+        ),
+        None => (String::new(), ProfileFields::default(), false),
     }
 }
 
@@ -14343,11 +14422,15 @@ async fn channel_link_join(
             }
             // The server events replace this state. Until they arrive, a
             // second click waits instead of sending a second request.
-            state
-                .windows
-                .window_states
-                .entry(key)
-                .or_insert(ChannelWindowState::Pending);
+            // This also replaces a stale failed, kicked or invited state.
+            set_pending_window_state(
+                &mut state.windows.window_states,
+                &mut state.windows.window_failures,
+                &mut state.windows.window_kicks,
+                &mut state.windows.invited_by,
+                network,
+                channel,
+            );
             true
         }
     }

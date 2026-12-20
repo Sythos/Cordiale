@@ -113,6 +113,46 @@ pub fn discard(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// Removes `path` when it is a file this process generated under `root`, and
+/// its sub-folder when that is empty. A path outside `root` is never touched,
+/// so a file the user picked stays intact.
+fn discard_under(root: &Path, path: &Path) {
+    if !path.starts_with(root) || path == root {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        if parent != root && parent.starts_with(root) {
+            // Fails when the folder still holds a file, which stays.
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+/// Removes a generated file and its sub-folder; a file the user picked is
+/// left alone.
+pub fn discard_generated(path: &Path) {
+    if let Some(Some(root)) = PRIVATE_DIR.get() {
+        discard_under(root, path);
+    }
+}
+
+/// Owns a file until the last reader drops it. A generated file is removed
+/// on drop; the file of a user is never removed.
+pub struct Owned(PathBuf);
+
+impl Owned {
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        discard_generated(&self.0);
+    }
+}
+
 /// Removes the private folder and everything in it. Call it when the app quits.
 pub fn cleanup_all() {
     if let Some(Some(dir)) = PRIVATE_DIR.get() {
@@ -191,8 +231,41 @@ mod tests {
         assert!(path.exists());
         discard(&path);
         assert!(!path.exists());
+        // A delayed upload reads the pasted file until its owner drops it.
+        let folder = private_subdir().unwrap();
+        let pasted = folder.join("paste.txt");
+        std::fs::write(&pasted, b"line one\nline two").unwrap();
+        let owner = Owned::new(pasted.clone());
+        assert_eq!(std::fs::read(&pasted).unwrap(), b"line one\nline two");
+        drop(owner);
+        assert!(!pasted.exists());
+        assert!(!folder.exists());
         let kept = write_private("test", ".bin", b"data").unwrap();
         cleanup_all();
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn cancelled_paste_is_removed_with_its_folder() {
+        let root = scratch();
+        let folder = create_private_dir(&root).unwrap();
+        let pasted = folder.join("image.png");
+        std::fs::write(&pasted, b"png").unwrap();
+        discard_under(&root, &pasted);
+        assert!(!pasted.exists());
+        assert!(!folder.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_outside_the_private_folder_stays() {
+        let root = scratch();
+        let other = scratch();
+        let picked = other.join("photo.png");
+        std::fs::write(&picked, b"mine").unwrap();
+        discard_under(&root, &picked);
+        assert_eq!(std::fs::read(&picked).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other);
     }
 }

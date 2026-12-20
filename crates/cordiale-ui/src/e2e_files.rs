@@ -157,6 +157,9 @@ pub(crate) fn handle_attach_locked(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // A generated file is removed when the last reader drops this owner, also
+    // on a failure below. A file the user picked is never removed.
+    let owned = temp_files::Owned::new(path.clone());
     let fail = |kind: &'static str| set_attach_status(ui, kind, filename.clone());
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         fail("e2e-not-ready");
@@ -200,13 +203,17 @@ pub(crate) fn handle_attach_locked(
         worker: worker.clone(),
         shrink_notices,
     };
-    tokio::spawn(prepare_and_upload(
+    let work = prepare_and_upload(
         job,
         (path, filename),
         (mime, category, cap),
         state.conn.shrink_cancel.clone(),
         queued,
-    ));
+    );
+    tokio::spawn(async move {
+        let _owned = owned;
+        work.await;
+    });
 }
 
 /// Waits for an upload slot, prepares the file, uploads the ciphertext and
