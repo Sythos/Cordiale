@@ -62,7 +62,13 @@ User guide (plain English, no protocol details): [e2e-user-guide.md](e2e-user-gu
    al server. Ogni corpo usa il proprio messaggio Olm: nessuno si riusa per un
    altro dispositivo. Una richiesta non accettata non diventa `Accepted`; dopo la
    prima richiesta accettata, il fallimento di una successiva lascia quel gruppo
-   senza il messaggio. Fonte: CIC `wire.ts` (`linesNeeded`, `MAX_FRAGMENTS`);
+   senza il messaggio e il motore lo riporta in `SentText.failed` (`FailedGroup`:
+   `Refused` se il relay rifiuta, `Unknown` se la richiesta finisce senza
+   risposta chiara). L'interfaccia mostra un invio parziale (`e2e-send-partial`).
+   Il motore non rimanda mai le richieste già accettate. "Accettato" non vuol
+   dire "consegnato". Prove: `a_send_with_all_requests_accepted_is_not_partial`,
+   `a_send_whose_first_request_is_refused_fails_and_sends_no_more`,
+   `a_send_whose_later_request_is_refused_is_partial`. Fonte: CIC `wire.ts` (`linesNeeded`, `MAX_FRAGMENTS`);
    OLM-4 `engine.py` (`_emit_group`). Codice: `e2e_wire.rs` (`frames_needed`),
    `e2e_engine.rs` (`split_by_limits`, `request_fits`). Prove: `e2e_engine.rs`
    `a_pre_key_send_uses_one_request_when_the_frames_fit`,
