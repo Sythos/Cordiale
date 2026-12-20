@@ -13450,6 +13450,52 @@ fn identity_save_status_tells_success_refusal_and_connection_failure_apart() {
 }
 
 #[test]
+fn identity_save_result_keeps_the_edits_after_a_refusal() {
+    let (kind, saved) = identity_save_result(Err(Some(422)));
+    assert_eq!(kind, "identity-refused");
+    assert_eq!(saved, None);
+}
+
+#[test]
+fn identity_save_result_keeps_the_edits_after_a_connection_failure() {
+    let (kind, saved) = identity_save_result(Err(None));
+    assert_eq!(kind, "identity-failed");
+    assert_eq!(saved, None);
+}
+
+#[test]
+fn identity_save_result_returns_the_saved_nick_after_a_retry_succeeds() {
+    let failed = identity_save_result(Err(None));
+    assert_eq!(failed, ("identity-failed", None));
+    let row = serde_json::json!({"slug": "libera", "nick": "ada"});
+    let retried = identity_save_result(Ok(row));
+    assert_eq!(retried, ("identity-saved", Some("ada".to_string())));
+    // A reply without a nick reports success and leaves the field alone.
+    let bare = identity_save_result(Ok(serde_json::json!({})));
+    assert_eq!(bare, ("identity-saved", None));
+}
+
+#[test]
+fn identity_save_keeps_a_nick_edited_while_the_request_is_pending() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+
+    ui.set_identity_nick("ada".into());
+    apply_identity_save(&ui, "identity-saved", "ada", Some("Ada".to_string()));
+    assert_eq!(ui.get_identity_nick().as_str(), "Ada");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-saved");
+
+    ui.set_identity_nick("grace".into());
+    apply_identity_save(&ui, "identity-saved", "ada", Some("ada".to_string()));
+    assert_eq!(ui.get_identity_nick().as_str(), "grace");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-saved");
+
+    apply_identity_save(&ui, "identity-failed", "ada", None);
+    assert_eq!(ui.get_identity_nick().as_str(), "grace");
+    assert_eq!(ui.get_status_kind().as_str(), "identity-failed");
+}
+
+#[test]
 fn parse_nullable_setting_echo_keeps_null_distinct_from_missing() {
     let topic = "grappa:user:vjt";
     let kind = "quit_part_reason_changed";
@@ -17214,6 +17260,14 @@ fn the_open_window_is_locked_only_when_it_carries_the_label() {
     // A channel window is never a locked one.
     state.windows.current_query = false;
     assert_eq!(open_locked_window(&state), None);
+}
+
+#[test]
+fn a_partial_send_status_comes_last_after_the_queue_ran() {
+    assert_eq!(settle_status(false, false), None);
+    assert_eq!(settle_status(true, false), Some("e2e-send-failed"));
+    assert_eq!(settle_status(false, true), Some("e2e-send-partial"));
+    assert_eq!(settle_status(true, true), Some("e2e-send-partial"));
 }
 
 #[test]

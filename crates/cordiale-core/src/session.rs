@@ -1210,6 +1210,24 @@ async fn run_session(
                                     join_watch.cancel(&message.topic);
                                     joined_topics.remove(&message.topic);
                                 }
+                                // The user topic closed: the session is no
+                                // longer usable. Drop the connection and
+                                // presence state, and connect again like
+                                // after a closed socket.
+                                Some(TopicEnd::Close) => {
+                                    let retry_in =
+                                        backoff.next_delay(uptime(joined_at), None, random_unit());
+                                    live_connection.store(0, Ordering::SeqCst);
+                                    presence.topic_lost();
+                                    let _ = events.send(SessionEvent::Disconnected {
+                                        reason: "user topic closed".to_string(),
+                                        retry_in,
+                                    });
+                                    if !wait_before_reconnect(retry_in, &mut shutdown).await {
+                                        return;
+                                    }
+                                    continue 'reconnect;
+                                }
                                 _ => {}
                             }
                             match user_join_outcome(&message, &user_topic, &user_join_ref) {
@@ -2204,6 +2222,187 @@ mod tests {
             }
         });
         (url, connections_rx, server)
+    }
+
+    /// A mock Grappa socket that acknowledges the user topic join and then
+    /// sends a `phx_close` frame on `close_topic` with `close_join_ref`
+    /// (`None` means the real join ref of the user topic), followed by a
+    /// `marker` frame on the user topic.
+    async fn mock_user_close_server(
+        close_topic: &'static str,
+        close_join_ref: Option<&'static str>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://{}/socket/websocket",
+            listener.local_addr().expect("address")
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            #[allow(clippy::result_large_err)]
+            let select_phoenix =
+                |_request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+            let mut socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                .await
+                .expect("handshake");
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let frame = PhoenixMessage::from_json(text.as_str()).expect("frame");
+                if frame.event != "phx_join" || frame.topic != "grappa:user:bob" {
+                    continue;
+                }
+                let outgoing = [
+                    PhoenixMessage {
+                        join_ref: frame.join_ref.clone(),
+                        message_ref: frame.message_ref.clone(),
+                        topic: frame.topic.clone(),
+                        event: "phx_reply".to_string(),
+                        payload: serde_json::json!({"status": "ok", "response": {}}),
+                    },
+                    PhoenixMessage {
+                        join_ref: close_join_ref
+                            .map(str::to_string)
+                            .or_else(|| frame.join_ref.clone()),
+                        message_ref: None,
+                        topic: close_topic.to_string(),
+                        event: "phx_close".to_string(),
+                        payload: serde_json::json!({}),
+                    },
+                    PhoenixMessage {
+                        join_ref: None,
+                        message_ref: None,
+                        topic: frame.topic.clone(),
+                        event: "marker".to_string(),
+                        payload: serde_json::json!({}),
+                    },
+                ];
+                for message in outgoing {
+                    let _ = socket
+                        .send(Message::from(message.to_json().expect("json")))
+                        .await;
+                }
+            }
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn phx_close_on_the_user_topic_ends_the_session() {
+        let (url, server) = mock_user_close_server("grappa:user:bob", None).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        match next_non_frame(&mut events).await {
+            SessionEvent::Disconnected { reason, .. } => assert_eq!(reason, "user topic closed"),
+            other => panic!("expected a disconnect: {other:?}"),
+        }
+        // The connection is cleared: a new request fails at once.
+        assert_eq!(
+            handle.send_request("grappa:user:bob", "raw", serde_json::json!({})),
+            Err(CommandFailure::NotConnected)
+        );
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn phx_close_on_an_unrelated_topic_keeps_the_session() {
+        let (url, server) = mock_user_close_server("other", None).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+
+        // The marker on the user topic arrives after the close frame.
+        loop {
+            match next_event(&mut events).await {
+                SessionEvent::Connected { .. } => {}
+                SessionEvent::Frame(frame) if frame.event == "marker" => break,
+                SessionEvent::Frame(_) => {}
+                other => panic!("the session must stay up: {other:?}"),
+            }
+        }
+        // A request is still accepted.
+        assert!(handle
+            .send_request("grappa:user:bob", "raw", serde_json::json!({}))
+            .is_ok());
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_late_phx_close_for_an_old_join_keeps_the_session() {
+        let (url, server) = mock_user_close_server("grappa:user:bob", Some("old-join")).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+
+        loop {
+            match next_event(&mut events).await {
+                SessionEvent::Connected { .. } => {}
+                SessionEvent::Frame(frame) if frame.event == "marker" => break,
+                SessionEvent::Frame(_) => {}
+                other => panic!("the session must stay up: {other:?}"),
+            }
+        }
+        assert!(handle
+            .send_request("grappa:user:bob", "raw", serde_json::json!({}))
+            .is_ok());
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_pending_request_fails_when_the_user_topic_closes() {
+        // The request is queued for the connection that the close ends.
+        let (url, server) = mock_user_close_server("grappa:user:bob", None).await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+        // Race the close: the send is refused at once, or the session
+        // reports the request as failed, or it reports the disconnect.
+        if let Ok(message_ref) =
+            handle.send_request("grappa:user:bob", "raw", serde_json::json!({}))
+        {
+            loop {
+                match next_event(&mut events).await {
+                    SessionEvent::CommandFailed {
+                        message_ref: failed_ref,
+                        ..
+                    } if failed_ref == message_ref => break,
+                    SessionEvent::Disconnected { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        // Either way the session ended: no new request is accepted.
+        loop {
+            if handle
+                .send_request("grappa:user:bob", "raw", serde_json::json!({}))
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        handle.shutdown();
+        server.abort();
     }
 
     /// The next session event that is not a frame.
