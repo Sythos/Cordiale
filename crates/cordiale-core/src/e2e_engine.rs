@@ -1553,8 +1553,10 @@ impl E2eEngine {
     /// verified before: only such a device gave a group key through Olm. A
     /// message of an unknown, revoked or own device, or one that does not
     /// open, is acknowledged and not stored. The group state moves only
-    /// after the text is in the history, so a failed write keeps the row
-    /// readable on the next drain.
+    /// after the text is in the history. A failed write keeps the row
+    /// readable on the next drain. A row that is in the history but whose
+    /// index is not in the saved state completes the state write again,
+    /// with no second history row, before the row is acknowledged.
     fn receive_channel_message(&mut self, row: &InboxRow, channel: &str, now: i64) -> RowOutcome {
         if row.verb != InboxVerb::Msg {
             return RowOutcome::Undecryptable;
@@ -1581,29 +1583,37 @@ impl E2eEngine {
         }
         let row_id = format!("{}:in:{}", self.network, row.id);
         let conversation = conversation_id(&self.network, channel);
-        if self
+        let stored = self
             .history
             .messages(&conversation)
             .iter()
-            .any(|message| message.id == row_id)
-        {
-            return RowOutcome::Duplicate;
-        }
+            .any(|message| message.id == row_id);
         let mut ring = self.state.channels().clone();
         let Ok(opened) = ring.decrypt(&self.network, channel, &row.from_did, &row.payload) else {
-            return RowOutcome::Undecryptable;
+            // A stored row that does not open again is complete: its index
+            // is in the saved state, or the row cannot change the state.
+            return if stored {
+                RowOutcome::Duplicate
+            } else {
+                RowOutcome::Undecryptable
+            };
         };
-        let message = E2eMessage {
-            id: row_id,
-            conversation_id: conversation,
-            sender_device: row.from_did.clone(),
-            sent_at: now,
-            text: opened.text,
-            encrypted: true,
-            captures: Vec::new(),
-        };
-        if self.history.append(message).is_err() {
-            return RowOutcome::StoreFailed;
+        // A stored row that opens again is an interrupted update: the text
+        // is in the history, but the state does not hold its index. Save the
+        // state without a second history row.
+        if !stored {
+            let message = E2eMessage {
+                id: row_id,
+                conversation_id: conversation,
+                sender_device: row.from_did.clone(),
+                sent_at: now,
+                text: opened.text,
+                encrypted: true,
+                captures: Vec::new(),
+            };
+            if self.history.append(message).is_err() {
+                return RowOutcome::StoreFailed;
+            }
         }
         if self
             .state
@@ -4444,6 +4454,151 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_channel_state_write_is_completed_by_a_retry_or_a_restart() {
+        fn failing(_: &std::path::Path, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+        const CHANNEL: &str = "#room";
+        let alice_id = Ident::new("alice-channel-state");
+        let bob_id = Ident::new("bob-channel-state");
+        let mut alice = alice_id.engine();
+        let (server, client, bob_did) = alice_shares_with_bob(&mut alice, &bob_id, CHANNEL).await;
+        alice
+            .send_channel_text(&client, TOKEN, CHANNEL, "hi all", 100)
+            .await
+            .expect("channel send");
+        let requests = sent_requests(&server).await;
+        let alice_did = alice.own_did().to_string();
+        let mut bob = bob_id.engine();
+        let key_row = InboxRow::from_value(
+            &row(
+                5,
+                "alice",
+                &alice_did,
+                &bob_did,
+                "pkmsg",
+                "k1",
+                requests[0]["payload"].as_str().expect("payload"),
+            ),
+            Some(63),
+        )
+        .expect("row");
+        let members: BTreeSet<String> = [alice_did.clone(), bob_did.clone()].into();
+        bob.state_mut()
+            .update_channels(|ring| ring.apply_membership(NET, CHANNEL, 1, members))
+            .expect("members");
+        assert_eq!(bob.handle_row(&key_row, 200), RowOutcome::Ignored);
+        let mut value = row(
+            6,
+            "alice",
+            &alice_did,
+            &bob_did,
+            "msg",
+            "m1",
+            requests[1]["payload"].as_str().expect("payload"),
+        );
+        value["channel"] = json!(CHANNEL);
+        let channel_row = InboxRow::from_value(&value, Some(63)).expect("row");
+        let conversation = conversation_id(NET, CHANNEL);
+
+        // The state write fails after the history write: the row is not
+        // acknowledged.
+        let before = bob.state.channels().clone();
+        bob.state.set_writer(failing);
+        let outcome = bob.handle_row(&channel_row, 300);
+        assert_eq!(outcome, RowOutcome::StoreFailed);
+        assert!(!outcome.acknowledge());
+        assert_eq!(bob.history().messages(&conversation).len(), 1);
+        assert_eq!(bob.state.channels(), &before);
+
+        // The retry with a failing write is still not acknowledged.
+        let outcome = bob.handle_row(&channel_row, 310);
+        assert_eq!(outcome, RowOutcome::StoreFailed);
+        assert!(!outcome.acknowledge());
+
+        // The write works again: the retry saves the state and adds no row.
+        bob.state.set_writer(crate::persistence::write_atomic);
+        assert_eq!(bob.handle_row(&channel_row, 320), RowOutcome::Stored);
+        assert_ne!(bob.state.channels(), &before);
+        assert_eq!(bob.handle_row(&channel_row, 330), RowOutcome::Duplicate);
+        let rows = bob.history().messages(&conversation);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "hi all");
+
+        // A restart in the middle of an update: the history has the row and
+        // the saved state does not. The new engine completes the update.
+        let carol_id = Ident::new("bob-channel-state-restart");
+        let mut carol = carol_id.engine();
+        let carol_did = did_from_key_text(&ed(&carol_id.device)).expect("did");
+        alice
+            .accept_keys("carol", &carol_id.keys())
+            .expect("alice reads carol");
+        alice
+            .channel_set_members(CHANNEL, 2, &["carol".to_string()])
+            .expect("members");
+        alice
+            .channel_sync_keys(&client, TOKEN, CHANNEL)
+            .await
+            .expect("sync");
+        alice
+            .send_channel_text(&client, TOKEN, CHANNEL, "second", 400)
+            .await
+            .expect("channel send");
+        let requests = sent_requests(&server).await;
+        let carol_key = requests
+            .iter()
+            .rev()
+            .find(|request| request["verb"] == "pkmsg" && request["target"] == "carol")
+            .expect("key for carol");
+        let carol_text = requests.last().expect("text");
+        let carol_key_row = InboxRow::from_value(
+            &row(
+                7,
+                "alice",
+                &alice_did,
+                &carol_did,
+                "pkmsg",
+                "k2",
+                carol_key["payload"].as_str().expect("payload"),
+            ),
+            Some(63),
+        )
+        .expect("row");
+        let members: BTreeSet<String> = [alice_did.clone(), carol_did.clone()].into();
+        carol
+            .state_mut()
+            .update_channels(|ring| ring.apply_membership(NET, CHANNEL, 2, members))
+            .expect("members");
+        assert_eq!(carol.handle_row(&carol_key_row, 500), RowOutcome::Ignored);
+        let mut value = row(
+            8,
+            "alice",
+            &alice_did,
+            &carol_did,
+            "msg",
+            "m2",
+            carol_text["payload"].as_str().expect("payload"),
+        );
+        value["channel"] = json!(CHANNEL);
+        let carol_row = InboxRow::from_value(&value, Some(63)).expect("row");
+        carol.state.set_writer(failing);
+        assert_eq!(carol.handle_row(&carol_row, 600), RowOutcome::StoreFailed);
+        drop(carol);
+        let state =
+            E2eStateStore::open(carol_id.dir.join("state.bin"), &FixedKey([7; 32])).expect("state");
+        let history = E2eHistoryStore::open(carol_id.dir.join("history.bin"), &FixedKey([9; 32]))
+            .expect("history");
+        let mut carol = E2eEngine::new(NET, state, history).expect("engine");
+        assert_eq!(carol.history().messages(&conversation).len(), 1);
+        let outcome = carol.handle_row(&carol_row, 700);
+        assert_eq!(outcome, RowOutcome::Stored);
+        assert!(outcome.acknowledge());
+        assert_eq!(carol.history().messages(&conversation).len(), 1);
+        assert_eq!(carol.handle_row(&carol_row, 800), RowOutcome::Duplicate);
+        assert_eq!(carol.history().messages(&conversation).len(), 1);
     }
 
     #[tokio::test]
