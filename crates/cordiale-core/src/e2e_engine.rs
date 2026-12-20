@@ -3533,9 +3533,7 @@ impl E2eEngine {
                 // A send from the queue or a re-send adds its payloads to the
                 // row. A failed write must not change the send: the row
                 // keeps the payloads it has.
-                for capture in captures {
-                    let _ = self.history.add_capture(&row_id, capture);
-                }
+                let _ = self.history.add_captures(&row_id, captures);
                 row_id
             }
             None => {
