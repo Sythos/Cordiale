@@ -2507,17 +2507,25 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cancels_a_pending_join_before_the_deadline() {
-        let (url, _joins, server) = mock_join_script_server(&["silent"], &[]).await;
+        let (url, mut joins, server) = mock_join_script_server(&["silent"], &[]).await;
         let timing = join_timing(Duration::from_millis(500));
         let (handle, mut events) =
             spawn_session_timed(url, "token".to_string(), "bob".to_string(), timing);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = next_join(&mut joins).await;
         handle.shutdown();
-        // The session ends at once: no reconnect after the deadline.
-        let end = tokio::time::timeout(Duration::from_secs(5), events.recv())
-            .await
-            .expect("the session stops");
-        assert!(end.is_none(), "{end:?}");
+        // The session ends at once: no reconnect after the deadline. The
+        // reply to the first heartbeat can still be in the channel.
+        let limit = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::time::timeout_at(limit, events.recv())
+                .await
+                .expect("the session stops")
+            {
+                None => break,
+                Some(SessionEvent::Frame(_)) => {}
+                Some(other) => panic!("unexpected event: {other:?}"),
+            }
+        }
         server.abort();
     }
 
