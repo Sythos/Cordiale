@@ -7743,24 +7743,59 @@ async fn handle_identity_save(
     ) else {
         return;
     };
+    let submitted_nick = nick.clone();
     let request = cordiale_core::profile::NetworkIdentityRequest {
         nick: non_empty(nick),
         ident: non_empty(ident),
         realname: non_empty(realname),
     };
     // The edit fields are never cleared here, so a failure keeps the edits.
-    let failure = match client
+    let reply = client
         .update_network_identity(token, network, &request)
         .await
-    {
-        Ok(_) => None,
-        Err(err) => {
+        .map_err(|err| {
             persistence::log_line(&format!("identity save failed: {err:?}"));
-            Some(err.status().map(|status| status.as_u16()))
+            err.status().map(|status| status.as_u16())
+        });
+    let (kind, saved_nick) = identity_save_result(reply);
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        apply_identity_save(&ui, kind, &submitted_nick, saved_nick);
+    });
+}
+
+/// Shows the outcome of an identity save. The saved nick replaces the editor
+/// text only if the editor still holds the submitted nick, so an edit made
+/// during the request stays.
+fn apply_identity_save(
+    ui: &AppWindow,
+    kind: &str,
+    submitted_nick: &str,
+    saved_nick: Option<String>,
+) {
+    if let Some(nick) = saved_nick {
+        if ui.get_identity_nick().as_str() == submitted_nick {
+            ui.set_identity_nick(nick.into());
         }
-    };
-    let kind = identity_save_status(failure);
-    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_kind(kind.into()));
+    }
+    ui.set_status_kind(kind.into());
+}
+
+/// Outcome of an identity update: the status-bar key and the nick that the
+/// server saved. `Err` holds the HTTP status of a refusal, or `None` for a
+/// connection failure. Only a success returns a nick, so a failure leaves
+/// the edits as typed.
+fn identity_save_result(reply: Result<Value, Option<u16>>) -> (&'static str, Option<String>) {
+    match reply {
+        Ok(row) => {
+            let nick = row
+                .get("nick")
+                .and_then(Value::as_str)
+                .filter(|nick| !nick.is_empty())
+                .map(str::to_string);
+            (identity_save_status(None), nick)
+        }
+        Err(status) => (identity_save_status(Some(status)), None),
+    }
 }
 
 /// One change to the account's alias map.
