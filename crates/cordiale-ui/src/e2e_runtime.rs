@@ -4036,6 +4036,14 @@ pub(crate) async fn handle_send_locked(
     if result.is_ok() {
         set_chat_follow_bottom(state, ui);
     }
+    if let Ok(sent) = &result {
+        if sent.is_partial() {
+            // The engine does not send the accepted requests again. The
+            // status says that acceptance is not delivery.
+            persistence::log_line(&format!("e2e send was partial for {network}"));
+            set_e2e_status(ui, "e2e-send-partial");
+        }
+    }
     if let Err(error) = &result {
         // The log gets the kind of the failure, never the text.
         persistence::log_line(&format!("e2e send failed for {network}: {error:?}"));
