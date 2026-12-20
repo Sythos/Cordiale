@@ -17263,6 +17263,14 @@ fn the_open_window_is_locked_only_when_it_carries_the_label() {
 }
 
 #[test]
+fn a_partial_send_status_comes_last_after_the_queue_ran() {
+    assert_eq!(settle_status(false, false), None);
+    assert_eq!(settle_status(true, false), Some("e2e-send-failed"));
+    assert_eq!(settle_status(false, true), Some("e2e-send-partial"));
+    assert_eq!(settle_status(true, true), Some("e2e-send-partial"));
+}
+
+#[test]
 fn a_failed_e2e_send_gets_an_error_key() {
     use cordiale_core::e2e_engine::EngineError;
     assert_eq!(e2e_send_error_kind(&EngineError::NotReady), "e2e-not-ready");
