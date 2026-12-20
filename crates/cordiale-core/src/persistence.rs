@@ -873,12 +873,15 @@ fn tighten_permissions_in(dir: &Path) -> Vec<String> {
 fn load_json_from<T: Default + for<'de> Deserialize<'de>>(
     path: &Path,
 ) -> Result<T, PersistenceError> {
-    if !path.exists() {
-        return Ok(T::default());
-    }
-
-    let contents = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&contents)?)
+    // Only a confirmed "not found" means a first start. `Path::exists` would
+    // hide access errors as a missing file. Reading bytes sends invalid UTF-8
+    // down the JSON path, so it is set aside like any other damaged file.
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(serde_json::from_slice(&contents)?)
 }
 
 /// `path` with `suffix` added to the file name, in the same folder.
@@ -910,18 +913,54 @@ fn load_json<T: Default + for<'de> Deserialize<'de>>(
 
     let result = load_json_from(&path);
     if let Err(PersistenceError::Json(err)) = &result {
-        // Only where the parse failed: the message could quote the content.
-        let (line, column) = (err.line(), err.column());
-        match quarantine_corrupt(&path) {
-            Ok(_) => log_line(&format!(
-                "{file_name} is not valid JSON (line {line}, column {column}), kept as {file_name}.corrupt"
-            )),
-            Err(io_err) => log_line(&format!(
-                "{file_name} is not valid JSON (line {line}, column {column}) and could not be set aside: {io_err}"
-            )),
-        }
+        set_aside_corrupt(&path, file_name, err);
     }
     result
+}
+
+/// Sets a file that failed to parse aside and logs the outcome. Returns
+/// `true` when the file was moved.
+fn set_aside_corrupt(path: &Path, file_name: &str, err: &serde_json::Error) -> bool {
+    // Only where the parse failed: the message could quote the content.
+    let (line, column) = (err.line(), err.column());
+    match quarantine_corrupt(path) {
+        Ok(_) => {
+            log_line(&format!(
+                "{file_name} is not valid JSON (line {line}, column {column}), kept as {file_name}.corrupt"
+            ));
+            true
+        }
+        Err(io_err) => {
+            log_line(&format!(
+                "{file_name} is not valid JSON (line {line}, column {column}) and could not be set aside: {io_err}"
+            ));
+            false
+        }
+    }
+}
+
+/// Like `load_json_from`, for a read that will be saved over. The default
+/// comes back only for a missing file or after a damaged file was set aside.
+/// Any other failure is an error, so the original file stays as it is.
+fn load_json_for_update_from<T: Default + for<'de> Deserialize<'de>>(
+    path: &Path,
+    file_name: &str,
+) -> Result<T, PersistenceError> {
+    match load_json_from(path) {
+        Err(PersistenceError::Json(err)) if set_aside_corrupt(path, file_name, &err) => {
+            Ok(T::default())
+        }
+        result => result,
+    }
+}
+
+fn load_settings_for_update() -> Result<Settings, PersistenceError> {
+    let dir = config_dir().ok_or(PersistenceError::NoConfigDir)?;
+    let path = read_path(
+        &dir.join(SETTINGS_FILE_NAME),
+        legacy_file(SETTINGS_FILE_NAME).as_deref(),
+    );
+    load_json_for_update_from(&path, SETTINGS_FILE_NAME)
 }
 
 fn save_json<T: Serialize>(file_name: &str, value: &T) -> Result<(), PersistenceError> {
@@ -948,12 +987,13 @@ static SETTINGS_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 /// only the fields `change` touches differ from the file. Use it instead of
 /// `load_settings` then `save_settings`, above all after an `await`.
 pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Result<(), PersistenceError> {
-    update_settings_with(load_settings, save_settings, change)
+    update_settings_with(load_settings_for_update, save_settings, change)
 }
 
-/// The locked read-modify-write behind `update_settings`. Like the callers
-/// it replaces, it starts from the default when the file cannot be read
-/// (a corrupt file is already set aside by `load_settings`).
+/// The locked read-modify-write behind `update_settings`. It starts from the
+/// default only when `load` returns it: for a missing file or after a damaged
+/// file was set aside. Any other load error stops the update and nothing is
+/// saved.
 fn update_settings_with(
     load: impl FnOnce() -> Result<Settings, PersistenceError>,
     save: impl FnOnce(&Settings) -> Result<(), PersistenceError>,
@@ -962,7 +1002,7 @@ fn update_settings_with(
     let _guard = SETTINGS_UPDATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut settings = load().unwrap_or_default();
+    let mut settings = load()?;
     change(&mut settings);
     save(&settings)
 }
@@ -1516,6 +1556,31 @@ mod tests {
     }
 
     #[test]
+    fn updates_to_different_fields_both_stay_saved_in_either_order() {
+        let set_theme = |settings: &mut Settings| {
+            settings.color_theme = Some("server".to_string());
+        };
+        let set_volume = |settings: &mut Settings| settings.radio_volume = 33;
+
+        for (name, theme_first) in [("update-order-a", true), ("update-order-b", false)] {
+            let dir = scratch_dir(name);
+            let path = dir.join("settings.json");
+            if theme_first {
+                update_file(&path, set_theme);
+                update_file(&path, set_volume);
+            } else {
+                update_file(&path, set_volume);
+                update_file(&path, set_theme);
+            }
+
+            let saved: Settings = load_json_from(&path).expect("reload");
+            assert_eq!(saved.color_theme.as_deref(), Some("server"));
+            assert_eq!(saved.radio_volume, 33);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn concurrent_updates_do_not_lose_each_other() {
         let dir = scratch_dir("theme-update-threads");
         let path = dir.join("settings.json");
@@ -1539,6 +1604,86 @@ mod tests {
         let saved: Settings = load_json_from(&path).expect("reload");
         assert_eq!(saved.color_theme.as_deref(), Some("server"));
         assert_eq!(saved.font_size_percent, 140);
+    }
+
+    /// `update_settings_with` on `path`, with the loader used for real updates.
+    fn guarded_update(path: &Path, saved: &mut bool) -> Result<(), PersistenceError> {
+        update_settings_with(
+            || load_json_for_update_from(path, "settings.json"),
+            |_| {
+                *saved = true;
+                Ok(())
+            },
+            |settings| settings.font_size_percent = 130,
+        )
+    }
+
+    #[test]
+    fn an_update_with_no_settings_file_starts_from_the_default() {
+        let dir = scratch_dir("update-missing");
+        let path = dir.join("settings.json");
+        let mut saved = false;
+
+        guarded_update(&path, &mut saved).expect("update");
+
+        assert!(saved);
+        assert!(entry_names(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_utf8_is_set_aside_and_never_overwritten() {
+        let dir = scratch_dir("update-invalid-utf8");
+        let path = dir.join("settings.json");
+        let bytes: &[u8] = b"{\"language\": \"\xff\xfe\"}";
+        fs::write(&path, bytes).expect("seed");
+        let mut saved = false;
+
+        guarded_update(&path, &mut saved).expect("recovered update");
+
+        assert!(saved);
+        assert_eq!(
+            fs::read(dir.join("settings.json.corrupt")).expect("kept"),
+            bytes
+        );
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_stops_the_update() {
+        let dir = scratch_dir("update-unreadable");
+        let path = dir.join("settings.json");
+        // A folder in place of the file: reading it fails, it is not missing.
+        fs::create_dir(&path).expect("seed folder");
+        fs::write(path.join("keep"), "x").expect("seed content");
+        let mut saved = false;
+
+        let result = guarded_update(&path, &mut saved);
+
+        assert!(matches!(result, Err(PersistenceError::Io(_))));
+        assert!(!saved);
+        assert_eq!(fs::read_to_string(path.join("keep")).expect("kept"), "x");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_recovery_stops_the_update_and_keeps_the_file() {
+        let dir = scratch_dir("update-recovery-fails");
+        let path = dir.join("settings.json");
+        fs::write(&path, "{\"theme\": \"da").expect("seed");
+        // A full folder blocks the move to `settings.json.corrupt`.
+        let blocker = dir.join("settings.json.corrupt");
+        fs::create_dir(&blocker).expect("seed blocker");
+        fs::write(blocker.join("keep"), "x").expect("seed content");
+        let mut saved = false;
+
+        let result = guarded_update(&path, &mut saved);
+
+        assert!(matches!(result, Err(PersistenceError::Json(_))));
+        assert!(!saved);
+        assert_eq!(fs::read_to_string(&path).expect("kept"), "{\"theme\": \"da");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// An empty, uniquely named folder under the system temp dir.

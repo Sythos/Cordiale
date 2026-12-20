@@ -1470,6 +1470,87 @@ fn own_nick_case_only_change_updates_spelling_without_rejoining() {
     assert!(state.conn.own_listener_ready.contains(&topic));
 }
 
+fn home_nick_state() -> WorkerState {
+    let mut state = WorkerState::new();
+    state.conn.identifier = Some("vjt".to_string());
+    for (network, id, nick) in [("libera", 1, "Foo"), ("oftc", 2, "Bar")] {
+        state.networks.network_ids.insert(network.to_string(), id);
+        state
+            .networks
+            .own_nicks
+            .insert(network.to_string(), nick.to_string());
+    }
+    state
+}
+
+fn home_nick_of(state: &WorkerState, network: &str) -> String {
+    home::home_rows(&state.home, home_row_inputs(state))
+        .into_iter()
+        .find(|row| row.network == network)
+        .map(|row| row.nick)
+        .unwrap_or_default()
+}
+
+fn own_nick_changed_payload(network_id: i64, nick: &str) -> Value {
+    serde_json::json!({"kind": "own_nick_changed", "network_id": network_id, "nick": nick})
+}
+
+#[test]
+fn own_nick_change_reaches_only_the_affected_home_row() {
+    let mut state = home_nick_state();
+
+    let network = handle_own_nick_changed(
+        &mut state,
+        "grappa:user:vjt",
+        &own_nick_changed_payload(1, "NewNick"),
+    );
+
+    assert_eq!(network.as_deref(), Some("libera"));
+    assert_eq!(home_nick_of(&state, "libera"), "NewNick");
+    assert_eq!(home_nick_of(&state, "oftc"), "Bar");
+}
+
+#[test]
+fn own_nick_case_change_reaches_the_home_row() {
+    let mut state = home_nick_state();
+
+    let network = handle_own_nick_changed(
+        &mut state,
+        "grappa:user:vjt",
+        &own_nick_changed_payload(1, "fOO"),
+    );
+
+    assert_eq!(network.as_deref(), Some("libera"));
+    assert_eq!(home_nick_of(&state, "libera"), "fOO");
+    assert_eq!(home_nick_of(&state, "oftc"), "Bar");
+}
+
+#[test]
+fn invalid_own_nick_change_leaves_home_rows_unchanged() {
+    let mut state = home_nick_state();
+    let invalid = [
+        ("grappa:user:other", own_nick_changed_payload(1, "NewNick")),
+        ("grappa:user:vjt", own_nick_changed_payload(99, "NewNick")),
+        ("grappa:user:vjt", own_nick_changed_payload(0, "NewNick")),
+        ("grappa:user:vjt", own_nick_changed_payload(1, "  ")),
+        (
+            "grappa:user:vjt",
+            serde_json::json!({"kind": "other", "network_id": 1, "nick": "NewNick"}),
+        ),
+        (
+            "grappa:user:vjt",
+            serde_json::json!({"kind": "own_nick_changed", "nick": "NewNick"}),
+        ),
+    ];
+
+    for (topic, payload) in invalid {
+        assert_eq!(handle_own_nick_changed(&mut state, topic, &payload), None);
+    }
+
+    assert_eq!(home_nick_of(&state, "libera"), "Foo");
+    assert_eq!(home_nick_of(&state, "oftc"), "Bar");
+}
+
 #[test]
 fn own_nick_listener_readiness_requires_ack_and_fails_closed_without_it() {
     let mut state = WorkerState::new();
@@ -6113,6 +6194,47 @@ fn a_refused_admin_write_is_told_apart() {
 }
 
 #[test]
+fn a_failed_admin_action_reports_a_refusal_and_a_lost_connection() {
+    use cordiale_core::client::StatusCode;
+    let writes = [
+        AdminWrite::SetUserIsAdmin {
+            user_id: "7".into(),
+            is_admin: true,
+        },
+        AdminWrite::DeleteUser("7".into()),
+        AdminWrite::ResetCircuit("3".into()),
+        AdminWrite::RunReaper,
+        AdminWrite::DisconnectSession("user:a:1".into()),
+    ];
+    for write in &writes {
+        let refused = GrappaClientError::Rejected {
+            status: StatusCode::FORBIDDEN,
+            code: None,
+            retry_after: None,
+        };
+        assert_eq!(
+            admin_write_failure(write, &refused),
+            ("403".to_string(), "admin-forbidden")
+        );
+        let invalid = GrappaClientError::Rejected {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: None,
+            retry_after: None,
+        };
+        assert_eq!(
+            admin_write_failure(write, &invalid),
+            ("422".to_string(), "admin-action-failed")
+        );
+        // No HTTP status: a timeout or a dropped connection.
+        let lost = GrappaClientError::InvalidUrl("x".into());
+        assert_eq!(
+            admin_write_failure(write, &lost),
+            ("network error".to_string(), "admin-action-failed")
+        );
+    }
+}
+
+#[test]
 fn a_failed_visitor_delete_says_to_retry() {
     // Timeouts and dropped connections look like a slow bulk delete.
     for status in [Some(500), Some(503), None] {
@@ -6811,6 +6933,77 @@ fn repeated_channel_link_clicks_send_one_join_request() {
     );
     assert!(runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
     assert_eq!(join_request_paths(&seen).len(), 2);
+}
+
+/// Puts a stale window state with its metadata on `libera` `#cordiale`.
+fn set_stale_link_state(state: &mut WorkerState, window: ChannelWindowState) {
+    let key = window_state_key("libera", "#cordiale");
+    state.windows.window_states.insert(key.clone(), window);
+    state.windows.window_failures.insert(
+        key.clone(),
+        WindowFailure {
+            reason: None,
+            numeric: None,
+        },
+    );
+    state.windows.window_kicks.insert(
+        key.clone(),
+        WindowKick {
+            by: None,
+            reason: None,
+        },
+    );
+    state.windows.invited_by.insert(key, "nick".to_string());
+}
+
+#[test]
+fn quick_channel_link_clicks_on_a_stale_state_send_one_join_request() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+    for stale in [
+        ChannelWindowState::Failed,
+        ChannelWindowState::Kicked,
+        ChannelWindowState::Invited,
+    ] {
+        let (url, seen) = recording_server_with(|_| (202, "{}"));
+        let mut state = channel_link_state(&url);
+        set_stale_link_state(&mut state, stale);
+        // The server accepts the request, but no server event arrived yet.
+        assert!(runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert!(!runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert_eq!(join_request_paths(&seen).len(), 1, "{stale:?}");
+        let key = window_state_key("libera", "#cordiale");
+        assert_eq!(
+            state.windows.window_states.get(&key),
+            Some(&ChannelWindowState::Pending),
+            "{stale:?}"
+        );
+        assert!(!state.windows.window_failures.contains_key(&key));
+        assert!(!state.windows.window_kicks.contains_key(&key));
+        assert!(!state.windows.invited_by.contains_key(&key));
+    }
+}
+
+#[test]
+fn a_refused_channel_link_join_keeps_a_stale_state() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+    for stale in [
+        ChannelWindowState::Failed,
+        ChannelWindowState::Kicked,
+        ChannelWindowState::Invited,
+    ] {
+        let (url, seen) = recording_server_with(|_| (500, "{}"));
+        let mut state = channel_link_state(&url);
+        set_stale_link_state(&mut state, stale);
+        assert!(!runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert_eq!(join_request_paths(&seen).len(), 1, "{stale:?}");
+        let key = window_state_key("libera", "#cordiale");
+        assert_eq!(state.windows.window_states.get(&key), Some(&stale));
+        assert!(state.windows.window_failures.contains_key(&key));
+        assert!(state.windows.window_kicks.contains_key(&key));
+        assert!(state.windows.invited_by.contains_key(&key));
+    }
 }
 
 #[test]
@@ -10323,6 +10516,29 @@ fn watchlist_reply_and_network_nick() {
 }
 
 #[test]
+fn identity_view_loads_the_only_network_of_a_shared_link_account() {
+    let networks = vec![serde_json::json!({
+        "slug": "libera", "nick": "ada", "location": "Turin"
+    })];
+    let (nick, fields, _avatar) = identity_view(&networks, "libera");
+    assert_eq!(nick, "ada");
+    assert_eq!(fields.location, "Turin");
+}
+
+#[test]
+fn identity_view_is_empty_when_the_account_does_not_have_the_network() {
+    let first = vec![serde_json::json!({
+        "slug": "libera", "nick": "ada", "location": "Turin"
+    })];
+    let second = vec![serde_json::json!({"slug": "oftc", "nick": "bob"})];
+    assert_eq!(identity_view(&first, "libera").0, "ada");
+    let (nick, fields, avatar) = identity_view(&second, "libera");
+    assert!(nick.is_empty());
+    assert_eq!(fields, ProfileFields::default());
+    assert!(!avatar);
+}
+
+#[test]
 fn now_playing_text_follows_cicchetto_states() {
     use cordiale_core::radio::Track;
     let at = std::time::Instant::now();
@@ -13224,6 +13440,13 @@ fn a_refused_profile_is_told_apart_from_a_failed_one() {
     assert_eq!(profile_error_status(Some(422)), "profile-invalid");
     assert_eq!(profile_error_status(Some(404)), "profile-failed");
     assert_eq!(profile_error_status(None), "profile-failed");
+}
+
+#[test]
+fn identity_save_status_tells_success_refusal_and_connection_failure_apart() {
+    assert_eq!(identity_save_status(None), "identity-saved");
+    assert_eq!(identity_save_status(Some(Some(422))), "identity-refused");
+    assert_eq!(identity_save_status(Some(None)), "identity-failed");
 }
 
 #[test]
@@ -20445,4 +20668,33 @@ fn a_delayed_identity_response_does_not_change_another_network() {
         &IdentityDraft::default(),
         "typed"
     ));
+}
+
+#[test]
+fn a_display_pref_change_keeps_only_the_changed_field() {
+    let all = DisplayPrefs {
+        colored_nicklist: Some(true),
+        show_bottom_bar: Some(false),
+        strip_formatting: Some(true),
+        show_event_badge: Some(false),
+        bold_mentions: Some(true),
+        date_format: Some(DateFormat::ALL[1]),
+    };
+    let bold = display_prefs_for_field(1, &all);
+    assert_eq!(
+        bold,
+        DisplayPrefs {
+            bold_mentions: Some(true),
+            ..DisplayPrefs::default()
+        }
+    );
+    let date = display_prefs_for_field(5, &all);
+    assert_eq!(
+        date,
+        DisplayPrefs {
+            date_format: Some(DateFormat::ALL[1]),
+            ..DisplayPrefs::default()
+        }
+    );
+    assert_eq!(display_prefs_for_field(99, &all), DisplayPrefs::default());
 }

@@ -6573,6 +6573,61 @@ mod tests {
             .expect("update_display_prefs");
     }
 
+    /// Runs two single-field updates in the given order against a server
+    /// that keeps state, and returns the stored map.
+    async fn run_two_device_updates(first_is_bold: bool) -> serde_json::Value {
+        use std::sync::{Arc, Mutex};
+        use wiremock::{Request, Respond};
+
+        struct Store(Arc<Mutex<serde_json::Value>>);
+        impl Respond for Store {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                if request.method.as_str() == "PUT" {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).expect("json body");
+                    *self.0.lock().expect("lock") = body["display_prefs"].clone();
+                }
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"display_prefs": *self.0.lock().expect("lock")}),
+                )
+            }
+        }
+
+        let store = Arc::new(Mutex::new(
+            serde_json::json!({"bold_mentions": false, "colored_nicklist": false}),
+        ));
+        let mock_server = MockServer::start().await;
+        Mock::given(path("/me/settings/display-prefs"))
+            .respond_with(Store(store.clone()))
+            .mount(&mock_server)
+            .await;
+        let client = GrappaClient::new(mock_server.uri());
+        let bold = DisplayPrefs {
+            bold_mentions: Some(true),
+            ..DisplayPrefs::default()
+        };
+        let nicklist = DisplayPrefs {
+            colored_nicklist: Some(true),
+            ..DisplayPrefs::default()
+        };
+        let (a, b) = if first_is_bold {
+            (&bold, &nicklist)
+        } else {
+            (&nicklist, &bold)
+        };
+        client.update_display_prefs("tok", a).await.expect("first");
+        client.update_display_prefs("tok", b).await.expect("second");
+        let stored = store.lock().expect("lock");
+        stored.clone()
+    }
+
+    #[tokio::test]
+    async fn two_devices_update_different_display_prefs_in_either_order() {
+        let expected = serde_json::json!({"bold_mentions": true, "colored_nicklist": true});
+        assert_eq!(run_two_device_updates(true).await, expected);
+        assert_eq!(run_two_device_updates(false).await, expected);
+    }
+
     #[tokio::test]
     async fn personal_settings_use_their_wire_keys() {
         let mock_server = MockServer::start().await;
@@ -7834,6 +7889,41 @@ mod tests {
             .update_network_identity("abc123", "libera", &request)
             .await
             .expect("update_network_identity");
+    }
+
+    #[tokio::test]
+    async fn update_network_identity_reports_a_refusal_with_its_status() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/networks/libera/identity"))
+            .respond_with(ResponseTemplate::new(422))
+            .mount(&mock_server)
+            .await;
+
+        let client = GrappaClient::new(mock_server.uri());
+        let err = client
+            .update_network_identity(
+                "abc123",
+                "libera",
+                &crate::profile::NetworkIdentityRequest::default(),
+            )
+            .await
+            .expect_err("a refusal is an error");
+        assert_eq!(err.status().map(|status| status.as_u16()), Some(422));
+    }
+
+    #[tokio::test]
+    async fn update_network_identity_reports_a_connection_failure_without_status() {
+        let client = GrappaClient::new("http://127.0.0.1:1".to_string());
+        let err = client
+            .update_network_identity(
+                "abc123",
+                "libera",
+                &crate::profile::NetworkIdentityRequest::default(),
+            )
+            .await
+            .expect_err("a connection failure is an error");
+        assert!(err.status().is_none());
     }
 
     #[tokio::test]
