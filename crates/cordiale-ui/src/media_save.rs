@@ -4,23 +4,26 @@
 //! no second request. The bytes are never logged.
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// The image that the viewer shows now.
+/// The media file that the viewer shows now.
 struct OpenImage {
     extension: String,
     bytes: Arc<[u8]>,
+    /// The folder of the last successful download of this item.
+    saved_dir: Option<PathBuf>,
 }
 
 static OPEN_IMAGE: Mutex<Option<OpenImage>> = Mutex::new(None);
 
-/// How a Download or Share request ended; a cancel is not an error.
+/// How a Download, Share or folder request ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done,
-    Cancelled,
     Failed,
+    /// The host has no Downloads folder.
+    NoFolder,
 }
 
 /// Keeps the bytes of the file that the viewer shows (an image, a video or
@@ -29,7 +32,11 @@ pub fn remember(extension: &str, bytes: impl Into<Arc<[u8]>>) {
     let extension = safe_extension(extension);
     let bytes = bytes.into();
     if let Ok(mut open) = OPEN_IMAGE.lock() {
-        *open = Some(OpenImage { extension, bytes });
+        *open = Some(OpenImage {
+            extension,
+            bytes,
+            saved_dir: None,
+        });
     }
 }
 
@@ -82,40 +89,102 @@ pub fn file_name(title: &str, extension: &str) -> String {
     }
 }
 
-/// Writes the open image to `path`.
-fn write_to(path: &Path) -> Outcome {
-    let Ok(open) = OPEN_IMAGE.lock() else {
+/// The base name for a file with no usable title, by the kind of its type.
+fn fallback_stem(extension: &str) -> &'static str {
+    match extension {
+        "mp3" | "ogg" | "oga" | "opus" | "wav" | "flac" | "m4a" | "aac" => "audio",
+        "mp4" | "webm" | "mov" | "mkv" | "m4v" | "avi" | "ogv" => "video",
+        _ => "image",
+    }
+}
+
+/// Writes `bytes` in `dir` under `name`, or under `name (1)`, `name (2)` and
+/// so on when the name is taken. An earlier file is never replaced.
+fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("file");
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    for attempt in 0..1000_u32 {
+        let candidate = match (attempt, extension) {
+            (0, _) => name.to_string(),
+            (n, Some(ext)) => format!("{stem} ({n}).{ext}"),
+            (n, None) => format!("{stem} ({n})"),
+        };
+        let target = dir.join(candidate);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free file name",
+    ))
+}
+
+/// Saves the open media file in `dir` and remembers the folder.
+pub fn save_to_dir(dir: &Path, title: &str) -> Outcome {
+    let Ok(mut open) = OPEN_IMAGE.lock() else {
         return Outcome::Failed;
     };
-    let Some(image) = open.as_ref() else {
+    let Some(item) = open.as_mut() else {
         return Outcome::Failed;
     };
-    match std::fs::write(path, &*image.bytes) {
-        Ok(()) => Outcome::Done,
+    let mut name = file_name(title, &item.extension);
+    if name == format!("image.{}", item.extension) {
+        name = format!("{}.{}", fallback_stem(&item.extension), item.extension);
+    }
+    match write_unique(dir, &name, &item.bytes) {
+        Ok(_) => {
+            item.saved_dir = Some(dir.to_path_buf());
+            Outcome::Done
+        }
         Err(err) => {
-            cordiale_core::persistence::log_line(&format!("image not saved: {err}"));
+            cordiale_core::persistence::log_line(&format!("media not saved: {err}"));
             Outcome::Failed
         }
     }
 }
 
-/// Asks where to save the open image and saves it there.
+/// Saves the open media file in the host's Downloads folder, without a dialog.
 pub fn download(title: &str) -> Outcome {
-    let extension = match OPEN_IMAGE.lock() {
-        Ok(open) => match open.as_ref() {
-            Some(image) => image.extension.clone(),
-            None => return Outcome::Failed,
-        },
-        Err(_) => return Outcome::Failed,
+    let Some(dir) = cordiale_core::persistence::downloads_dir() else {
+        return Outcome::NoFolder;
     };
-    let Some(path) = rfd::FileDialog::new()
-        .set_file_name(file_name(title, &extension))
-        .add_filter("image", &[extension.as_str()])
-        .save_file()
-    else {
-        return Outcome::Cancelled;
-    };
-    write_to(&path)
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        cordiale_core::persistence::log_line(&format!("downloads folder not created: {err}"));
+        return Outcome::Failed;
+    }
+    save_to_dir(&dir, title)
+}
+
+/// The folder of the last successful download of the open item.
+pub fn saved_dir() -> Option<PathBuf> {
+    OPEN_IMAGE
+        .lock()
+        .ok()
+        .and_then(|open| open.as_ref().and_then(|item| item.saved_dir.clone()))
+}
+
+/// Opens the folder of the last download with `opener`, which says whether
+/// it worked. Fails when the open item has no download.
+pub fn open_download_folder(opener: impl FnOnce(&Path) -> bool) -> Outcome {
+    match saved_dir() {
+        Some(dir) if opener(&dir) => Outcome::Done,
+        _ => Outcome::Failed,
+    }
 }
 
 thread_local! {
@@ -187,19 +256,13 @@ fn copy_failed(err: &arboard::Error) -> Outcome {
     Outcome::Failed
 }
 
-/// The status key that reports an outcome, or `None` for a cancel.
+/// The status key that reports an outcome.
 pub fn status_key(outcome: &Outcome, saving: bool) -> Option<&'static str> {
     match (outcome, saving) {
-        (Outcome::Cancelled, _) => None,
         (Outcome::Done, true) => Some("media-saved"),
         (Outcome::Failed, true) => Some("media-save-failed"),
+        (Outcome::NoFolder, true) => Some("media-no-downloads"),
         (Outcome::Done, false) => Some("media-link-copied"),
-        (Outcome::Failed, false) => Some("media-link-failed"),
+        (Outcome::Failed | Outcome::NoFolder, false) => Some("media-link-failed"),
     }
-}
-
-/// Writes the open image to `path` without a dialog, for tests.
-#[cfg(test)]
-pub fn save_open_image_to(path: &Path) -> Outcome {
-    write_to(path)
 }

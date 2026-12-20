@@ -705,6 +705,12 @@ pub fn config_dir() -> Option<PathBuf> {
     storage().map(|storage| storage.layout.config.clone())
 }
 
+/// The host's standard Downloads folder (Windows known folder, macOS
+/// Downloads, Linux XDG user directory), when the host has one.
+pub fn downloads_dir() -> Option<PathBuf> {
+    dirs::download_dir()
+}
+
 /// Where the credentials fallback lives: a folder that never roams.
 pub(crate) fn data_dir() -> Option<PathBuf> {
     storage().map(|storage| storage.layout.data.clone())
