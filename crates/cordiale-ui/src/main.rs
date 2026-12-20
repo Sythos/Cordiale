@@ -14342,11 +14342,15 @@ async fn channel_link_join(
             }
             // The server events replace this state. Until they arrive, a
             // second click waits instead of sending a second request.
-            state
-                .windows
-                .window_states
-                .entry(key)
-                .or_insert(ChannelWindowState::Pending);
+            // This also replaces a stale failed, kicked or invited state.
+            set_pending_window_state(
+                &mut state.windows.window_states,
+                &mut state.windows.window_failures,
+                &mut state.windows.window_kicks,
+                &mut state.windows.invited_by,
+                network,
+                channel,
+            );
             true
         }
     }

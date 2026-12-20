@@ -6935,6 +6935,77 @@ fn repeated_channel_link_clicks_send_one_join_request() {
     assert_eq!(join_request_paths(&seen).len(), 2);
 }
 
+/// Puts a stale window state with its metadata on `libera` `#cordiale`.
+fn set_stale_link_state(state: &mut WorkerState, window: ChannelWindowState) {
+    let key = window_state_key("libera", "#cordiale");
+    state.windows.window_states.insert(key.clone(), window);
+    state.windows.window_failures.insert(
+        key.clone(),
+        WindowFailure {
+            reason: None,
+            numeric: None,
+        },
+    );
+    state.windows.window_kicks.insert(
+        key.clone(),
+        WindowKick {
+            by: None,
+            reason: None,
+        },
+    );
+    state.windows.invited_by.insert(key, "nick".to_string());
+}
+
+#[test]
+fn quick_channel_link_clicks_on_a_stale_state_send_one_join_request() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+    for stale in [
+        ChannelWindowState::Failed,
+        ChannelWindowState::Kicked,
+        ChannelWindowState::Invited,
+    ] {
+        let (url, seen) = recording_server_with(|_| (202, "{}"));
+        let mut state = channel_link_state(&url);
+        set_stale_link_state(&mut state, stale);
+        // The server accepts the request, but no server event arrived yet.
+        assert!(runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert!(!runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert_eq!(join_request_paths(&seen).len(), 1, "{stale:?}");
+        let key = window_state_key("libera", "#cordiale");
+        assert_eq!(
+            state.windows.window_states.get(&key),
+            Some(&ChannelWindowState::Pending),
+            "{stale:?}"
+        );
+        assert!(!state.windows.window_failures.contains_key(&key));
+        assert!(!state.windows.window_kicks.contains_key(&key));
+        assert!(!state.windows.invited_by.contains_key(&key));
+    }
+}
+
+#[test]
+fn a_refused_channel_link_join_keeps_a_stale_state() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+    for stale in [
+        ChannelWindowState::Failed,
+        ChannelWindowState::Kicked,
+        ChannelWindowState::Invited,
+    ] {
+        let (url, seen) = recording_server_with(|_| (500, "{}"));
+        let mut state = channel_link_state(&url);
+        set_stale_link_state(&mut state, stale);
+        assert!(!runtime.block_on(channel_link_join(&mut state, &ui, "libera", "#cordiale")));
+        assert_eq!(join_request_paths(&seen).len(), 1, "{stale:?}");
+        let key = window_state_key("libera", "#cordiale");
+        assert_eq!(state.windows.window_states.get(&key), Some(&stale));
+        assert!(state.windows.window_failures.contains_key(&key));
+        assert!(state.windows.window_kicks.contains_key(&key));
+        assert!(state.windows.invited_by.contains_key(&key));
+    }
+}
+
 #[test]
 fn a_channel_link_on_an_unknown_network_or_without_a_session_sends_nothing() {
     let ui = slint::Weak::<AppWindow>::default();
