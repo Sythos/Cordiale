@@ -82,15 +82,54 @@ fn an_image_preview_keeps_its_ratio_inside_the_bounds() {
     image::RgbaImage::from_pixel(1280, 320, image::Rgba([10, 20, 30, 255]))
         .save(&path)
         .expect("write png");
-    let preview = upload_preview(&path).expect("preview");
-    let size = preview.size();
-    assert!(size.width <= 640 && size.height <= 360);
-    assert_eq!(size.width, 4 * size.height);
+    let (width, height, rgba) = image_preview_pixels(&path).expect("preview");
+    assert!(width <= 640 && height <= 360);
+    assert_eq!(width, 4 * height);
+    assert_eq!(rgba.len(), width as usize * height as usize * 4);
     // A file that is not an image has no thumbnail.
     let text = dir.path().join("note.png");
     std::fs::write(&text, b"not an image").expect("write");
-    assert!(upload_preview(&text).is_none());
-    assert!(upload_preview(&dir.path().join("missing.png")).is_none());
+    assert!(image_preview_pixels(&text).is_none());
+    assert!(image_preview_pixels(&dir.path().join("missing.png")).is_none());
+}
+
+#[test]
+fn an_image_preview_refuses_a_file_over_the_limit() {
+    assert!(image_preview_fits(PREVIEW_MAX_BYTES));
+    assert!(!image_preview_fits(PREVIEW_MAX_BYTES + 1));
+}
+
+#[test]
+fn a_delayed_image_preview_is_dropped_after_cancel_or_replacement() {
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("slow.png");
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]))
+        .save(&path)
+        .expect("write png");
+    let started = next_preview_generation();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_path = path.clone();
+    let handle = std::thread::spawn(move || {
+        // The worker waits until the test has moved the request on.
+        rx.recv().expect("go");
+        image_preview_pixels(&worker_path)
+    });
+    // Cancel: the number moves on while the worker still waits.
+    let cancelled = next_preview_generation();
+    tx.send(()).expect("send");
+    let pixels = handle.join().expect("worker");
+    assert!(pixels.is_some());
+    assert!(!preview_is_current(Some(&path), &path, started, cancelled));
+    // Replacement: another file is pending with the newest number.
+    let other = dir.path().join("other.png");
+    assert!(!preview_is_current(
+        Some(&other),
+        &path,
+        cancelled,
+        cancelled
+    ));
+    // The same request still shows its own result.
+    assert!(preview_is_current(Some(&path), &path, cancelled, cancelled));
 }
 
 #[test]
@@ -20942,7 +20981,7 @@ fn a_change_after_the_capture_is_seen_even_when_the_preview_read_the_file() {
     let path = reviewed_temp_file(b"first image bytes");
     // The capture comes first, then the preview reads the file.
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
-    let _ = upload_preview(&path);
+    let _ = image_preview_pixels(&path);
     std::fs::write(&path, b"another image with other bytes").unwrap();
     assert!(!reviewed.is_unchanged());
 }
