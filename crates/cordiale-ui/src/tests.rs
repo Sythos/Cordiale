@@ -20871,7 +20871,7 @@ fn a_change_after_the_capture_is_seen_even_when_the_preview_read_the_file() {
     let path = reviewed_temp_file(b"first image bytes");
     // The capture comes first, then the preview reads the file.
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
-    let _ = upload_preview(&path);
+    let _ = image_preview_pixels(&path);
     std::fs::write(&path, b"another image with other bytes").unwrap();
     assert!(!reviewed.is_unchanged());
 }

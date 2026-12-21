@@ -5805,10 +5805,16 @@ fn image_preview_fits(len: u64) -> bool {
     len <= PREVIEW_MAX_BYTES
 }
 
+/// A preview picture: the width, the height and the RGBA pixels.
+type PreviewPixels = (u32, u32, Vec<u8>);
+
+/// Reads a file and prepares its preview. It runs on a worker thread.
+type PreparePreview = fn(&std::path::Path) -> Option<PreviewPixels>;
+
 /// A thumbnail of an image file as RGBA pixels inside the preview bounds.
 /// `None` when the file is too large, missing or not a supported image.
 /// It reads and decodes the file, so it runs on a worker thread.
-fn image_preview_pixels(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+fn image_preview_pixels(path: &std::path::Path) -> Option<PreviewPixels> {
     if !image_preview_fits(std::fs::metadata(path).ok()?.len()) {
         return None;
     }
@@ -5865,7 +5871,7 @@ fn video_preview_fits(len: u64) -> bool {
 
 /// One early frame of a video file, as RGBA pixels inside the preview bounds.
 /// `None` when the file is too large, corrupt or not supported.
-fn video_preview_pixels(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+fn video_preview_pixels(path: &std::path::Path) -> Option<PreviewPixels> {
     if !video_preview_fits(std::fs::metadata(path).ok()?.len()) {
         return None;
     }
@@ -5885,7 +5891,7 @@ fn start_preview(
     ui: &AppWindow,
     path: std::path::PathBuf,
     generation: u64,
-    prepare: fn(&std::path::Path) -> Option<(u32, u32, Vec<u8>)>,
+    prepare: PreparePreview,
 ) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -5956,7 +5962,7 @@ fn confirm_and_attach(
         let category = mime_for_filename(&name).map(|(_, category)| category);
         let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
         let generation = next_preview_generation();
-        let prepare: Option<fn(&std::path::Path) -> Option<(u32, u32, Vec<u8>)>> = match category {
+        let prepare: Option<PreparePreview> = match category {
             Some(UploadCategory::Image) => Some(image_preview_pixels),
             Some(UploadCategory::Video) => Some(video_preview_pixels),
             _ => None,
