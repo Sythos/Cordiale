@@ -1465,8 +1465,9 @@ pub(crate) struct IdentityDrafts {
 }
 
 impl IdentityDrafts {
-    /// Keeps `draft` for `network`. A nick equal to `current_nick` is no
-    /// edit, so it is not kept: the server value stays the source.
+    /// Keeps `draft` for `network`. A nick the user did not edit, or one
+    /// equal to `current_nick`, is no edit, so it is not kept: the server
+    /// value stays the source, also when it changed while the form was open.
     pub(crate) fn store(
         &mut self,
         session: &str,
@@ -1477,7 +1478,7 @@ impl IdentityDrafts {
         if network.is_empty() {
             return;
         }
-        if current_nick == Some(draft.nick.as_str()) {
+        if !draft.nick_edited || current_nick == Some(draft.nick.as_str()) {
             draft.nick.clear();
             draft.nick_edited = false;
         }
