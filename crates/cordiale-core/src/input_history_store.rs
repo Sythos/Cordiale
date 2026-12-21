@@ -94,8 +94,53 @@ pub fn contains_secret(text: &str) -> bool {
         "e2e" => matches!(rest, [step, _, ..] if step == "join" || step == "code"),
         // The second argument is the channel key.
         "join" | "j" => rest.len() > 1,
+        // `/mode +k <key>` and `/mode <target> +k <key>` set a channel key.
+        "mode" => sets_channel_key(rest),
         _ => false,
     }
+}
+
+/// True when the mode words set a channel key: a `+` flag word that holds
+/// `k`, followed by at least one more word. A `-k` change has no key.
+fn sets_channel_key(words: &[String]) -> bool {
+    let mut adding = false;
+    let mut flag_seen = false;
+    for (index, word) in words.iter().enumerate() {
+        if !word.starts_with(['+', '-']) {
+            if flag_seen {
+                break;
+            }
+            continue;
+        }
+        flag_seen = true;
+        for letter in word.chars() {
+            match letter {
+                '+' => adding = true,
+                '-' => adding = false,
+                'k' if adding => return words.len() > index + 1,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// True when `text` is a command that starts with the name of one of the
+/// user aliases. An alias expands later, so its arguments can hold a secret
+/// that this module cannot see. Such a line never goes to the history file.
+pub fn starts_with_alias<S: AsRef<str>>(text: &str, aliases: &[S]) -> bool {
+    let Some(command) = text.trim().strip_prefix('/') else {
+        return false;
+    };
+    let Some(first) = command.split_whitespace().next() else {
+        return false;
+    };
+    aliases.iter().any(|alias| {
+        alias
+            .as_ref()
+            .trim_start_matches('/')
+            .eq_ignore_ascii_case(first)
+    })
 }
 
 /// The saved entries of one list, oldest first.
@@ -369,6 +414,10 @@ mod tests {
             "/e2e code 42",
             "/join #rust key",
             "/j #rust key",
+            "/mode +k key",
+            "/mode #rust +k key",
+            "/MODE #rust +nk key",
+            "/mode #rust +lk 5 key",
         ] {
             assert!(contains_secret(text), "{text}");
         }
@@ -383,8 +432,25 @@ mod tests {
             "//identify",
             "/",
             "",
+            "/mode #rust +k",
+            "/mode #rust -k key",
+            "/mode #rust +nt",
+            "/mode +i",
         ] {
             assert!(!contains_secret(text), "{text}");
         }
+    }
+
+    #[test]
+    fn alias_lines_are_found() {
+        let aliases = ["signin", "/Go"];
+        assert!(starts_with_alias("/signin pw", &aliases));
+        assert!(starts_with_alias("  /SIGNIN", &aliases));
+        assert!(starts_with_alias("/go now", &aliases));
+        assert!(!starts_with_alias("signin pw", &aliases));
+        assert!(!starts_with_alias("//signin pw", &aliases));
+        assert!(!starts_with_alias("/join #rust", &aliases));
+        assert!(!starts_with_alias("/", &aliases));
+        assert!(!starts_with_alias("/signin pw", &[] as &[&str]));
     }
 }
