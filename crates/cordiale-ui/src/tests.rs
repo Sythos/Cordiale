@@ -150,7 +150,7 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
     let ui = AppWindow::new().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     ui.set_pref_upload_confirm(true);
-    // The popup opens only for a file that it can read.
+    // Send needs a private copy of the file, so the file must exist.
     let dir = tempfile::tempdir().expect("test folder");
     let path = dir.path().join("clip.mp4");
     std::fs::write(&path, [0u8; 64]).expect("write");
@@ -165,6 +165,12 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
             let encrypted = query && locked;
             assert!(ui.get_upload_confirm_open());
             assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
+            assert!(!ui.get_upload_confirm_ready());
+            // No event loop runs here: hand over the private copy directly.
+            let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+            let captured = reviewed_file::ReviewedFile::capture(path.clone());
+            finish_capture(&ui, path.clone(), generation, captured);
+            assert!(ui.get_upload_confirm_ready());
             finish_upload_confirm(&ui, &tx, true);
             if encrypted && !encoder {
                 assert!(ui.get_upload_confirm_open());
