@@ -1326,9 +1326,18 @@ pub(crate) fn register_composer_callbacks(
         if let Some(ui) = weak_for_send.upgrade() {
             ui.set_command_picker_open(false);
             if let Some(key) = input_history_key(&ui) {
-                let mut history = history_for_send.borrow_mut();
-                history.bind_account(ui.get_admin_e2e_session().as_str());
-                history.record(&key, &body);
+                use slint::Model as _;
+                // An alias expands later and can hide a secret: skip it.
+                let aliases: Vec<String> = ui
+                    .get_settings_aliases()
+                    .iter()
+                    .map(|row| row.command.to_string())
+                    .collect();
+                if !cordiale_core::input_history_store::starts_with_alias(&body, &aliases) {
+                    let mut history = history_for_send.borrow_mut();
+                    history.bind_account(ui.get_admin_e2e_session().as_str());
+                    history.record(&key, &body);
+                }
             }
         }
         let _ = tx_for_send.send(WorkerCommand::SendMessage { body });
