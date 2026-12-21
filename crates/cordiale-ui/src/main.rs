@@ -68,6 +68,7 @@ mod read_cursor_sync;
 mod reconnect_join;
 mod reply;
 mod reply_presence;
+mod reviewed_file;
 mod side_whois;
 mod slash;
 mod startup;
@@ -360,7 +361,7 @@ enum WorkerCommand {
     /// Stops mirroring notices into the Services console.
     ServiceConsoleClose,
     /// A picked file and what was chosen for it.
-    AttachFile(std::path::PathBuf, UploadOptions),
+    AttachFile(reviewed_file::ReviewedFile, UploadOptions),
     /// A file of a locked window that is sealed and uploaded: its descriptor
     /// goes to the peer through the engine.
     E2eFileReady {
@@ -2477,11 +2478,11 @@ async fn run_worker(
                         *expanded = !*expanded;
                         refresh_network_groups(&state, &ui);
                     }
-                    Some(WorkerCommand::AttachFile(path, options)) => {
+                    Some(WorkerCommand::AttachFile(file, options)) => {
                         handle_attach_file(
                             &mut state,
                             &ui,
-                            path,
+                            file,
                             options,
                             (&worker_self, Arc::clone(&shrink_notices)),
                         )
@@ -5079,14 +5080,15 @@ fn set_send_failed_status(ui: &slint::Weak<AppWindow>, err: &GrappaClientError) 
 async fn handle_attach_file(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
-    path: std::path::PathBuf,
+    file: reviewed_file::ReviewedFile,
     options: UploadOptions,
     (worker_self, shrink_notices): (
         &mpsc::UnboundedSender<WorkerCommand>,
         Arc<Mutex<ShrinkNoticeTracker>>,
     ),
 ) {
-    let filename = path
+    let filename = file
+        .path()
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -5105,7 +5107,7 @@ async fn handle_attach_file(
             state,
             ui,
             locked,
-            path,
+            file,
             options,
             worker_self,
             shrink_notices,
@@ -5114,7 +5116,7 @@ async fn handle_attach_file(
     }
     // A generated file is removed when the last reader drops this owner,
     // also on a failure below. A file the user picked is never removed.
-    let owned = temp_files::Owned::new(path.clone());
+    let owned = temp_files::Owned::new(file.path().to_path_buf());
     // The window open when the upload starts is where the link goes, even
     // if another one is opened while the file is on its way.
     let Some((network, channel)) = state.windows.current_channel.clone() else {
@@ -5172,7 +5174,7 @@ async fn handle_attach_file(
         // session frames and other commands moving meanwhile.
         let work = shrink_and_upload(
             job,
-            path,
+            file,
             video_cap,
             state.conn.shrink_cancel.clone(),
             queued,
@@ -5215,7 +5217,7 @@ async fn handle_attach_file(
         job,
         mime,
         category,
-        (path, cap),
+        (file, cap),
         state.conn.shrink_cancel.clone(),
         queued,
     );
@@ -5290,8 +5292,15 @@ struct UploadFile {
 /// Copies the file the user confirmed into a private file, so that a change
 /// to the original while the upload waits is not sent. Gives the status key
 /// of the failure.
-fn stage_upload_file(path: &std::path::Path, cap: Option<u64>) -> Result<UploadFile, &'static str> {
+fn stage_upload_file(
+    reviewed: &reviewed_file::ReviewedFile,
+    cap: Option<u64>,
+) -> Result<UploadFile, &'static str> {
     use std::io::Read;
+    let path = reviewed.path();
+    if !reviewed.is_unchanged() {
+        return Err("attach-source-changed");
+    }
     let meta = std::fs::metadata(path).map_err(|err| {
         persistence::log_line(&format!("attachment read failed: {err}"));
         "attach-read-failed"
@@ -5314,6 +5323,11 @@ fn stage_upload_file(path: &std::path::Path, cap: Option<u64>) -> Result<UploadF
     // cap, which is enough for the size check after the read.
     let limit = cap.map_or(u64::MAX, |cap| cap.saturating_add(1));
     std::io::copy(&mut source.take(limit), &mut copy).map_err(read_failed)?;
+    // The file must be the reviewed one after the copy as well. The copy
+    // is deleted when it drops here.
+    if !reviewed.is_unchanged() {
+        return Err("attach-source-changed");
+    }
     let copy = copy.into_temp_path();
     Ok(UploadFile {
         path: copy.to_path_buf(),
@@ -5328,11 +5342,11 @@ async fn stage_and_upload(
     job: UploadJob,
     mime: &'static str,
     category: UploadCategory,
-    (path, cap): (std::path::PathBuf, Option<u64>),
+    (reviewed, cap): (reviewed_file::ReviewedFile, Option<u64>),
     cancel: std::sync::Arc<CancelFlag>,
     queued: tokio::sync::SemaphorePermit<'static>,
 ) {
-    let staged = tokio::task::spawn_blocking(move || stage_upload_file(&path, cap)).await;
+    let staged = tokio::task::spawn_blocking(move || stage_upload_file(&reviewed, cap)).await;
     match staged {
         Ok(Ok(file)) => upload_and_post(job, mime, category, file, cancel).await,
         Ok(Err(kind)) => set_attach_status(&job.ui, kind, job.filename),
@@ -5649,7 +5663,7 @@ fn report_shrink_error(
 /// `MAX_QUEUED_UPLOADS` until the task ends.
 async fn shrink_and_upload(
     job: UploadJob,
-    path: std::path::PathBuf,
+    reviewed: reviewed_file::ReviewedFile,
     video_cap: Option<u64>,
     cancel: std::sync::Arc<CancelFlag>,
     _queued: tokio::sync::SemaphorePermit<'static>,
@@ -5661,6 +5675,15 @@ async fn shrink_and_upload(
         .as_ref()
         .expect("video shrink jobs must have a tracked notice")
         .clone();
+    let path = reviewed.path().to_path_buf();
+    if !reviewed.is_unchanged() {
+        finish_shrink_notice(
+            &ui,
+            &shrink_notice,
+            Some(("attach-source-changed", original_name.clone())),
+        );
+        return;
+    }
     let Ok(original_len) = std::fs::metadata(&path).map(|meta| meta.len()) else {
         finish_shrink_notice(
             &ui,
@@ -5683,6 +5706,15 @@ async fn shrink_and_upload(
         })
     })
     .await;
+    // The encoder read the file: it must still be the reviewed one.
+    if !reviewed.is_unchanged() {
+        finish_shrink_notice(
+            &ui,
+            &shrink_notice,
+            Some(("attach-source-changed", original_name.clone())),
+        );
+        return;
+    }
     let video = match shrunk {
         Ok(Ok(video)) => video,
         Ok(Err(error)) => {
@@ -5754,7 +5786,8 @@ fn attach_expiry(expires_at: &str, now: chrono::DateTime<chrono::Utc>) -> Attach
 
 thread_local! {
     /// The file the upload confirmation is showing (UI thread only).
-    static PENDING_UPLOAD: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    static PENDING_UPLOAD: RefCell<Option<reviewed_file::ReviewedFile>> =
+        const { RefCell::new(None) };
 }
 
 /// Largest image the confirmation decodes for its thumbnail.
@@ -5838,7 +5871,15 @@ fn start_video_preview(ui: &AppWindow, path: std::path::PathBuf, generation: u64
             };
             let current = PREVIEW_GENERATION.with(std::cell::Cell::get);
             let current_ok = PENDING_UPLOAD.with(|pending| {
-                preview_is_current(pending.borrow().as_deref(), &path, generation, current)
+                preview_is_current(
+                    pending
+                        .borrow()
+                        .as_ref()
+                        .map(reviewed_file::ReviewedFile::path),
+                    &path,
+                    generation,
+                    current,
+                )
             });
             if !current_ok {
                 return;
@@ -5867,6 +5908,22 @@ fn confirm_and_attach(
     path: std::path::PathBuf,
 ) {
     if ui.get_pref_upload_confirm() {
+        // Capture the file before anything reads it: the preview and the
+        // upload must describe the same version.
+        let reviewed = match reviewed_file::ReviewedFile::capture(path.clone()) {
+            Ok(reviewed) => reviewed,
+            Err(err) => {
+                persistence::log_line(&format!("attachment read failed: {err}"));
+                ui.set_status_attach_name(
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                        .into(),
+                );
+                ui.set_status_kind("attach-read-failed".into());
+                return;
+            }
+        };
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -5898,23 +5955,24 @@ fn confirm_and_attach(
         ui.set_upload_confirm_ttl_index(ui.get_pref_upload_ttl_index());
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
         // A new file replaces the one still waiting: remove that one.
-        let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(path));
+        let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(reviewed));
         if let Some(replaced) = replaced {
-            temp_files::discard_generated(&replaced);
+            temp_files::discard_generated(replaced.path());
         }
         ui.set_upload_confirm_open(true);
         return;
     }
     let options = upload_options(ui.get_pref_upload_ttl_index(), ui.get_pref_shrink_videos());
-    let _ = tx.send(WorkerCommand::AttachFile(path, options));
+    let file = reviewed_file::ReviewedFile::unreviewed(path);
+    let _ = tx.send(WorkerCommand::AttachFile(file, options));
 }
 
 /// Forgets the file that waits for the confirmation and removes it when the
 /// app generated it. The popup state is reset with the screen.
 fn discard_pending_upload() {
-    let path = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
-    if let Some(path) = path {
-        temp_files::discard_generated(&path);
+    let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    if let Some(file) = file {
+        temp_files::discard_generated(file.path());
     }
 }
 
@@ -5929,12 +5987,28 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
     ui.set_upload_confirm_open(false);
     ui.set_upload_confirm_loading(false);
     ui.set_upload_confirm_preview(slint::Image::default());
-    let path = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
-    // Cancel: nothing reads a generated file any more.
-    if let Some(path) = path.as_deref().filter(|_| !send) {
-        temp_files::discard_generated(path);
+    let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    if let Some(file) = &file {
+        if send && !file.is_unchanged() {
+            // The file is not the one in the preview: nothing goes up, and
+            // the user attaches the file again to see it anew.
+            ui.set_status_attach_name(
+                file.path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            ui.set_status_kind("attach-source-changed".into());
+            temp_files::discard_generated(file.path());
+            return;
+        }
+        // Cancel: nothing reads a generated file any more.
+        if !send {
+            temp_files::discard_generated(file.path());
+        }
     }
-    if let Some(command) = upload_command(path, options, send) {
+    if let Some(command) = upload_command(file, options, send) {
         let _ = tx.send(command);
     }
 }
@@ -5950,12 +6024,12 @@ fn upload_options(ttl_index: i32, shrink: bool) -> UploadOptions {
 /// The command that answers the confirmation: only Send with a pending file
 /// starts an upload. Cancel, or no pending file, starts nothing.
 fn upload_command(
-    path: Option<std::path::PathBuf>,
+    file: Option<reviewed_file::ReviewedFile>,
     options: UploadOptions,
     send: bool,
 ) -> Option<WorkerCommand> {
-    match path {
-        Some(path) if send => Some(WorkerCommand::AttachFile(path, options)),
+    match file {
+        Some(file) if send => Some(WorkerCommand::AttachFile(file, options)),
         _ => None,
     }
 }
@@ -11895,10 +11969,10 @@ fn open_in_browser(href: &str) {
 
 /// Opens a folder in the system's file manager, creating it first if it
 /// doesn't exist yet.
-fn open_folder(dir: &std::path::Path) {
+fn open_folder(dir: &std::path::Path) -> bool {
     if let Err(err) = std::fs::create_dir_all(dir) {
         persistence::log_line(&format!("folder not created: {err}"));
-        return;
+        return false;
     }
     let mut command = if cfg!(target_os = "windows") {
         std::process::Command::new("explorer")
@@ -11909,7 +11983,9 @@ fn open_folder(dir: &std::path::Path) {
     };
     if let Err(err) = command.arg(dir).spawn() {
         persistence::log_line(&format!("folder not opened: {err}"));
+        return false;
     }
+    true
 }
 
 /// A clicked link that isn't opened: the viewer says so, as it does for a

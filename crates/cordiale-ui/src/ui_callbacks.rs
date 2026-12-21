@@ -1087,8 +1087,20 @@ pub(crate) fn register_link_callbacks(
     ui.on_media_download(move || {
         if let Some(ui) = weak_for_media_download.upgrade() {
             let outcome = media_save::download(ui.get_media_title().as_str());
+            if outcome == media_save::Outcome::Done {
+                ui.set_media_downloaded(true);
+            }
             if let Some(key) = media_save::status_key(&outcome, true) {
                 ui.set_status_kind(key.into());
+            }
+        }
+    });
+
+    let weak_for_media_folder = ui.as_weak();
+    ui.on_media_open_download_folder(move || {
+        if let Some(ui) = weak_for_media_folder.upgrade() {
+            if media_save::open_download_folder(open_folder) != media_save::Outcome::Done {
+                ui.set_status_kind("media-folder-failed".into());
             }
         }
     });

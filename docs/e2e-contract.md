@@ -177,7 +177,7 @@ Il controllo "sessione già vista" segue il motore di irc-olm (OLM-4,
 
 ## Versione del protocollo
 
-`CLIENT_PROTOCOL_VERSION` is 67. The minimum supported version is 1. The client supports the per-device E2E
+`CLIENT_PROTOCOL_VERSION` is 68. The minimum supported version is 1. The client supports the per-device E2E
 format from protocol 49, inbox row flags from 50, explicit consent from 53,
 `no_such_nick` from 54, the pairing offer from 55, the `e2e_incoming` events
 from 59, the channel send door from 62, and the `channel` field of inbox rows
@@ -185,14 +185,19 @@ from 63. The client offers channel E2E only from protocol 63. Protocol 61 and
 the address fields of `whois_bundle` from 62 are not used. Protocol 64 adds
 `keep_nick` and its `keep_nick_changed` event, which the client ignores.
 Protocol 65 adds `422 no_query_window` for the read cursor of a closed query:
-the client does not retry it and drops the pending cursor of that window. The
+the client does not retry it and drops the pending cursor of that window.
 Protocol 66 adds `meta.member_modes` to live `mode` events. From 66 the client
 reads only this field for member prefixes. A live `mode` event without it does
 not change the member list. A replayed event does not change it either. Below
 66 the client uses the `PREFIX` and `CHANMODES` walker. Protocol 67 changes
-generated protocol views and error token names, not the JSON wire data. The
-client sends
-this integer in the WebSocket URL. A server below 49 does not speak the per-device format, so Cordiale does
+generated protocol views and error token names, not the JSON wire data.
+Protocol 68 adds the refusal `not_registered`. Before the IRC reply `001`,
+Grappa refuses an action that writes an IRC line, for example an E2E send. REST
+answers `503 {"error": "not_registered"}`. Phoenix replies with
+`{"error": "not_registered"}`. Cordiale treats the refusal as a failed send.
+A queued encrypted text is never sent as clear text. The user can try again.
+The section "Protocol 68" of `docs/protocol-notes.md` has the details. The
+client sends this integer in the WebSocket URL. A server below 49 does not speak the per-device format, so Cordiale does
 not use E2E with that server. Consent routes and the v52/v54 events use their
 own protocol gates.
 

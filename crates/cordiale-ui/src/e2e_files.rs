@@ -65,17 +65,19 @@ pub(crate) fn clean_and_seal(
     })
 }
 
-/// Reads, cleans and seals the file at `path`. A video is encoded again into
-/// a new MP4 (no metadata is copied to it); a build without the video encoder
-/// refuses the video. Run it on a blocking thread.
+/// Reads, cleans and seals the reviewed file. A changed file is refused. A
+/// video is encoded again into a new MP4 (no metadata is copied to it); a
+/// build without the video encoder refuses the video. Run it on a blocking
+/// thread.
 fn prepare(
-    path: &std::path::Path,
+    reviewed: &reviewed_file::ReviewedFile,
     mime: &'static str,
     category: UploadCategory,
     cap: Option<u64>,
     cancel: &std::sync::atomic::AtomicBool,
     progress: &dyn Fn(u8),
 ) -> Result<Prepared, &'static str> {
+    let path = reviewed.path();
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -84,6 +86,9 @@ fn prepare(
         persistence::log_line(&format!("encrypted attachment read failed: {err}"));
         "attach-read-failed"
     };
+    if !reviewed.is_unchanged() {
+        return Err("attach-source-changed");
+    }
     if category == UploadCategory::Video {
         if !video_processing::is_available() {
             return Err("e2e-file-strip-unavailable");
@@ -96,6 +101,9 @@ fn prepare(
                 _ => "e2e-file-strip-failed",
             }
         })?;
+        if !reviewed.is_unchanged() {
+            return Err("attach-source-changed");
+        }
         let bytes = std::fs::read(&video.path).map_err(read_failed)?;
         return clean_and_seal(&video.filename, video.mime, category, bytes, cap);
     }
@@ -104,6 +112,9 @@ fn prepare(
         return Err("attach-too-large");
     }
     let bytes = std::fs::read(path).map_err(read_failed)?;
+    if !reviewed.is_unchanged() {
+        return Err("attach-source-changed");
+    }
     clean_and_seal(&name, mime, category, bytes, cap)
 }
 
@@ -148,18 +159,19 @@ pub(crate) fn handle_attach_locked(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     (network, nick): (String, String),
-    path: std::path::PathBuf,
+    reviewed: reviewed_file::ReviewedFile,
     options: UploadOptions,
     worker: &mpsc::UnboundedSender<WorkerCommand>,
     shrink_notices: Arc<Mutex<ShrinkNoticeTracker>>,
 ) {
-    let filename = path
+    let filename = reviewed
+        .path()
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     // A generated file is removed when the last reader drops this owner, also
     // on a failure below. A file the user picked is never removed.
-    let owned = temp_files::Owned::new(path.clone());
+    let owned = temp_files::Owned::new(reviewed.path().to_path_buf());
     let fail = |kind: &'static str| set_attach_status(ui, kind, filename.clone());
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         fail("e2e-not-ready");
@@ -205,7 +217,7 @@ pub(crate) fn handle_attach_locked(
     };
     let work = prepare_and_upload(
         job,
-        (path, filename),
+        (reviewed, filename),
         (mime, category, cap),
         state.conn.shrink_cancel.clone(),
         queued,
@@ -220,7 +232,7 @@ pub(crate) fn handle_attach_locked(
 /// hands the descriptor back to the worker, which sends it through the engine.
 async fn prepare_and_upload(
     job: FileJob,
-    (path, filename): (std::path::PathBuf, String),
+    (reviewed, filename): (reviewed_file::ReviewedFile, String),
     (mime, category, cap): (&'static str, UploadCategory, Option<u64>),
     cancel: Arc<CancelFlag>,
     _queued: tokio::sync::SemaphorePermit<'static>,
@@ -236,15 +248,22 @@ async fn prepare_and_upload(
         let progress_name = filename.clone();
         let task_cancel = cancel.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            prepare(&path, mime, category, cap, &task_cancel.flag, &|percent| {
-                if let Some(notice) = &progress_notice {
-                    update_shrink_notice(
-                        &progress_ui,
-                        notice,
-                        format!("{progress_name} ({percent}%)"),
-                    );
-                }
-            })
+            prepare(
+                &reviewed,
+                mime,
+                category,
+                cap,
+                &task_cancel.flag,
+                &|percent| {
+                    if let Some(notice) = &progress_notice {
+                        update_shrink_notice(
+                            &progress_ui,
+                            notice,
+                            format!("{progress_name} ({percent}%)"),
+                        );
+                    }
+                },
+            )
         })
         .await;
         let prepared = match prepared {
@@ -716,6 +735,52 @@ mod tests {
         }
     }
 
+    /// Runs `prepare` on a file that is not a real video.
+    fn prepare_broken_video() -> Result<Prepared, &'static str> {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"this is not a video").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        prepare(
+            &reviewed_file::ReviewedFile::unreviewed(path),
+            "video/mp4",
+            UploadCategory::Video,
+            None,
+            &cancel,
+            &|_| {},
+        )
+    }
+
+    #[test]
+    fn an_encrypted_video_that_cannot_be_encoded_is_not_sent() {
+        // Without the feature the encoder is missing. With it, the encoder
+        // runs and rejects the broken file. Both ways nothing is sealed.
+        let expected = if video_processing::is_available() {
+            "e2e-file-strip-failed"
+        } else {
+            "e2e-file-strip-unavailable"
+        };
+        assert_eq!(prepare_broken_video().err(), Some(expected));
+    }
+
+    #[test]
+    fn an_encrypted_document_does_not_need_the_video_encoder() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"plain text").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let prepared = prepare(
+            &reviewed_file::ReviewedFile::unreviewed(path),
+            "text/plain",
+            UploadCategory::Document,
+            None,
+            &cancel,
+            &|_| {},
+        )
+        .expect("prepared");
+        assert_eq!(prepared.sealed.plain_len, 10);
+    }
+
     #[test]
     fn a_document_keeps_its_bytes_and_still_gets_a_new_key_each_time() {
         let bytes = b"%PDF-1.7 body".to_vec();
@@ -739,6 +804,35 @@ mod tests {
         assert_ne!(first.sealed.key.as_slice(), second.sealed.key.as_slice());
         assert_ne!(first.sealed.ciphertext, second.sealed.ciphertext);
         assert!(!contains(&first.sealed.ciphertext, b"%PDF"));
+    }
+
+    #[test]
+    fn a_document_that_changed_after_the_preview_is_not_sealed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.pdf");
+        std::fs::write(&path, b"%PDF-1.7 reviewed").expect("write");
+        let reviewed = reviewed_file::ReviewedFile::capture(path.clone()).expect("capture");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let prepared = prepare(
+            &reviewed,
+            "application/pdf",
+            UploadCategory::Document,
+            None,
+            &cancel,
+            &|_| {},
+        )
+        .expect("unchanged file");
+        assert_eq!(prepared.sealed.plain_len, 17);
+        std::fs::write(&path, b"%PDF-1.7 another file").expect("replace");
+        let refused = prepare(
+            &reviewed,
+            "application/pdf",
+            UploadCategory::Document,
+            None,
+            &cancel,
+            &|_| {},
+        );
+        assert_eq!(refused.err(), Some("attach-source-changed"));
     }
 
     #[test]
