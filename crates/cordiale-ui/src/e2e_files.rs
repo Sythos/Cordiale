@@ -171,7 +171,7 @@ pub(crate) fn handle_attach_locked(
         .unwrap_or_default();
     // A generated file is removed when the last reader drops this owner, also
     // on a failure below. A file the user picked is never removed.
-    let owned = temp_files::Owned::new(path.clone());
+    let owned = temp_files::Owned::new(reviewed.path().to_path_buf());
     let fail = |kind: &'static str| set_attach_status(ui, kind, filename.clone());
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         fail("e2e-not-ready");
@@ -742,7 +742,7 @@ mod tests {
         std::fs::write(&path, b"this is not a video").unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         prepare(
-            &path,
+            &reviewed_file::ReviewedFile::unreviewed(path),
             "video/mp4",
             UploadCategory::Video,
             None,
@@ -770,7 +770,7 @@ mod tests {
         std::fs::write(&path, b"plain text").unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let prepared = prepare(
-            &path,
+            &reviewed_file::ReviewedFile::unreviewed(path),
             "text/plain",
             UploadCategory::Document,
             None,

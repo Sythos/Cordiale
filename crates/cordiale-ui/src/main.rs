@@ -5123,7 +5123,7 @@ async fn handle_attach_file(
     }
     // A generated file is removed when the last reader drops this owner,
     // also on a failure below. A file the user picked is never removed.
-    let owned = temp_files::Owned::new(path.clone());
+    let owned = temp_files::Owned::new(file.path().to_path_buf());
     // The window open when the upload starts is where the link goes, even
     // if another one is opened while the file is on its way.
     let Some((network, channel)) = state.windows.current_channel.clone() else {
