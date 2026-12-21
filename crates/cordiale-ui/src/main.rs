@@ -538,13 +538,8 @@ enum WorkerCommand {
         /// The form that the user leaves: its network and its values.
         leaving: Option<(String, IdentityDraft)>,
     },
-    IdentitySave {
-        /// The network that the form shows.
-        network: String,
-        nick: String,
-        ident: String,
-        realname: String,
-    },
+    /// The edits of the form, with the network that the form shows.
+    IdentitySave(IdentityEdits),
     /// The edited CTCP USERINFO profile of the Settings network.
     ProfileSave(ProfileFields),
     /// An image picked as the Settings network's own avatar.
@@ -1454,6 +1449,11 @@ pub(crate) struct IdentityDraft {
     pub(crate) nick: String,
     pub(crate) ident: String,
     pub(crate) realname: String,
+    /// Set when the user edited the field, also when the text is empty.
+    /// An untouched field is not saved.
+    pub(crate) nick_edited: bool,
+    pub(crate) ident_edited: bool,
+    pub(crate) realname_edited: bool,
 }
 
 /// The identity drafts, one for each account session and network. The
@@ -1479,6 +1479,7 @@ impl IdentityDrafts {
         }
         if current_nick == Some(draft.nick.as_str()) {
             draft.nick.clear();
+            draft.nick_edited = false;
         }
         self.drafts
             .insert((session.to_string(), network.to_string()), draft);
@@ -1502,7 +1503,7 @@ pub(crate) fn identity_load_applies(shown_network: &str, loaded_network: &str) -
 /// The nick the server reports fills the form only when the draft has no
 /// nick and the user typed none.
 pub(crate) fn identity_server_nick_applies(draft: &IdentityDraft, form_nick: &str) -> bool {
-    draft.nick.is_empty() && form_nick.is_empty()
+    draft.nick.is_empty() && !draft.nick_edited && form_nick.is_empty()
 }
 
 struct SettingsState {
@@ -2988,13 +2989,8 @@ async fn run_worker(
                         handle_settings_network_refresh(&mut state, &ui).await;
                         push_notify_nicks(&state, &ui);
                     }
-                    Some(WorkerCommand::IdentitySave {
-                        network,
-                        nick,
-                        ident,
-                        realname,
-                    }) => {
-                        handle_identity_save(&state, &ui, network, nick, ident, realname).await;
+                    Some(WorkerCommand::IdentitySave(edits)) => {
+                        handle_identity_save(&state, &ui, edits).await;
                     }
                     Some(WorkerCommand::ProfileSave(edited)) => {
                         handle_profile_save(&mut state, &ui, edited).await;
@@ -3914,6 +3910,7 @@ async fn finish_connect(
                 let networks: Vec<slint::SharedString> =
                     distinct_networks.into_iter().map(Into::into).collect();
                 ui.set_known_networks(Rc::new(slint::VecModel::from(networks)).into());
+                reset_identity_edits(&ui);
                 let groups = network_groups_model(
                     groups_data,
                     window_states,
@@ -7889,11 +7886,54 @@ async fn handle_personal_prefs_save(
     set_status("personal-prefs-saved");
 }
 
-fn non_empty(value: String) -> Option<String> {
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
+/// The identity editor as it was when the user pressed Save. A field is
+/// `None` when the user did not touch it; `Some("")` is an explicit clear.
+/// `network` is the network that was selected at that moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IdentityEdits {
+    pub(crate) network: String,
+    pub(crate) nick: Option<String>,
+    pub(crate) ident: Option<String>,
+    pub(crate) realname: Option<String>,
+}
+
+impl IdentityEdits {
+    /// The network and request body to send, or `None` when there is no
+    /// network or no field was touched.
+    fn into_request(self) -> Option<(String, cordiale_core::profile::NetworkIdentityRequest)> {
+        if self.network.is_empty()
+            || (self.nick.is_none() && self.ident.is_none() && self.realname.is_none())
+        {
+            return None;
+        }
+        let request = cordiale_core::profile::NetworkIdentityRequest {
+            nick: self.nick,
+            ident: self.ident,
+            realname: self.realname,
+        };
+        Some((self.network, request))
+    }
+}
+
+/// The value of one identity field: `None` if the user did not edit it.
+pub(crate) fn identity_field_edit(edited: bool, text: String) -> Option<String> {
+    edited.then_some(text)
+}
+
+/// Marks every identity field as untouched and blanks ident and realname,
+/// which the server does not report.
+pub(crate) fn reset_identity_edits(ui: &AppWindow) {
+    ui.set_identity_nick_edited(false);
+    ui.set_identity_ident_edited(false);
+    ui.set_identity_realname_edited(false);
+    ui.set_identity_ident("".into());
+    ui.set_identity_realname("".into());
+}
+
+/// Shows the nick the server reports, unless the user edited the field.
+pub(crate) fn apply_loaded_nick(ui: &AppWindow, nick: String) {
+    if !ui.get_identity_nick_edited() {
+        ui.set_identity_nick(nick.into());
     }
 }
 
@@ -7911,28 +7951,20 @@ fn identity_save_status(failure: Option<Option<u16>>) -> &'static str {
 async fn handle_identity_save(
     state: &WorkerState,
     ui: &slint::Weak<AppWindow>,
-    network: String,
-    nick: String,
-    ident: String,
-    realname: String,
+    edits: IdentityEdits,
 ) {
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
-    // The form carries its own network: a later selection cannot redirect it.
-    if network.is_empty() {
+    // The edits carry their own network: a later selection cannot redirect
+    // them.
+    let submitted_nick = edits.nick.clone().unwrap_or_default();
+    let Some((network, request)) = edits.into_request() else {
         return;
-    }
-    let network = &network;
-    let submitted_nick = nick.clone();
-    let request = cordiale_core::profile::NetworkIdentityRequest {
-        nick: non_empty(nick),
-        ident: non_empty(ident),
-        realname: non_empty(realname),
     };
     // The edit fields are never cleared here, so a failure keeps the edits.
     let reply = client
-        .update_network_identity(token, network, &request)
+        .update_network_identity(token, &network, &request)
         .await
         .map_err(|err| {
             persistence::log_line(&format!("identity save failed: {err:?}"));
@@ -8251,6 +8283,9 @@ pub(crate) fn show_identity_draft(ui: &AppWindow, network: &str, draft: Identity
     ui.set_identity_nick(draft.nick.into());
     ui.set_identity_ident(draft.ident.into());
     ui.set_identity_realname(draft.realname.into());
+    ui.set_identity_nick_edited(draft.nick_edited);
+    ui.set_identity_ident_edited(draft.ident_edited);
+    ui.set_identity_realname_edited(draft.realname_edited);
 }
 
 /// Shows the identity form of `network`: the draft of that network first,
@@ -8281,7 +8316,7 @@ async fn load_identity_settings(
         if identity_load_applies(&ui.get_identity_network(), &loaded_network)
             && identity_server_nick_applies(&draft, &ui.get_identity_nick())
         {
-            ui.set_identity_nick(nick.into());
+            apply_loaded_nick(&ui, nick);
         }
     });
     show_profile(ui, &fields, avatar);
