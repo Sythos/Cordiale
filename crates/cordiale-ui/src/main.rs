@@ -3824,6 +3824,7 @@ async fn finish_connect(
                 let networks: Vec<slint::SharedString> =
                     distinct_networks.into_iter().map(Into::into).collect();
                 ui.set_known_networks(Rc::new(slint::VecModel::from(networks)).into());
+                reset_identity_edits(&ui);
                 let groups = network_groups_model(
                     groups_data,
                     window_states,
@@ -7736,6 +7737,23 @@ pub(crate) fn identity_field_edit(edited: bool, text: String) -> Option<String> 
     edited.then_some(text)
 }
 
+/// Marks every identity field as untouched and blanks ident and realname,
+/// which the server does not report.
+pub(crate) fn reset_identity_edits(ui: &AppWindow) {
+    ui.set_identity_nick_edited(false);
+    ui.set_identity_ident_edited(false);
+    ui.set_identity_realname_edited(false);
+    ui.set_identity_ident("".into());
+    ui.set_identity_realname("".into());
+}
+
+/// Shows the nick the server reports, unless the user edited the field.
+pub(crate) fn apply_loaded_nick(ui: &AppWindow, nick: String) {
+    if !ui.get_identity_nick_edited() {
+        ui.set_identity_nick(nick.into());
+    }
+}
+
 /// Status-bar key for an identity save. `None` is a success. `Some(None)` is
 /// a failure without an HTTP answer (connection). `Some(Some(code))` is a
 /// refusal by the server.
@@ -8084,7 +8102,7 @@ async fn load_identity_settings(
         return;
     };
     let (nick, fields, avatar) = identity_view(&networks, network);
-    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_identity_nick(nick.into()));
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_loaded_nick(&ui, nick));
     show_profile(ui, &fields, avatar);
     state.prefs.profile_baseline = fields;
 }

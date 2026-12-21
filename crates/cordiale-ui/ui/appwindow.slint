@@ -3137,6 +3137,7 @@ export component AppWindow inherits Window {
     callback mute-countdown-tick();
     callback denoise-requested();
     callback notification-prefs-changed();
+    // The handler sets `settings-network`: it compares the old and new network.
     callback settings-network-selected(string);
     callback identity-save-requested();
     callback profile-save-requested();
@@ -7620,7 +7621,6 @@ export component AppWindow inherits Window {
                             label: network;
                             selected: settings-network == network;
                             clicked => {
-                                settings-network = network;
                                 settings-network-selected(network);
                             }
                         }
@@ -7670,7 +7670,6 @@ export component AppWindow inherits Window {
                             label: network;
                             selected: settings-network == network;
                             clicked => {
-                                settings-network = network;
                                 settings-network-selected(network);
                             }
                         }
@@ -8823,7 +8822,6 @@ export component AppWindow inherits Window {
                             label: network;
                             selected: settings-network == network;
                             clicked => {
-                                settings-network = network;
                                 settings-network-selected(network);
                             }
                         }
@@ -8927,7 +8925,6 @@ export component AppWindow inherits Window {
                         label: network;
                         selected: settings-network == network;
                         clicked => {
-                            settings-network = network;
                             settings-network-selected(network);
                         }
                     }
@@ -9058,7 +9055,6 @@ export component AppWindow inherits Window {
                         label: network;
                         selected: settings-network == network;
                         clicked => {
-                            settings-network = network;
                             settings-network-selected(network);
                         }
                     }

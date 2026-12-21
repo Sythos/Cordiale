@@ -20750,6 +20750,79 @@ fn identity_edit_sends_the_new_value() {
     );
 }
 
+fn identity_window_with_edits() -> (
+    AppWindow,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+    tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+) {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui.set_settings_network("libera".into());
+    ui.set_identity_nick("alice".into());
+    ui.set_identity_ident("".into());
+    ui.set_identity_realname("Alice A".into());
+    ui.set_identity_nick_edited(true);
+    ui.set_identity_ident_edited(true);
+    ui.set_identity_realname_edited(true);
+    (ui, worker_rx, worker_tx)
+}
+
+#[test]
+fn selecting_the_same_network_keeps_the_identity_edits() {
+    let (ui, mut worker_rx, _tx) = identity_window_with_edits();
+    ui.invoke_settings_network_selected("libera".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SettingsNetworkSelected(network)) if network == "libera"
+    ));
+    assert_eq!(ui.get_identity_realname().as_str(), "Alice A");
+    assert!(ui.get_identity_ident_edited());
+    ui.invoke_identity_save_requested();
+    match worker_rx.try_recv() {
+        Ok(WorkerCommand::IdentitySave(edits)) => {
+            assert_eq!(edits.network, "libera");
+            assert_eq!(edits.nick.as_deref(), Some("alice"));
+            assert_eq!(edits.ident.as_deref(), Some(""));
+            assert_eq!(edits.realname.as_deref(), Some("Alice A"));
+        }
+        _ => panic!("expected IdentitySave"),
+    }
+}
+
+#[test]
+fn selecting_another_network_resets_the_identity_edits() {
+    let (ui, mut worker_rx, _tx) = identity_window_with_edits();
+    ui.invoke_settings_network_selected("oftc".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SettingsNetworkSelected(network)) if network == "oftc"
+    ));
+    assert_eq!(ui.get_settings_network().as_str(), "oftc");
+    assert!(ui.get_identity_realname().is_empty());
+    ui.invoke_identity_save_requested();
+    match worker_rx.try_recv() {
+        Ok(WorkerCommand::IdentitySave(edits)) => {
+            assert_eq!(edits.network, "oftc");
+            assert_eq!(edits.nick, None);
+            assert_eq!(edits.ident, None);
+            assert_eq!(edits.realname, None);
+        }
+        _ => panic!("expected IdentitySave"),
+    }
+}
+
+#[test]
+fn a_loaded_nick_does_not_replace_an_edited_nick() {
+    let (ui, _rx, _tx) = identity_window_with_edits();
+    apply_loaded_nick(&ui, "server".to_string());
+    assert_eq!(ui.get_identity_nick().as_str(), "alice");
+    reset_identity_edits(&ui);
+    apply_loaded_nick(&ui, "server".to_string());
+    assert_eq!(ui.get_identity_nick().as_str(), "server");
+}
+
 #[test]
 fn identity_clear_keeps_the_network_it_was_made_on() {
     let first = identity_edits("libera", None, Some(""), None);

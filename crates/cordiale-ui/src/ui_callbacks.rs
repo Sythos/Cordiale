@@ -2193,14 +2193,14 @@ pub(crate) fn register_settings_callbacks(
     let tx_for_network_selected = worker_tx.clone();
     let weak_for_network_selected = ui.as_weak();
     ui.on_settings_network_selected(move |network| {
-        // Ident and realname are not loaded, so a new network starts with
-        // empty, untouched fields: an edit never moves to another network.
+        // A click on the selected network keeps the unsaved edits. A new
+        // network starts with untouched fields: an edit never moves to
+        // another network.
         if let Some(ui) = weak_for_network_selected.upgrade() {
-            ui.set_identity_nick_edited(false);
-            ui.set_identity_ident_edited(false);
-            ui.set_identity_realname_edited(false);
-            ui.set_identity_ident("".into());
-            ui.set_identity_realname("".into());
+            if ui.get_settings_network() != network {
+                reset_identity_edits(&ui);
+                ui.set_settings_network(network.clone());
+            }
         }
         let _ = tx_for_network_selected
             .send(WorkerCommand::SettingsNetworkSelected(network.to_string()));
