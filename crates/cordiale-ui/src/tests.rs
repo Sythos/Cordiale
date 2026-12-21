@@ -159,17 +159,18 @@ fn the_upload_options_follow_the_lifetime_menu_and_the_shrink_switch() {
 #[test]
 fn only_send_starts_an_upload() {
     let path = std::path::PathBuf::from("clip.mp4");
+    let file = reviewed_file::ReviewedFile::unreviewed(path.clone());
     let options = upload_options(3, true);
     // Send hands the pending file and the chosen options to the worker.
-    match upload_command(Some(path.clone()), options, true) {
+    match upload_command(Some(file.clone()), options, true) {
         Some(WorkerCommand::AttachFile(sent, sent_options)) => {
-            assert_eq!(sent, path);
+            assert_eq!(sent.path(), path);
             assert_eq!(sent_options, options);
         }
         _ => panic!("send must start the upload"),
     }
     // Cancel starts nothing, and nor does Send with no pending file.
-    assert!(upload_command(Some(path), options, false).is_none());
+    assert!(upload_command(Some(file), options, false).is_none());
     assert!(upload_command(None, options, true).is_none());
 }
 
@@ -16115,7 +16116,8 @@ fn staged_upload_keeps_the_content_the_user_confirmed() {
     std::fs::create_dir_all(&dir).expect("test folder");
     let original = dir.join("picture.png");
     std::fs::write(&original, b"confirmed").expect("write original");
-    let staged = stage_upload_file(&original, None).expect("staged copy");
+    let unreviewed = reviewed_file::ReviewedFile::unreviewed(original.clone());
+    let staged = stage_upload_file(&unreviewed, None).expect("staged copy");
     std::fs::write(&original, b"replaced").expect("replace original");
     assert_eq!(
         std::fs::read(&staged.path).expect("read copy"),
@@ -16125,7 +16127,7 @@ fn staged_upload_keeps_the_content_the_user_confirmed() {
     drop(staged);
     assert!(!copy.exists());
     assert_eq!(
-        stage_upload_file(&original, Some(3)).err(),
+        stage_upload_file(&unreviewed, Some(3)).err(),
         Some("attach-too-large")
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -18139,42 +18141,124 @@ fn media_save_names_the_file_after_the_link() {
     assert_eq!(media_save::file_name("..", "webp"), "image.webp");
 }
 
+/// The saved media file is one global slot, so these tests run one at a time.
+static MEDIA_SAVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn media_save_writes_the_open_image_and_reports_outcomes() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let folder = tempfile::tempdir().expect("test folder");
     let dir = folder.path();
-    let path = dir.join("media-save-test.png");
     media_save::forget();
     assert_eq!(
-        media_save::save_open_image_to(&path),
+        media_save::save_to_dir(dir, "media.png"),
         media_save::Outcome::Failed
     );
+    assert!(media_save::saved_dir().is_none());
 
     media_save::remember("PNG/", vec![1, 2, 3]);
     assert_eq!(
-        media_save::save_open_image_to(&path),
+        media_save::save_to_dir(dir, "photo.png"),
         media_save::Outcome::Done
     );
-    assert_eq!(std::fs::read(&path).expect("saved file"), vec![1, 2, 3]);
-    let _ = std::fs::remove_file(&path);
-
-    let missing = dir.join("no-such-folder").join("media.png");
     assert_eq!(
-        media_save::save_open_image_to(&missing),
+        std::fs::read(dir.join("photo.png")).expect("saved file"),
+        vec![1, 2, 3]
+    );
+    assert_eq!(media_save::saved_dir().as_deref(), Some(dir));
+
+    // A second save with the same name keeps the first file.
+    assert_eq!(
+        media_save::save_to_dir(dir, "photo.png"),
+        media_save::Outcome::Done
+    );
+    assert_eq!(
+        std::fs::read(dir.join("photo (1).png")).expect("second file"),
+        vec![1, 2, 3]
+    );
+
+    // An unsafe title is cleaned and an empty title gets a media name.
+    media_save::remember("mp4", vec![9]);
+    assert_eq!(
+        media_save::save_to_dir(dir, "a/b:c"),
+        media_save::Outcome::Done
+    );
+    assert!(dir.join("abc.mp4").is_file());
+    assert_eq!(media_save::save_to_dir(dir, ""), media_save::Outcome::Done);
+    assert!(dir.join("video.mp4").is_file());
+    media_save::remember("mp3", vec![9]);
+    assert_eq!(media_save::save_to_dir(dir, ""), media_save::Outcome::Done);
+    assert!(dir.join("audio.mp3").is_file());
+
+    // A failed write reports a failure and the saved folder resets on a new item.
+    let missing = dir.join("no-such-folder");
+    media_save::remember("png", vec![1]);
+    assert_eq!(
+        media_save::save_to_dir(&missing, "media.png"),
+        media_save::Outcome::Failed
+    );
+    assert!(media_save::saved_dir().is_none());
+    assert_eq!(
+        media_save::save_to_dir(dir, "again.png"),
+        media_save::Outcome::Done
+    );
+    media_save::remember("png", vec![2]);
+    assert!(media_save::saved_dir().is_none());
+    media_save::forget();
+}
+
+#[test]
+fn media_open_download_folder_uses_the_saved_folder_only() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path();
+    media_save::remember("png", vec![1]);
+    // Nothing saved yet: the opener is not called.
+    let mut called = false;
+    assert_eq!(
+        media_save::open_download_folder(|_| {
+            called = true;
+            true
+        }),
+        media_save::Outcome::Failed
+    );
+    assert!(!called);
+
+    assert_eq!(
+        media_save::save_to_dir(dir, "a.png"),
+        media_save::Outcome::Done
+    );
+    let mut opened = None;
+    assert_eq!(
+        media_save::open_download_folder(|path| {
+            opened = Some(path.to_path_buf());
+            true
+        }),
+        media_save::Outcome::Done
+    );
+    assert_eq!(opened.as_deref(), Some(dir));
+    assert_eq!(
+        media_save::open_download_folder(|_| false),
         media_save::Outcome::Failed
     );
     media_save::forget();
     assert_eq!(
-        media_save::save_open_image_to(&path),
+        media_save::open_download_folder(|_| true),
         media_save::Outcome::Failed
     );
 }
 
 #[test]
-fn media_save_status_keys_treat_a_cancel_as_normal() {
-    use media_save::Outcome::{Cancelled, Done, Failed};
-    assert_eq!(media_save::status_key(&Cancelled, true), None);
-    assert_eq!(media_save::status_key(&Cancelled, false), None);
+fn media_save_status_keys_report_every_outcome() {
+    use media_save::Outcome::{Done, Failed, NoFolder};
+    assert_eq!(
+        media_save::status_key(&NoFolder, true),
+        Some("media-no-downloads")
+    );
     assert_eq!(media_save::status_key(&Done, true), Some("media-saved"));
     assert_eq!(
         media_save::status_key(&Failed, true),
@@ -20698,6 +20782,116 @@ fn invite_joined_channel_keeps_the_sidebar_spelling() {
     assert_eq!(invite_joined_channel(&state, &other), None);
 }
 
+fn identity_draft(nick: &str, ident: &str, realname: &str) -> IdentityDraft {
+    IdentityDraft {
+        nick: nick.to_string(),
+        ident: ident.to_string(),
+        realname: realname.to_string(),
+    }
+}
+
+#[test]
+fn each_network_keeps_its_own_identity_draft() {
+    let mut drafts = IdentityDrafts::default();
+    drafts.store("s1", "alpha", identity_draft("", "ida", "Real A"), None);
+    drafts.store("s1", "beta", identity_draft("", "idb", ""), None);
+    assert_eq!(
+        drafts.get("s1", "alpha"),
+        identity_draft("", "ida", "Real A")
+    );
+    assert_eq!(drafts.get("s1", "beta"), identity_draft("", "idb", ""));
+    // A network without a draft and another account get an empty form.
+    assert_eq!(drafts.get("s1", "gamma"), IdentityDraft::default());
+    assert_eq!(drafts.get("s2", "alpha"), IdentityDraft::default());
+}
+
+#[test]
+fn an_identity_draft_keeps_only_an_edited_nick() {
+    let mut drafts = IdentityDrafts::default();
+    drafts.store(
+        "s1",
+        "alpha",
+        identity_draft("same", "i", "r"),
+        Some("same"),
+    );
+    assert_eq!(drafts.get("s1", "alpha").nick, "");
+    drafts.store("s1", "alpha", identity_draft("new", "i", "r"), Some("same"));
+    assert_eq!(drafts.get("s1", "alpha").nick, "new");
+    // A form without a network is not kept.
+    drafts.store("s1", "", identity_draft("x", "y", "z"), None);
+    assert_eq!(drafts.get("s1", ""), IdentityDraft::default());
+}
+
+#[test]
+fn a_failed_identity_load_shows_the_draft_of_its_network_only() {
+    let mut drafts = IdentityDrafts::default();
+    drafts.store("s1", "alpha", identity_draft("", "ida", "Real A"), None);
+    // The user leaves alpha for beta and the load of beta fails: the form
+    // shows the draft of beta, which is empty, and never the values of alpha.
+    let shown = drafts.get("s1", "beta");
+    assert_eq!(shown, IdentityDraft::default());
+    // The server nick still fills an empty form.
+    assert!(identity_server_nick_applies(&shown, ""));
+}
+
+#[test]
+fn a_delayed_identity_response_does_not_change_another_network() {
+    // The form shows beta now: a response for alpha is dropped.
+    assert!(!identity_load_applies("beta", "alpha"));
+    assert!(identity_load_applies("beta", "beta"));
+    assert!(!identity_load_applies("", ""));
+    // A nick from the draft or typed by the user stays.
+    assert!(!identity_server_nick_applies(
+        &identity_draft("mine", "", ""),
+        ""
+    ));
+    assert!(!identity_server_nick_applies(
+        &IdentityDraft::default(),
+        "typed"
+    ));
+}
+
+#[test]
+fn a_queued_identity_draft_of_an_old_selection_is_not_shown() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_identity_network("alpha".into());
+    ui.set_identity_ident("ida".into());
+    // The user selected beta and then gamma while the worker was busy.
+    ui.set_settings_network("gamma".into());
+    show_identity_draft(&ui, "beta", identity_draft("nb", "idb", "rb"));
+    assert_eq!(ui.get_identity_network(), "alpha");
+    assert_eq!(ui.get_identity_ident(), "ida");
+    show_identity_draft(&ui, "gamma", identity_draft("ng", "idg", "rg"));
+    assert_eq!(ui.get_identity_network(), "gamma");
+    assert_eq!(ui.get_identity_nick(), "ng");
+    assert_eq!(ui.get_identity_ident(), "idg");
+    assert_eq!(ui.get_identity_realname(), "rg");
+}
+
+#[test]
+fn an_identity_draft_does_not_erase_edits_in_the_shown_form() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_settings_network("beta".into());
+    ui.set_identity_network("beta".into());
+    ui.set_identity_ident("typed".into());
+    show_identity_draft(&ui, "beta", identity_draft("old", "old", "old"));
+    assert_eq!(ui.get_identity_ident(), "typed");
+}
+
+#[test]
+fn a_failed_load_shows_an_empty_form_for_the_selected_network() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_identity_network("alpha".into());
+    ui.set_identity_ident("ida".into());
+    ui.set_settings_network("beta".into());
+    show_identity_draft(&ui, "beta", IdentityDraft::default());
+    assert_eq!(ui.get_identity_network(), "beta");
+    assert_eq!(ui.get_identity_ident(), "");
+}
+
 #[test]
 fn a_display_pref_change_keeps_only_the_changed_field() {
     let all = DisplayPrefs {
@@ -20725,4 +20919,91 @@ fn a_display_pref_change_keeps_only_the_changed_field() {
         }
     );
     assert_eq!(display_prefs_for_field(99, &all), DisplayPrefs::default());
+}
+
+fn reviewed_temp_file(bytes: &[u8]) -> tempfile::TempPath {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("cordiale-reviewed-")
+        .tempfile()
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.into_temp_path()
+}
+
+#[test]
+fn a_source_that_changed_after_the_preview_is_not_uploaded() {
+    let path = reviewed_temp_file(b"the file in the preview");
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    assert!(reviewed.is_unchanged());
+    // Another file takes the place of the reviewed one.
+    std::fs::write(&path, b"another file with other bytes").unwrap();
+    assert!(!reviewed.is_unchanged());
+    assert!(matches!(
+        stage_upload_file(&reviewed, None),
+        Err("attach-source-changed")
+    ));
+    // The refusal stays: only a new preview reviews the file again.
+    assert!(!reviewed.is_unchanged());
+}
+
+#[test]
+fn a_cancelled_review_does_not_touch_another_upload_of_the_same_path() {
+    let path = reviewed_temp_file(b"first");
+    let first = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    let second = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    // The second preview is cancelled: its capture is dropped.
+    drop(second);
+    std::fs::write(&path, b"second and longer").unwrap();
+    assert!(matches!(
+        stage_upload_file(&first, None),
+        Err("attach-source-changed")
+    ));
+}
+
+#[test]
+fn two_uploads_of_one_path_keep_their_own_check() {
+    let path = reviewed_temp_file(b"reviewed bytes");
+    let first = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    let second = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    // The first upload reads the unchanged file and ends.
+    let staged = stage_upload_file(&first, None).unwrap();
+    assert_eq!(std::fs::read(&staged.path).unwrap(), b"reviewed bytes");
+    let copy = staged.path.clone();
+    drop(staged);
+    assert!(!copy.exists());
+    // The file changes while the second upload waits.
+    std::fs::write(&path, b"changed while waiting").unwrap();
+    assert!(matches!(
+        stage_upload_file(&second, None),
+        Err("attach-source-changed")
+    ));
+}
+
+#[test]
+fn a_change_after_the_capture_is_seen_even_when_the_preview_read_the_file() {
+    let path = reviewed_temp_file(b"first image bytes");
+    // The capture comes first, then the preview reads the file.
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    let _ = upload_preview(&path);
+    std::fs::write(&path, b"another image with other bytes").unwrap();
+    assert!(!reviewed.is_unchanged());
+}
+
+#[test]
+fn a_source_that_vanished_is_a_changed_source() {
+    let path = reviewed_temp_file(b"reviewed bytes");
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    std::fs::remove_file(&path).ok();
+    assert!(!reviewed.is_unchanged());
+    assert!(reviewed_file::ReviewedFile::capture(path.to_path_buf()).is_err());
+}
+
+#[test]
+fn a_file_without_a_preview_is_never_refused_for_a_change() {
+    let path = reviewed_temp_file(b"first");
+    let file = reviewed_file::ReviewedFile::unreviewed(path.to_path_buf());
+    std::fs::write(&path, b"second and longer").unwrap();
+    assert!(file.is_unchanged());
+    assert!(stage_upload_file(&file, None).is_ok());
 }

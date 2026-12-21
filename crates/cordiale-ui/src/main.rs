@@ -68,6 +68,7 @@ mod read_cursor_sync;
 mod reconnect_join;
 mod reply;
 mod reply_presence;
+mod reviewed_file;
 mod side_whois;
 mod slash;
 mod startup;
@@ -360,7 +361,7 @@ enum WorkerCommand {
     /// Stops mirroring notices into the Services console.
     ServiceConsoleClose,
     /// A picked file and what was chosen for it.
-    AttachFile(std::path::PathBuf, UploadOptions),
+    AttachFile(reviewed_file::ReviewedFile, UploadOptions),
     /// A file of a locked window that is sealed and uploaded: its descriptor
     /// goes to the peer through the engine.
     E2eFileReady {
@@ -532,8 +533,14 @@ enum WorkerCommand {
         ip_cap: String,
     },
     AdminReaperRun,
-    SettingsNetworkSelected(String),
+    SettingsNetworkSelected {
+        network: String,
+        /// The form that the user leaves: its network and its values.
+        leaving: Option<(String, IdentityDraft)>,
+    },
     IdentitySave {
+        /// The network that the form shows.
+        network: String,
         nick: String,
         ident: String,
         realname: String,
@@ -1441,7 +1448,66 @@ struct PanelState {
     offline_mentions: HashMap<(String, String), VecDeque<i64>>,
 }
 
+/// The identity form of one network, as the user left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdentityDraft {
+    pub(crate) nick: String,
+    pub(crate) ident: String,
+    pub(crate) realname: String,
+}
+
+/// The identity drafts, one for each account session and network. The
+/// server does not return ident and real name, so a draft is the only
+/// copy of them on this device.
+#[derive(Default)]
+pub(crate) struct IdentityDrafts {
+    drafts: HashMap<(String, String), IdentityDraft>,
+}
+
+impl IdentityDrafts {
+    /// Keeps `draft` for `network`. A nick equal to `current_nick` is no
+    /// edit, so it is not kept: the server value stays the source.
+    pub(crate) fn store(
+        &mut self,
+        session: &str,
+        network: &str,
+        mut draft: IdentityDraft,
+        current_nick: Option<&str>,
+    ) {
+        if network.is_empty() {
+            return;
+        }
+        if current_nick == Some(draft.nick.as_str()) {
+            draft.nick.clear();
+        }
+        self.drafts
+            .insert((session.to_string(), network.to_string()), draft);
+    }
+
+    /// The draft of `network`, or an empty one.
+    pub(crate) fn get(&self, session: &str, network: &str) -> IdentityDraft {
+        self.drafts
+            .get(&(session.to_string(), network.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// A network load changes the form only while the form still shows that
+/// network.
+pub(crate) fn identity_load_applies(shown_network: &str, loaded_network: &str) -> bool {
+    !loaded_network.is_empty() && shown_network == loaded_network
+}
+
+/// The nick the server reports fills the form only when the draft has no
+/// nick and the user typed none.
+pub(crate) fn identity_server_nick_applies(draft: &IdentityDraft, form_nick: &str) -> bool {
+    draft.nick.is_empty() && form_nick.is_empty()
+}
+
 struct SettingsState {
+    /// The identity form drafts of each network.
+    identity_drafts: IdentityDrafts,
     /// Channels where Denoise was turned on or off, in Grappa's key
     /// spelling (`muted_key`); the rest follow their size. Kept in
     /// `settings.json`.
@@ -1934,6 +2000,7 @@ impl WorkerState {
                 query_peer_links: Vec::new(),
             },
             prefs: SettingsState {
+                identity_drafts: IdentityDrafts::default(),
                 presence_pins: settings.presence_pins,
                 presence_unsynced: settings.presence_unsynced,
                 mute_since: settings.mute_since,
@@ -2481,11 +2548,11 @@ async fn run_worker(
                         *expanded = !*expanded;
                         refresh_network_groups(&state, &ui);
                     }
-                    Some(WorkerCommand::AttachFile(path, options)) => {
+                    Some(WorkerCommand::AttachFile(file, options)) => {
                         handle_attach_file(
                             &mut state,
                             &ui,
-                            path,
+                            file,
                             options,
                             (&worker_self, Arc::clone(&shrink_notices)),
                         )
@@ -2905,18 +2972,29 @@ async fn run_worker(
                     Some(WorkerCommand::AdminReaperRun) => {
                         handle_admin_write(&state, &ui, AdminWrite::RunReaper).await;
                     }
-                    Some(WorkerCommand::SettingsNetworkSelected(network)) => {
+                    Some(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
+                        if let Some((from, draft)) = leaving {
+                            let session = current_identity_session(&state);
+                            let current_nick = state.networks.own_nicks.get(&from).cloned();
+                            state.prefs.identity_drafts.store(
+                                &session,
+                                &from,
+                                draft,
+                                current_nick.as_deref(),
+                            );
+                        }
                         load_identity_settings(&mut state, &ui, &network).await;
                         state.prefs.settings_network = Some(network);
                         handle_settings_network_refresh(&mut state, &ui).await;
                         push_notify_nicks(&state, &ui);
                     }
                     Some(WorkerCommand::IdentitySave {
+                        network,
                         nick,
                         ident,
                         realname,
                     }) => {
-                        handle_identity_save(&state, &ui, nick, ident, realname).await;
+                        handle_identity_save(&state, &ui, network, nick, ident, realname).await;
                     }
                     Some(WorkerCommand::ProfileSave(edited)) => {
                         handle_profile_save(&mut state, &ui, edited).await;
@@ -3738,6 +3816,10 @@ async fn finish_connect(
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                ui.set_identity_network("".into());
+                ui.set_identity_nick("".into());
+                ui.set_identity_ident("".into());
+                ui.set_identity_realname("".into());
                 // The command picker must not list the aliases of an
                 // earlier account.
                 ui.set_settings_aliases(slint::ModelRc::default());
@@ -5086,14 +5168,15 @@ fn set_send_failed_status(ui: &slint::Weak<AppWindow>, err: &GrappaClientError) 
 async fn handle_attach_file(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
-    path: std::path::PathBuf,
+    file: reviewed_file::ReviewedFile,
     options: UploadOptions,
     (worker_self, shrink_notices): (
         &mpsc::UnboundedSender<WorkerCommand>,
         Arc<Mutex<ShrinkNoticeTracker>>,
     ),
 ) {
-    let filename = path
+    let filename = file
+        .path()
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -5112,7 +5195,7 @@ async fn handle_attach_file(
             state,
             ui,
             locked,
-            path,
+            file,
             options,
             worker_self,
             shrink_notices,
@@ -5121,7 +5204,7 @@ async fn handle_attach_file(
     }
     // A generated file is removed when the last reader drops this owner,
     // also on a failure below. A file the user picked is never removed.
-    let owned = temp_files::Owned::new(path.clone());
+    let owned = temp_files::Owned::new(file.path().to_path_buf());
     // The window open when the upload starts is where the link goes, even
     // if another one is opened while the file is on its way.
     let Some((network, channel)) = state.windows.current_channel.clone() else {
@@ -5179,7 +5262,7 @@ async fn handle_attach_file(
         // session frames and other commands moving meanwhile.
         let work = shrink_and_upload(
             job,
-            path,
+            file,
             video_cap,
             state.conn.shrink_cancel.clone(),
             queued,
@@ -5222,7 +5305,7 @@ async fn handle_attach_file(
         job,
         mime,
         category,
-        (path, cap),
+        (file, cap),
         state.conn.shrink_cancel.clone(),
         queued,
     );
@@ -5297,8 +5380,15 @@ struct UploadFile {
 /// Copies the file the user confirmed into a private file, so that a change
 /// to the original while the upload waits is not sent. Gives the status key
 /// of the failure.
-fn stage_upload_file(path: &std::path::Path, cap: Option<u64>) -> Result<UploadFile, &'static str> {
+fn stage_upload_file(
+    reviewed: &reviewed_file::ReviewedFile,
+    cap: Option<u64>,
+) -> Result<UploadFile, &'static str> {
     use std::io::Read;
+    let path = reviewed.path();
+    if !reviewed.is_unchanged() {
+        return Err("attach-source-changed");
+    }
     let meta = std::fs::metadata(path).map_err(|err| {
         persistence::log_line(&format!("attachment read failed: {err}"));
         "attach-read-failed"
@@ -5321,6 +5411,11 @@ fn stage_upload_file(path: &std::path::Path, cap: Option<u64>) -> Result<UploadF
     // cap, which is enough for the size check after the read.
     let limit = cap.map_or(u64::MAX, |cap| cap.saturating_add(1));
     std::io::copy(&mut source.take(limit), &mut copy).map_err(read_failed)?;
+    // The file must be the reviewed one after the copy as well. The copy
+    // is deleted when it drops here.
+    if !reviewed.is_unchanged() {
+        return Err("attach-source-changed");
+    }
     let copy = copy.into_temp_path();
     Ok(UploadFile {
         path: copy.to_path_buf(),
@@ -5335,11 +5430,11 @@ async fn stage_and_upload(
     job: UploadJob,
     mime: &'static str,
     category: UploadCategory,
-    (path, cap): (std::path::PathBuf, Option<u64>),
+    (reviewed, cap): (reviewed_file::ReviewedFile, Option<u64>),
     cancel: std::sync::Arc<CancelFlag>,
     queued: tokio::sync::SemaphorePermit<'static>,
 ) {
-    let staged = tokio::task::spawn_blocking(move || stage_upload_file(&path, cap)).await;
+    let staged = tokio::task::spawn_blocking(move || stage_upload_file(&reviewed, cap)).await;
     match staged {
         Ok(Ok(file)) => upload_and_post(job, mime, category, file, cancel).await,
         Ok(Err(kind)) => set_attach_status(&job.ui, kind, job.filename),
@@ -5656,7 +5751,7 @@ fn report_shrink_error(
 /// `MAX_QUEUED_UPLOADS` until the task ends.
 async fn shrink_and_upload(
     job: UploadJob,
-    path: std::path::PathBuf,
+    reviewed: reviewed_file::ReviewedFile,
     video_cap: Option<u64>,
     cancel: std::sync::Arc<CancelFlag>,
     _queued: tokio::sync::SemaphorePermit<'static>,
@@ -5668,6 +5763,15 @@ async fn shrink_and_upload(
         .as_ref()
         .expect("video shrink jobs must have a tracked notice")
         .clone();
+    let path = reviewed.path().to_path_buf();
+    if !reviewed.is_unchanged() {
+        finish_shrink_notice(
+            &ui,
+            &shrink_notice,
+            Some(("attach-source-changed", original_name.clone())),
+        );
+        return;
+    }
     let Ok(original_len) = std::fs::metadata(&path).map(|meta| meta.len()) else {
         finish_shrink_notice(
             &ui,
@@ -5690,6 +5794,15 @@ async fn shrink_and_upload(
         })
     })
     .await;
+    // The encoder read the file: it must still be the reviewed one.
+    if !reviewed.is_unchanged() {
+        finish_shrink_notice(
+            &ui,
+            &shrink_notice,
+            Some(("attach-source-changed", original_name.clone())),
+        );
+        return;
+    }
     let video = match shrunk {
         Ok(Ok(video)) => video,
         Ok(Err(error)) => {
@@ -5761,7 +5874,8 @@ fn attach_expiry(expires_at: &str, now: chrono::DateTime<chrono::Utc>) -> Attach
 
 thread_local! {
     /// The file the upload confirmation is showing (UI thread only).
-    static PENDING_UPLOAD: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    static PENDING_UPLOAD: RefCell<Option<reviewed_file::ReviewedFile>> =
+        const { RefCell::new(None) };
 }
 
 /// Largest image the confirmation decodes for its thumbnail.
@@ -5845,7 +5959,15 @@ fn start_video_preview(ui: &AppWindow, path: std::path::PathBuf, generation: u64
             };
             let current = PREVIEW_GENERATION.with(std::cell::Cell::get);
             let current_ok = PENDING_UPLOAD.with(|pending| {
-                preview_is_current(pending.borrow().as_deref(), &path, generation, current)
+                preview_is_current(
+                    pending
+                        .borrow()
+                        .as_ref()
+                        .map(reviewed_file::ReviewedFile::path),
+                    &path,
+                    generation,
+                    current,
+                )
             });
             if !current_ok {
                 return;
@@ -5874,6 +5996,22 @@ fn confirm_and_attach(
     path: std::path::PathBuf,
 ) {
     if ui.get_pref_upload_confirm() {
+        // Capture the file before anything reads it: the preview and the
+        // upload must describe the same version.
+        let reviewed = match reviewed_file::ReviewedFile::capture(path.clone()) {
+            Ok(reviewed) => reviewed,
+            Err(err) => {
+                persistence::log_line(&format!("attachment read failed: {err}"));
+                ui.set_status_attach_name(
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                        .into(),
+                );
+                ui.set_status_kind("attach-read-failed".into());
+                return;
+            }
+        };
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -5907,23 +6045,24 @@ fn confirm_and_attach(
         // The locked flag keeps its value after the user leaves a query.
         ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
         // A new file replaces the one still waiting: remove that one.
-        let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(path));
+        let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(reviewed));
         if let Some(replaced) = replaced {
-            temp_files::discard_generated(&replaced);
+            temp_files::discard_generated(replaced.path());
         }
         ui.set_upload_confirm_open(true);
         return;
     }
     let options = upload_options(ui.get_pref_upload_ttl_index(), ui.get_pref_shrink_videos());
-    let _ = tx.send(WorkerCommand::AttachFile(path, options));
+    let file = reviewed_file::ReviewedFile::unreviewed(path);
+    let _ = tx.send(WorkerCommand::AttachFile(file, options));
 }
 
 /// Forgets the file that waits for the confirmation and removes it when the
 /// app generated it. The popup state is reset with the screen.
 fn discard_pending_upload() {
-    let path = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
-    if let Some(path) = path {
-        temp_files::discard_generated(&path);
+    let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    if let Some(file) = file {
+        temp_files::discard_generated(file.path());
     }
 }
 
@@ -5948,12 +6087,28 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
     ui.set_upload_confirm_open(false);
     ui.set_upload_confirm_loading(false);
     ui.set_upload_confirm_preview(slint::Image::default());
-    let path = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
-    // Cancel: nothing reads a generated file any more.
-    if let Some(path) = path.as_deref().filter(|_| !send) {
-        temp_files::discard_generated(path);
+    let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    if let Some(file) = &file {
+        if send && !file.is_unchanged() {
+            // The file is not the one in the preview: nothing goes up, and
+            // the user attaches the file again to see it anew.
+            ui.set_status_attach_name(
+                file.path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            ui.set_status_kind("attach-source-changed".into());
+            temp_files::discard_generated(file.path());
+            return;
+        }
+        // Cancel: nothing reads a generated file any more.
+        if !send {
+            temp_files::discard_generated(file.path());
+        }
     }
-    if let Some(command) = upload_command(path, options, send) {
+    if let Some(command) = upload_command(file, options, send) {
         let _ = tx.send(command);
     }
 }
@@ -5975,12 +6130,12 @@ fn upload_options(ttl_index: i32, shrink: bool) -> UploadOptions {
 /// The command that answers the confirmation: only Send with a pending file
 /// starts an upload. Cancel, or no pending file, starts nothing.
 fn upload_command(
-    path: Option<std::path::PathBuf>,
+    file: Option<reviewed_file::ReviewedFile>,
     options: UploadOptions,
     send: bool,
 ) -> Option<WorkerCommand> {
-    match path {
-        Some(path) if send => Some(WorkerCommand::AttachFile(path, options)),
+    match file {
+        Some(file) if send => Some(WorkerCommand::AttachFile(file, options)),
         _ => None,
     }
 }
@@ -7750,17 +7905,19 @@ fn identity_save_status(failure: Option<Option<u16>>) -> &'static str {
 async fn handle_identity_save(
     state: &WorkerState,
     ui: &slint::Weak<AppWindow>,
+    network: String,
     nick: String,
     ident: String,
     realname: String,
 ) {
-    let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) else {
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
+    // The form carries its own network: a later selection cannot redirect it.
+    if network.is_empty() {
+        return;
+    }
+    let network = &network;
     let submitted_nick = nick.clone();
     let request = cordiale_core::profile::NetworkIdentityRequest {
         nick: non_empty(nick),
@@ -8077,14 +8234,35 @@ fn network_nick(networks: &[Value], network: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Fills the identity editor's nick, and the profile editor, from the
-/// `network` row. Grappa no longer reports ident and realname, so those
-/// stay as typed.
+/// Shows `draft` only while `network` is the selected network and the form
+/// does not show it yet. A queued load of an older selection changes
+/// nothing, and edits in a form that is already shown stay.
+pub(crate) fn show_identity_draft(ui: &AppWindow, network: &str, draft: IdentityDraft) {
+    if ui.get_settings_network() != network || ui.get_identity_network() == network {
+        return;
+    }
+    ui.set_identity_network(network.into());
+    ui.set_identity_nick(draft.nick.into());
+    ui.set_identity_ident(draft.ident.into());
+    ui.set_identity_realname(draft.realname.into());
+}
+
+/// Shows the identity form of `network`: the draft of that network first,
+/// then the nick from the `network` row, and the profile editor. Grappa
+/// does not report ident and realname, so only the draft holds them. A
+/// failed load leaves the draft and never the values of another network.
 async fn load_identity_settings(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     network: &str,
 ) {
+    let session = current_identity_session(state);
+    let draft = state.prefs.identity_drafts.get(&session, network);
+    let shown_network = network.to_string();
+    let shown_draft = draft.clone();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        show_identity_draft(&ui, &shown_network, shown_draft);
+    });
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
@@ -8092,7 +8270,14 @@ async fn load_identity_settings(
         return;
     };
     let (nick, fields, avatar) = identity_view(&networks, network);
-    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_identity_nick(nick.into()));
+    let loaded_network = network.to_string();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        if identity_load_applies(&ui.get_identity_network(), &loaded_network)
+            && identity_server_nick_applies(&draft, &ui.get_identity_nick())
+        {
+            ui.set_identity_nick(nick.into());
+        }
+    });
     show_profile(ui, &fields, avatar);
     state.prefs.profile_baseline = fields;
 }
@@ -11885,10 +12070,10 @@ fn open_in_browser(href: &str) {
 
 /// Opens a folder in the system's file manager, creating it first if it
 /// doesn't exist yet.
-fn open_folder(dir: &std::path::Path) {
+fn open_folder(dir: &std::path::Path) -> bool {
     if let Err(err) = std::fs::create_dir_all(dir) {
         persistence::log_line(&format!("folder not created: {err}"));
-        return;
+        return false;
     }
     let mut command = if cfg!(target_os = "windows") {
         std::process::Command::new("explorer")
@@ -11899,7 +12084,9 @@ fn open_folder(dir: &std::path::Path) {
     };
     if let Err(err) = command.arg(dir).spawn() {
         persistence::log_line(&format!("folder not opened: {err}"));
+        return false;
     }
+    true
 }
 
 /// A clicked link that isn't opened: the viewer says so, as it does for a

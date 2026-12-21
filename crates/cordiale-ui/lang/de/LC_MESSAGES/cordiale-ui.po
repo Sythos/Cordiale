@@ -1221,6 +1221,10 @@ msgid "Couldn't read {}."
 msgstr "{} konnte nicht gelesen werden."
 
 msgctxt "AppWindow"
+msgid "{} changed after the preview. Attach it again."
+msgstr "{} hat sich nach der Vorschau geändert. Hänge es erneut an."
+
+msgctxt "AppWindow"
 msgid "Open a channel or private conversation before attaching a file."
 msgstr "Öffne einen Kanal oder eine private Unterhaltung, bevor du eine Datei anhängst."
 
@@ -3861,12 +3865,28 @@ msgid "Copy the image link"
 msgstr "Bildlink kopieren"
 
 msgctxt "AppWindow"
-msgid "Image saved."
-msgstr "Bild gespeichert."
+msgid "File saved to the Downloads folder."
+msgstr "Datei im Ordner Downloads gespeichert."
 
 msgctxt "AppWindow"
-msgid "Couldn't save the image."
-msgstr "Das Bild konnte nicht gespeichert werden."
+msgid "Couldn't save the file."
+msgstr "Die Datei konnte nicht gespeichert werden."
+
+msgctxt "AppWindow"
+msgid "Couldn't find the Downloads folder."
+msgstr "Der Ordner Downloads wurde nicht gefunden."
+
+msgctxt "AppWindow"
+msgid "Couldn't open the Downloads folder."
+msgstr "Der Ordner Downloads konnte nicht geöffnet werden."
+
+msgctxt "AppWindow"
+msgid "Open download folder"
+msgstr "Download-Ordner öffnen"
+
+msgctxt "AppWindow"
+msgid "Open the folder of the downloaded file"
+msgstr "Den Ordner der heruntergeladenen Datei öffnen"
 
 msgctxt "AppWindow"
 msgid "Image link copied."
