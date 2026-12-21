@@ -5382,7 +5382,7 @@ fn stage_upload_file(
     cap: Option<u64>,
 ) -> Result<UploadFile, &'static str> {
     use std::io::Read;
-    let path = reviewed.path();
+    let path = reviewed.source();
     if !reviewed.is_unchanged() {
         return Err("attach-source-changed");
     }
@@ -5760,7 +5760,7 @@ async fn shrink_and_upload(
         .as_ref()
         .expect("video shrink jobs must have a tracked notice")
         .clone();
-    let path = reviewed.path().to_path_buf();
+    let path = reviewed.source().to_path_buf();
     if !reviewed.is_unchanged() {
         finish_shrink_notice(
             &ui,
@@ -5984,7 +5984,7 @@ fn start_preview(
                     pending
                         .borrow()
                         .as_ref()
-                        .map(reviewed_file::ReviewedFile::path),
+                        .map(reviewed_file::ReviewedFile::source),
                     &path,
                     generation,
                     current,
@@ -6049,7 +6049,7 @@ fn confirm_and_attach(
         ui.set_upload_confirm_preview(slint::Image::default());
         ui.set_upload_confirm_loading(prepare.is_some());
         if let Some(prepare) = prepare {
-            start_preview(ui, path.clone(), generation, prepare);
+            start_preview(ui, reviewed.source().to_path_buf(), generation, prepare);
         }
         let kind = match category {
             Some(UploadCategory::Image) => "image",

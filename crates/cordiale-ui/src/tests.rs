@@ -21097,19 +21097,44 @@ fn reviewed_temp_file(bytes: &[u8]) -> tempfile::TempPath {
 }
 
 #[test]
-fn a_source_that_changed_after_the_preview_is_not_uploaded() {
+fn a_source_that_changed_after_the_preview_uploads_the_reviewed_bytes() {
     let path = reviewed_temp_file(b"the file in the preview");
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
     assert!(reviewed.is_unchanged());
-    // Another file takes the place of the reviewed one.
-    std::fs::write(&path, b"another file with other bytes").unwrap();
+    // Another file with the same size takes the place of the reviewed one.
+    std::fs::write(&path, b"the file in the PREVIEW").unwrap();
+    assert!(reviewed.is_unchanged());
+    let staged = stage_upload_file(&reviewed, None).unwrap();
+    assert_eq!(
+        std::fs::read(&staged.path).unwrap(),
+        b"the file in the preview"
+    );
+}
+
+#[test]
+fn a_snapshot_that_changed_is_not_uploaded() {
+    let path = reviewed_temp_file(b"the file in the preview");
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    assert_ne!(reviewed.source(), reviewed.path());
+    std::fs::write(reviewed.source(), b"another file with other bytes").unwrap();
     assert!(!reviewed.is_unchanged());
     assert!(matches!(
         stage_upload_file(&reviewed, None),
         Err("attach-source-changed")
     ));
-    // The refusal stays: only a new preview reviews the file again.
-    assert!(!reviewed.is_unchanged());
+}
+
+#[test]
+fn the_snapshot_goes_when_the_last_owner_drops_it() {
+    let path = reviewed_temp_file(b"reviewed bytes");
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    let snapshot = reviewed.source().to_path_buf();
+    let other = reviewed.clone();
+    drop(reviewed);
+    assert!(snapshot.exists());
+    drop(other);
+    assert!(!snapshot.exists());
+    assert!(path.exists());
 }
 
 #[test]
@@ -21120,10 +21145,8 @@ fn a_cancelled_review_does_not_touch_another_upload_of_the_same_path() {
     // The second preview is cancelled: its capture is dropped.
     drop(second);
     std::fs::write(&path, b"second and longer").unwrap();
-    assert!(matches!(
-        stage_upload_file(&first, None),
-        Err("attach-source-changed")
-    ));
+    let staged = stage_upload_file(&first, None).unwrap();
+    assert_eq!(std::fs::read(&staged.path).unwrap(), b"first");
 }
 
 #[test]
@@ -21139,28 +21162,28 @@ fn two_uploads_of_one_path_keep_their_own_check() {
     assert!(!copy.exists());
     // The file changes while the second upload waits.
     std::fs::write(&path, b"changed while waiting").unwrap();
-    assert!(matches!(
-        stage_upload_file(&second, None),
-        Err("attach-source-changed")
-    ));
+    let staged = stage_upload_file(&second, None).unwrap();
+    assert_eq!(std::fs::read(&staged.path).unwrap(), b"reviewed bytes");
 }
 
 #[test]
-fn a_change_after_the_capture_is_seen_even_when_the_preview_read_the_file() {
+fn the_preview_reads_the_snapshot_not_the_original() {
     let path = reviewed_temp_file(b"first image bytes");
-    // The capture comes first, then the preview reads the file.
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
-    let _ = image_preview_pixels(&path);
+    let _ = image_preview_pixels(reviewed.source());
     std::fs::write(&path, b"another image with other bytes").unwrap();
-    assert!(!reviewed.is_unchanged());
+    assert_eq!(
+        std::fs::read(reviewed.source()).unwrap(),
+        b"first image bytes"
+    );
 }
 
 #[test]
-fn a_source_that_vanished_is_a_changed_source() {
+fn a_source_that_vanished_still_uploads_the_snapshot() {
     let path = reviewed_temp_file(b"reviewed bytes");
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
     std::fs::remove_file(&path).ok();
-    assert!(!reviewed.is_unchanged());
+    assert!(reviewed.is_unchanged());
     assert!(reviewed_file::ReviewedFile::capture(path.to_path_buf()).is_err());
 }
 
