@@ -2559,6 +2559,8 @@ export component AppWindow inherits Window {
     // `docs/protocol-notes.md` §4quater. `settings-network` picks which
     // known network the Identity/Ignores/Perform/Notify sections act on.
     in-out property <string> settings-network: "";
+    // The network that the identity fields below belong to.
+    in-out property <string> identity-network: "";
     in-out property <string> identity-nick: "";
     in-out property <string> identity-ident: "";
     in-out property <string> identity-realname: "";
@@ -7636,16 +7638,19 @@ export component AppWindow inherits Window {
                         placeholder-text: @tr("Nickname");
                         accessible-label: @tr("Nickname");
                         text <=> identity-nick;
+                        enabled: settings-network != "" && identity-network == settings-network;
                     }
                     LineEdit {
                         placeholder-text: @tr("Ident");
                         accessible-label: @tr("Ident");
                         text <=> identity-ident;
+                        enabled: settings-network != "" && identity-network == settings-network;
                     }
                     LineEdit {
                         placeholder-text: @tr("Real name");
                         accessible-label: @tr("Real name");
                         text <=> identity-realname;
+                        enabled: settings-network != "" && identity-network == settings-network;
                     }
                     CheckBox {
                         text: @tr("Accept DCC files from open private conversations automatically");
@@ -7656,7 +7661,7 @@ export component AppWindow inherits Window {
                     CompactButton {
                         text: "💾  " + @tr("Save");
                         a11y-label: @tr("Save");
-                        enabled: settings-network != "";
+                        enabled: settings-network != "" && identity-network == settings-network;
                         clicked => { identity-save-requested(); }
                     }
                 }
