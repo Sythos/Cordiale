@@ -2458,6 +2458,9 @@ export component AppWindow inherits Window {
     // The same choice for this one upload (videos only); it starts from
     // `pref-shrink-videos` and never changes it.
     in-out property <bool> upload-confirm-shrink: false;
+    // True when the file goes to an encrypted chat. Such a video is always
+    // processed to remove metadata, so the choice above does not apply.
+    in property <bool> upload-confirm-e2e: false;
     callback upload-confirm-accepted();
     callback upload-confirm-cancelled();
     // The centered console mirrors only fresh NOTICE replies from the
@@ -11276,14 +11279,23 @@ export component AppWindow inherits Window {
                         accessible-label: @tr("Keep this file for");
                     }
                 }
-                if upload-confirm-kind == "video" : CheckBox {
+                if upload-confirm-kind == "video" && !upload-confirm-e2e : CheckBox {
                     text: @tr("Shrink videos before sending");
                     checked <=> upload-confirm-shrink;
                     enabled: video-shrink-available;
                 }
-                if upload-confirm-kind == "video" && !video-shrink-available : Text {
+                if upload-confirm-kind == "video" && !upload-confirm-e2e && !video-shrink-available : Text {
                     text: @tr("Not available in this build.");
                     wrap: word-wrap;
+                }
+                if upload-confirm-kind == "video" && upload-confirm-e2e : Text {
+                    text: @tr("Video processing is required in an encrypted chat. It removes the metadata.");
+                    wrap: word-wrap;
+                }
+                if upload-confirm-kind == "video" && upload-confirm-e2e && !video-shrink-available : Text {
+                    text: @tr("Video processing is not available in this build, so this video cannot be sent.");
+                    wrap: word-wrap;
+                    color: #c0392b;
                 }
                 HorizontalLayout {
                     spacing: 8px;
@@ -11296,6 +11308,7 @@ export component AppWindow inherits Window {
                     Button {
                         text: @tr("Send");
                         primary: true;
+                        enabled: !(upload-confirm-kind == "video" && upload-confirm-e2e && !video-shrink-available);
                         clicked => { upload-confirm-accepted(); }
                     }
                 }
