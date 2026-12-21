@@ -20893,6 +20893,116 @@ fn invite_joined_channel_keeps_the_sidebar_spelling() {
     assert_eq!(invite_joined_channel(&state, &other), None);
 }
 
+fn identity_draft(nick: &str, ident: &str, realname: &str) -> IdentityDraft {
+    IdentityDraft {
+        nick: nick.to_string(),
+        ident: ident.to_string(),
+        realname: realname.to_string(),
+    }
+}
+
+#[test]
+fn each_network_keeps_its_own_identity_draft() {
+    let mut drafts = IdentityDrafts::default();
+    drafts.store("s1", "alpha", identity_draft("", "ida", "Real A"), None);
+    drafts.store("s1", "beta", identity_draft("", "idb", ""), None);
+    assert_eq!(
+        drafts.get("s1", "alpha"),
+        identity_draft("", "ida", "Real A")
+    );
+    assert_eq!(drafts.get("s1", "beta"), identity_draft("", "idb", ""));
+    // A network without a draft and another account get an empty form.
+    assert_eq!(drafts.get("s1", "gamma"), IdentityDraft::default());
+    assert_eq!(drafts.get("s2", "alpha"), IdentityDraft::default());
+}
+
+#[test]
+fn an_identity_draft_keeps_only_an_edited_nick() {
+    let mut drafts = IdentityDrafts::default();
+    drafts.store(
+        "s1",
+        "alpha",
+        identity_draft("same", "i", "r"),
+        Some("same"),
+    );
+    assert_eq!(drafts.get("s1", "alpha").nick, "");
+    drafts.store("s1", "alpha", identity_draft("new", "i", "r"), Some("same"));
+    assert_eq!(drafts.get("s1", "alpha").nick, "new");
+    // A form without a network is not kept.
+    drafts.store("s1", "", identity_draft("x", "y", "z"), None);
+    assert_eq!(drafts.get("s1", ""), IdentityDraft::default());
+}
+
+#[test]
+fn a_failed_identity_load_shows_the_draft_of_its_network_only() {
+    let mut drafts = IdentityDrafts::default();
+    drafts.store("s1", "alpha", identity_draft("", "ida", "Real A"), None);
+    // The user leaves alpha for beta and the load of beta fails: the form
+    // shows the draft of beta, which is empty, and never the values of alpha.
+    let shown = drafts.get("s1", "beta");
+    assert_eq!(shown, IdentityDraft::default());
+    // The server nick still fills an empty form.
+    assert!(identity_server_nick_applies(&shown, ""));
+}
+
+#[test]
+fn a_delayed_identity_response_does_not_change_another_network() {
+    // The form shows beta now: a response for alpha is dropped.
+    assert!(!identity_load_applies("beta", "alpha"));
+    assert!(identity_load_applies("beta", "beta"));
+    assert!(!identity_load_applies("", ""));
+    // A nick from the draft or typed by the user stays.
+    assert!(!identity_server_nick_applies(
+        &identity_draft("mine", "", ""),
+        ""
+    ));
+    assert!(!identity_server_nick_applies(
+        &IdentityDraft::default(),
+        "typed"
+    ));
+}
+
+#[test]
+fn a_queued_identity_draft_of_an_old_selection_is_not_shown() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_identity_network("alpha".into());
+    ui.set_identity_ident("ida".into());
+    // The user selected beta and then gamma while the worker was busy.
+    ui.set_settings_network("gamma".into());
+    show_identity_draft(&ui, "beta", identity_draft("nb", "idb", "rb"));
+    assert_eq!(ui.get_identity_network(), "alpha");
+    assert_eq!(ui.get_identity_ident(), "ida");
+    show_identity_draft(&ui, "gamma", identity_draft("ng", "idg", "rg"));
+    assert_eq!(ui.get_identity_network(), "gamma");
+    assert_eq!(ui.get_identity_nick(), "ng");
+    assert_eq!(ui.get_identity_ident(), "idg");
+    assert_eq!(ui.get_identity_realname(), "rg");
+}
+
+#[test]
+fn an_identity_draft_does_not_erase_edits_in_the_shown_form() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_settings_network("beta".into());
+    ui.set_identity_network("beta".into());
+    ui.set_identity_ident("typed".into());
+    show_identity_draft(&ui, "beta", identity_draft("old", "old", "old"));
+    assert_eq!(ui.get_identity_ident(), "typed");
+}
+
+#[test]
+fn a_failed_load_shows_an_empty_form_for_the_selected_network() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_identity_network("alpha".into());
+    ui.set_identity_ident("ida".into());
+    ui.set_settings_network("beta".into());
+    show_identity_draft(&ui, "beta", IdentityDraft::default());
+    assert_eq!(ui.get_identity_network(), "beta");
+    assert_eq!(ui.get_identity_ident(), "");
+}
+
 #[test]
 fn a_display_pref_change_keeps_only_the_changed_field() {
     let all = DisplayPrefs {
