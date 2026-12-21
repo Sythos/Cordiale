@@ -5444,7 +5444,7 @@ fn stage_upload_file(
     cap: Option<u64>,
 ) -> Result<UploadFile, &'static str> {
     use std::io::Read;
-    let path = reviewed.path();
+    let path = reviewed.source();
     if !reviewed.is_unchanged() {
         return Err("attach-source-changed");
     }
@@ -5822,7 +5822,7 @@ async fn shrink_and_upload(
         .as_ref()
         .expect("video shrink jobs must have a tracked notice")
         .clone();
-    let path = reviewed.path().to_path_buf();
+    let path = reviewed.source().to_path_buf();
     if !reviewed.is_unchanged() {
         finish_shrink_notice(
             &ui,
@@ -5889,7 +5889,10 @@ async fn shrink_and_upload(
         report_shrink_error(&ui, &shrink_notice, &original_name, &error);
         return;
     }
-    let (filename, mime) = (video.filename.clone(), video.mime);
+    let (filename, mime) = (
+        video_processing::shrunk_filename(&original_name),
+        video.mime,
+    );
     finish_shrink_notice(&ui, &shrink_notice, None);
     let job = UploadJob {
         filename,
@@ -6046,7 +6049,7 @@ fn start_preview(
                     pending
                         .borrow()
                         .as_ref()
-                        .map(reviewed_file::ReviewedFile::path),
+                        .map(reviewed_file::ReviewedFile::source),
                     &path,
                     generation,
                     current,
@@ -6079,40 +6082,23 @@ fn confirm_and_attach(
     path: std::path::PathBuf,
 ) {
     if ui.get_pref_upload_confirm() {
-        // Capture the file before anything reads it: the preview and the
-        // upload must describe the same version.
-        let reviewed = match reviewed_file::ReviewedFile::capture(path.clone()) {
-            Ok(reviewed) => reviewed,
-            Err(err) => {
-                persistence::log_line(&format!("attachment read failed: {err}"));
-                ui.set_status_attach_name(
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                        .into(),
-                );
-                ui.set_status_kind("attach-read-failed".into());
-                return;
-            }
-        };
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let category = mime_for_filename(&name).map(|(_, category)| category);
-        let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
         let generation = next_preview_generation();
-        let prepare: Option<PreparePreview> = match category {
-            Some(UploadCategory::Image) => Some(image_preview_pixels),
-            Some(UploadCategory::Video) => Some(video_preview_pixels),
-            _ => None,
-        };
+        // A new file replaces the one still waiting: remove that one.
+        let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+        if let Some(replaced) = replaced {
+            temp_files::discard_generated(replaced.path());
+        }
+        // The popup opens at once. Send stays off until the private copy of
+        // the file is ready, so the UI thread never waits for a large file.
         ui.set_upload_confirm_has_preview(false);
         ui.set_upload_confirm_preview(slint::Image::default());
-        ui.set_upload_confirm_loading(prepare.is_some());
-        if let Some(prepare) = prepare {
-            start_preview(ui, path.clone(), generation, prepare);
-        }
+        ui.set_upload_confirm_loading(true);
+        ui.set_upload_confirm_ready(false);
         let kind = match category {
             Some(UploadCategory::Image) => "image",
             Some(UploadCategory::Video) => "video",
@@ -6122,17 +6108,22 @@ fn confirm_and_attach(
         };
         ui.set_upload_confirm_kind(kind.into());
         ui.set_upload_confirm_name(name.into());
-        ui.set_upload_confirm_size(format_file_size(size).into());
+        ui.set_upload_confirm_size("…".into());
         ui.set_upload_confirm_ttl_index(ui.get_pref_upload_ttl_index());
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
         // The locked flag keeps its value after the user leaves a query.
         ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
-        // A new file replaces the one still waiting: remove that one.
-        let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(reviewed));
-        if let Some(replaced) = replaced {
-            temp_files::discard_generated(replaced.path());
-        }
         ui.set_upload_confirm_open(true);
+        // Capture the file before anything reads it: the preview and the
+        // upload must describe the same version.
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let captured = reviewed_file::ReviewedFile::capture(path.clone());
+            let _ = slint::invoke_from_event_loop(move || match weak.upgrade() {
+                Some(ui) => finish_capture(&ui, path, generation, captured),
+                None => temp_files::discard_generated(&path),
+            });
+        });
         return;
     }
     let options = upload_options(ui.get_pref_upload_ttl_index(), ui.get_pref_shrink_videos());
@@ -6140,9 +6131,65 @@ fn confirm_and_attach(
     let _ = tx.send(WorkerCommand::AttachFile(file, options));
 }
 
+/// Takes the private copy of the file for the open confirmation (made on a
+/// background thread) and lets the user send it. A copy of an older
+/// confirmation, or of one that is closed, is dropped. Run it on the UI
+/// thread.
+fn finish_capture(
+    ui: &AppWindow,
+    path: std::path::PathBuf,
+    generation: u64,
+    captured: std::io::Result<reviewed_file::ReviewedFile>,
+) {
+    if generation != PREVIEW_GENERATION.with(std::cell::Cell::get) {
+        temp_files::discard_generated(&path);
+        return;
+    }
+    let reviewed = match captured {
+        Ok(reviewed) => reviewed,
+        Err(err) => {
+            persistence::log_line(&format!("attachment read failed: {err}"));
+            next_preview_generation();
+            ui.set_upload_confirm_open(false);
+            ui.set_upload_confirm_loading(false);
+            ui.set_upload_confirm_ready(false);
+            ui.set_status_attach_name(
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            ui.set_status_kind("attach-read-failed".into());
+            temp_files::discard_generated(&path);
+            return;
+        }
+    };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let category = mime_for_filename(&name).map(|(_, category)| category);
+    let size = std::fs::metadata(reviewed.source()).map_or(0, |meta| meta.len());
+    let prepare: Option<PreparePreview> = match category {
+        Some(UploadCategory::Image) => Some(image_preview_pixels),
+        Some(UploadCategory::Video) => Some(video_preview_pixels),
+        _ => None,
+    };
+    let source = reviewed.source().to_path_buf();
+    // The preview checks the pending file, so store it first.
+    PENDING_UPLOAD.with(|pending| *pending.borrow_mut() = Some(reviewed));
+    ui.set_upload_confirm_size(format_file_size(size).into());
+    ui.set_upload_confirm_loading(prepare.is_some());
+    ui.set_upload_confirm_ready(true);
+    if let Some(prepare) = prepare {
+        start_preview(ui, source, generation, prepare);
+    }
+}
+
 /// Forgets the file that waits for the confirmation and removes it when the
-/// app generated it. The popup state is reset with the screen.
+/// app generated it. A copy that is still running is dropped when it ends.
 fn discard_pending_upload() {
+    next_preview_generation();
     let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
     if let Some(file) = file {
         temp_files::discard_generated(file.path());
@@ -6152,13 +6199,15 @@ fn discard_pending_upload() {
 /// Closes the upload popup: with `send`, the pending file goes to the worker
 /// with the lifetime picked there; otherwise nothing is uploaded or posted.
 fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerCommand>, send: bool) {
+    // Send waits for the private copy: the popup stays open until it is ready.
     // The Enter key also confirms: keep the popup open when it cannot send.
     if send
-        && upload_confirm_blocked(
-            &ui.get_upload_confirm_kind(),
-            ui.get_upload_confirm_e2e(),
-            ui.get_video_shrink_available(),
-        )
+        && (PENDING_UPLOAD.with(|pending| pending.borrow().is_none())
+            || upload_confirm_blocked(
+                &ui.get_upload_confirm_kind(),
+                ui.get_upload_confirm_e2e(),
+                ui.get_video_shrink_available(),
+            ))
     {
         return;
     }
@@ -6169,6 +6218,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
     next_preview_generation();
     ui.set_upload_confirm_open(false);
     ui.set_upload_confirm_loading(false);
+    ui.set_upload_confirm_ready(false);
     ui.set_upload_confirm_preview(slint::Image::default());
     let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
     if let Some(file) = &file {

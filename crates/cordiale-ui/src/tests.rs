@@ -150,7 +150,7 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
     let ui = AppWindow::new().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     ui.set_pref_upload_confirm(true);
-    // The popup opens only for a file that it can read.
+    // Send needs a private copy of the file, so the file must exist.
     let dir = tempfile::tempdir().expect("test folder");
     let path = dir.path().join("clip.mp4");
     std::fs::write(&path, [0u8; 64]).expect("write");
@@ -165,6 +165,12 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
             let encrypted = query && locked;
             assert!(ui.get_upload_confirm_open());
             assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
+            assert!(!ui.get_upload_confirm_ready());
+            // No event loop runs here: hand over the private copy directly.
+            let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+            let captured = reviewed_file::ReviewedFile::capture(path.clone());
+            finish_capture(&ui, path.clone(), generation, captured);
+            assert!(ui.get_upload_confirm_ready());
             finish_upload_confirm(&ui, &tx, true);
             if encrypted && !encoder {
                 assert!(ui.get_upload_confirm_open());
@@ -21334,19 +21340,44 @@ fn reviewed_temp_file(bytes: &[u8]) -> tempfile::TempPath {
 }
 
 #[test]
-fn a_source_that_changed_after_the_preview_is_not_uploaded() {
+fn a_source_that_changed_after_the_preview_uploads_the_reviewed_bytes() {
     let path = reviewed_temp_file(b"the file in the preview");
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
     assert!(reviewed.is_unchanged());
-    // Another file takes the place of the reviewed one.
-    std::fs::write(&path, b"another file with other bytes").unwrap();
+    // Another file with the same size takes the place of the reviewed one.
+    std::fs::write(&path, b"the file in the PREVIEW").unwrap();
+    assert!(reviewed.is_unchanged());
+    let staged = stage_upload_file(&reviewed, None).unwrap();
+    assert_eq!(
+        std::fs::read(&staged.path).unwrap(),
+        b"the file in the preview"
+    );
+}
+
+#[test]
+fn a_snapshot_that_changed_is_not_uploaded() {
+    let path = reviewed_temp_file(b"the file in the preview");
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    assert_ne!(reviewed.source(), reviewed.path());
+    std::fs::write(reviewed.source(), b"another file with other bytes").unwrap();
     assert!(!reviewed.is_unchanged());
     assert!(matches!(
         stage_upload_file(&reviewed, None),
         Err("attach-source-changed")
     ));
-    // The refusal stays: only a new preview reviews the file again.
-    assert!(!reviewed.is_unchanged());
+}
+
+#[test]
+fn the_snapshot_goes_when_the_last_owner_drops_it() {
+    let path = reviewed_temp_file(b"reviewed bytes");
+    let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
+    let snapshot = reviewed.source().to_path_buf();
+    let other = reviewed.clone();
+    drop(reviewed);
+    assert!(snapshot.exists());
+    drop(other);
+    assert!(!snapshot.exists());
+    assert!(path.exists());
 }
 
 #[test]
@@ -21357,10 +21388,8 @@ fn a_cancelled_review_does_not_touch_another_upload_of_the_same_path() {
     // The second preview is cancelled: its capture is dropped.
     drop(second);
     std::fs::write(&path, b"second and longer").unwrap();
-    assert!(matches!(
-        stage_upload_file(&first, None),
-        Err("attach-source-changed")
-    ));
+    let staged = stage_upload_file(&first, None).unwrap();
+    assert_eq!(std::fs::read(&staged.path).unwrap(), b"first");
 }
 
 #[test]
@@ -21376,28 +21405,28 @@ fn two_uploads_of_one_path_keep_their_own_check() {
     assert!(!copy.exists());
     // The file changes while the second upload waits.
     std::fs::write(&path, b"changed while waiting").unwrap();
-    assert!(matches!(
-        stage_upload_file(&second, None),
-        Err("attach-source-changed")
-    ));
+    let staged = stage_upload_file(&second, None).unwrap();
+    assert_eq!(std::fs::read(&staged.path).unwrap(), b"reviewed bytes");
 }
 
 #[test]
-fn a_change_after_the_capture_is_seen_even_when_the_preview_read_the_file() {
+fn the_preview_reads_the_snapshot_not_the_original() {
     let path = reviewed_temp_file(b"first image bytes");
-    // The capture comes first, then the preview reads the file.
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
-    let _ = image_preview_pixels(&path);
+    let _ = image_preview_pixels(reviewed.source());
     std::fs::write(&path, b"another image with other bytes").unwrap();
-    assert!(!reviewed.is_unchanged());
+    assert_eq!(
+        std::fs::read(reviewed.source()).unwrap(),
+        b"first image bytes"
+    );
 }
 
 #[test]
-fn a_source_that_vanished_is_a_changed_source() {
+fn a_source_that_vanished_still_uploads_the_snapshot() {
     let path = reviewed_temp_file(b"reviewed bytes");
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
     std::fs::remove_file(&path).ok();
-    assert!(!reviewed.is_unchanged());
+    assert!(reviewed.is_unchanged());
     assert!(reviewed_file::ReviewedFile::capture(path.to_path_buf()).is_err());
 }
 
@@ -21408,4 +21437,91 @@ fn a_file_without_a_preview_is_never_refused_for_a_change() {
     std::fs::write(&path, b"second and longer").unwrap();
     assert!(file.is_unchanged());
     assert!(stage_upload_file(&file, None).is_ok());
+}
+
+/// A window with an open confirmation that waits for its private copy.
+fn window_waiting_for_a_copy() -> (
+    AppWindow,
+    tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+    u64,
+) {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let generation = next_preview_generation();
+    ui.set_upload_confirm_open(true);
+    ui.set_upload_confirm_loading(true);
+    ui.set_upload_confirm_ready(false);
+    (ui, tx, rx, generation)
+}
+
+#[test]
+fn a_finished_copy_of_the_open_confirmation_can_be_sent() {
+    let (ui, tx, mut rx, generation) = window_waiting_for_a_copy();
+    let path = reviewed_temp_file(b"notes");
+    let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
+    finish_capture(&ui, path.to_path_buf(), generation, captured);
+    assert!(ui.get_upload_confirm_ready());
+    assert!(!ui.get_upload_confirm_loading());
+    assert_eq!(
+        ui.get_upload_confirm_size().to_string(),
+        format_file_size(5).to_string()
+    );
+    finish_upload_confirm(&ui, &tx, true);
+    assert!(!ui.get_upload_confirm_open());
+    assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
+}
+
+#[test]
+fn send_before_the_copy_ends_does_nothing() {
+    let (ui, tx, mut rx, _generation) = window_waiting_for_a_copy();
+    finish_upload_confirm(&ui, &tx, true);
+    assert!(ui.get_upload_confirm_open());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_copy_that_ends_after_cancel_is_dropped() {
+    let (ui, tx, mut rx, generation) = window_waiting_for_a_copy();
+    finish_upload_confirm(&ui, &tx, false);
+    let path = reviewed_temp_file(b"notes");
+    let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
+    finish_capture(&ui, path.to_path_buf(), generation, captured);
+    assert!(!ui.get_upload_confirm_open());
+    assert!(!ui.get_upload_confirm_ready());
+    assert!(PENDING_UPLOAD.with(|pending| pending.borrow().is_none()));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_copy_that_ends_after_a_discard_is_dropped() {
+    let (ui, _tx, _rx, generation) = window_waiting_for_a_copy();
+    discard_pending_upload();
+    let path = reviewed_temp_file(b"notes");
+    let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
+    finish_capture(&ui, path.to_path_buf(), generation, captured);
+    assert!(!ui.get_upload_confirm_ready());
+    assert!(PENDING_UPLOAD.with(|pending| pending.borrow().is_none()));
+}
+
+#[test]
+fn a_failed_copy_closes_the_popup_and_reports_the_failure() {
+    let (ui, _tx, _rx, generation) = window_waiting_for_a_copy();
+    let missing = std::path::PathBuf::from("cordiale-test-missing-file.txt");
+    let captured = reviewed_file::ReviewedFile::capture(missing.clone());
+    assert!(captured.is_err());
+    finish_capture(&ui, missing, generation, captured);
+    assert!(!ui.get_upload_confirm_open());
+    assert_eq!(ui.get_status_kind(), "attach-read-failed");
+}
+
+#[test]
+fn the_lifetime_picked_during_the_copy_stays() {
+    let (ui, _tx, _rx, generation) = window_waiting_for_a_copy();
+    ui.set_upload_confirm_ttl_index(2);
+    let path = reviewed_temp_file(b"notes");
+    let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
+    finish_capture(&ui, path.to_path_buf(), generation, captured);
+    assert_eq!(ui.get_upload_confirm_ttl_index(), 2);
 }

@@ -77,11 +77,13 @@ fn prepare(
     cancel: &std::sync::atomic::AtomicBool,
     progress: &dyn Fn(u8),
 ) -> Result<Prepared, &'static str> {
-    let path = reviewed.path();
-    let name = path
+    let name = reviewed
+        .path()
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Read the private snapshot, not the picked file.
+    let path = reviewed.source();
     let read_failed = |err: std::io::Error| {
         persistence::log_line(&format!("encrypted attachment read failed: {err}"));
         "attach-read-failed"
@@ -105,7 +107,8 @@ fn prepare(
             return Err("attach-source-changed");
         }
         let bytes = std::fs::read(&video.path).map_err(read_failed)?;
-        return clean_and_seal(&video.filename, video.mime, category, bytes, cap);
+        let shrunk_name = video_processing::shrunk_filename(&name);
+        return clean_and_seal(&shrunk_name, video.mime, category, bytes, cap);
     }
     let len = std::fs::metadata(path).map_err(read_failed)?.len();
     if cap.is_some_and(|cap| len > cap) {
@@ -807,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn a_document_that_changed_after_the_preview_is_not_sealed() {
+    fn a_document_that_changed_after_the_preview_seals_the_reviewed_bytes() {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("a.pdf");
         std::fs::write(&path, b"%PDF-1.7 reviewed").expect("write");
@@ -824,15 +827,17 @@ mod tests {
         .expect("unchanged file");
         assert_eq!(prepared.sealed.plain_len, 17);
         std::fs::write(&path, b"%PDF-1.7 another file").expect("replace");
-        let refused = prepare(
+        // The snapshot keeps the bytes of the preview.
+        let sealed = prepare(
             &reviewed,
             "application/pdf",
             UploadCategory::Document,
             None,
             &cancel,
             &|_| {},
-        );
-        assert_eq!(refused.err(), Some("attach-source-changed"));
+        )
+        .expect("snapshot");
+        assert_eq!(sealed.sealed.plain_len, 17);
     }
 
     #[test]
