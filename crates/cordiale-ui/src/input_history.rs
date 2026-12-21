@@ -37,6 +37,23 @@ pub(crate) struct InputHistory {
     store: Option<InputHistoryStore>,
 }
 
+/// The saved lists of every account in `store`.
+fn load_channels(store: &InputHistoryStore) -> HashMap<FullKey, ChannelHistory> {
+    store
+        .load()
+        .into_iter()
+        .map(|list| {
+            (
+                (list.account, list.network, list.channel),
+                ChannelHistory {
+                    entries: list.entries,
+                    ..ChannelHistory::default()
+                },
+            )
+        })
+        .collect()
+}
+
 impl InputHistory {
     /// A history that loads its lists from the data folder and saves every
     /// change there.
@@ -50,22 +67,9 @@ impl InputHistory {
     /// A history that loads its lists from `store` and saves every change
     /// there.
     pub(crate) fn with_store(store: InputHistoryStore) -> Self {
-        let channels = store
-            .load()
-            .into_iter()
-            .map(|list| {
-                (
-                    (list.account, list.network, list.channel),
-                    ChannelHistory {
-                        entries: list.entries,
-                        ..ChannelHistory::default()
-                    },
-                )
-            })
-            .collect();
         Self {
             account: String::new(),
-            channels,
+            channels: load_channels(&store),
             store: Some(store),
         }
     }
@@ -82,10 +86,12 @@ impl InputHistory {
         }
     }
 
-    /// Drops every entry, cursor and saved draft from memory. The saved
-    /// file stays as it is.
+    /// Ends the session of the account: drops every cursor, unsent draft and
+    /// unsaved entry. The saved lists load again, so the next account finds
+    /// its own entries. The saved file stays as it is.
     pub(crate) fn clear(&mut self) {
-        self.channels.clear();
+        self.account.clear();
+        self.channels = self.store.as_ref().map(load_channels).unwrap_or_default();
     }
 
     /// Removes the lists of `account` from memory and from the device.

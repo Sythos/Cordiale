@@ -57,7 +57,8 @@ const TARGET_COMMANDS: &[&str] = &["msg", "query", "notice", "squery", "m", "pri
 const RAW_COMMANDS: &[&str] = &["quote", "raw"];
 
 /// True when `text` is a command that can carry a password or another
-/// secret. Such an entry never goes to the history file. Plain text is never
+/// secret. A pairing link, a pairing code and a channel key are secrets too.
+/// Such an entry never goes to the history file. Plain text is never
 /// a secret here: only a line that starts with a slash can be a command.
 pub fn contains_secret(text: &str) -> bool {
     let Some(command) = text.trim().strip_prefix('/') else {
@@ -88,7 +89,13 @@ pub fn contains_secret(text: &str) -> bool {
             .is_some_and(|target| SERVICE_NAMES.contains(&target.as_str()));
         return to_service && rest.iter().skip(1).any(is_secret_word);
     }
-    false
+    match first.as_str() {
+        // `/e2e join <link>` and `/e2e code <nn>` pair a device.
+        "e2e" => matches!(rest, [step, _, ..] if step == "join" || step == "code"),
+        // The second argument is the channel key.
+        "join" | "j" => rest.len() > 1,
+        _ => false,
+    }
 }
 
 /// The saved entries of one list, oldest first.
@@ -357,6 +364,11 @@ mod tests {
             "/quote pass pw",
             "/nickserv ghost nick pw",
             "  /pass pw",
+            "/e2e join abc.def",
+            "/E2E Join abc.def",
+            "/e2e code 42",
+            "/join #rust key",
+            "/j #rust key",
         ] {
             assert!(contains_secret(text), "{text}");
         }
@@ -365,6 +377,9 @@ mod tests {
             "/msg alice identify yourself",
             "/msg NickServ help",
             "/join #rust",
+            "/e2e pair",
+            "/e2e join",
+            "/e2e devices",
             "//identify",
             "/",
             "",

@@ -324,7 +324,7 @@ fn services_history_is_saved_for_each_account_network_and_service() {
     ] {
         let mut other = ServiceCommandHistory::default();
         other.open_with(store(), account, network, service);
-        assert_eq!(other.older(""), None, "{account} {network} {service}");
+        assert_eq!(other.older(""), None, "{network} {service}");
     }
 }
 
@@ -18934,6 +18934,9 @@ fn input_history_does_not_save_secret_commands() {
     history.record(&key, "/msg NickServ identify swordfish");
     history.record(&key, "/ns register swordfish mail@example.org");
     history.record(&key, "/oper admin swordfish");
+    history.record(&key, "/e2e join swordfish");
+    history.record(&key, "/e2e code swordfish");
+    history.record(&key, "/join #rust swordfish");
     history.record(&key, "hello");
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
@@ -18962,6 +18965,33 @@ fn sign_out_removes_the_saved_history_of_the_account_only() {
     assert_eq!(other.navigate(&key, true, "").as_deref(), Some("theirs"));
     other.sign_out("account-b");
     assert!(!path.exists());
+}
+
+#[test]
+fn sign_out_keeps_the_history_of_the_next_account_in_the_same_run() {
+    let path = history_store_path("next-account");
+    let key = history_key("libera", "#rust");
+    let mut setup = persistent_history(&path, "account-a");
+    setup.record(&key, "mine");
+    setup.bind_account("account-b");
+    setup.record(&key, "one");
+    setup.record(&key, "two");
+    drop(setup);
+
+    // The same steps as the sign-out handler, then the next sign-in.
+    let mut history = persistent_history(&path, "account-a");
+    history.sign_out("account-a");
+    history.clear();
+    history.bind_account("account-b");
+    assert_eq!(history.navigate(&key, true, "").as_deref(), Some("two"));
+    history.record(&key, "three");
+
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
+    assert_eq!(
+        store.entries("account-b", "libera", "#rust"),
+        ["one", "two", "three"]
+    );
+    assert!(store.entries("account-a", "libera", "#rust").is_empty());
 }
 
 #[test]
