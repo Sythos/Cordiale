@@ -600,6 +600,10 @@ pub(crate) fn register_navigation_callbacks(
         if let Some(ui) = weak_for_disconnect.upgrade() {
             clear_share_link(&ui);
             reset_identity_view(&ui, "");
+            // A copy that is still running must not open the popup later.
+            ui.set_upload_confirm_open(false);
+            ui.set_upload_confirm_loading(false);
+            ui.set_upload_confirm_ready(false);
             ui.set_screen("connect".into());
             ui.set_connection_destination("".into());
             ui.set_status_kind("".into());

@@ -21195,3 +21195,90 @@ fn a_file_without_a_preview_is_never_refused_for_a_change() {
     assert!(file.is_unchanged());
     assert!(stage_upload_file(&file, None).is_ok());
 }
+
+/// A window with an open confirmation that waits for its private copy.
+fn window_waiting_for_a_copy() -> (
+    AppWindow,
+    tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+    u64,
+) {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let generation = next_preview_generation();
+    ui.set_upload_confirm_open(true);
+    ui.set_upload_confirm_loading(true);
+    ui.set_upload_confirm_ready(false);
+    (ui, tx, rx, generation)
+}
+
+#[test]
+fn a_finished_copy_of_the_open_confirmation_can_be_sent() {
+    let (ui, tx, mut rx, generation) = window_waiting_for_a_copy();
+    let path = reviewed_temp_file(b"notes");
+    let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
+    finish_capture(&ui, path.to_path_buf(), generation, captured);
+    assert!(ui.get_upload_confirm_ready());
+    assert!(!ui.get_upload_confirm_loading());
+    assert_eq!(
+        ui.get_upload_confirm_size().to_string(),
+        format_file_size(5).to_string()
+    );
+    finish_upload_confirm(&ui, &tx, true);
+    assert!(!ui.get_upload_confirm_open());
+    assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
+}
+
+#[test]
+fn send_before_the_copy_ends_does_nothing() {
+    let (ui, tx, mut rx, _generation) = window_waiting_for_a_copy();
+    finish_upload_confirm(&ui, &tx, true);
+    assert!(ui.get_upload_confirm_open());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_copy_that_ends_after_cancel_is_dropped() {
+    let (ui, tx, mut rx, generation) = window_waiting_for_a_copy();
+    finish_upload_confirm(&ui, &tx, false);
+    let path = reviewed_temp_file(b"notes");
+    let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
+    finish_capture(&ui, path.to_path_buf(), generation, captured);
+    assert!(!ui.get_upload_confirm_open());
+    assert!(!ui.get_upload_confirm_ready());
+    assert!(PENDING_UPLOAD.with(|pending| pending.borrow().is_none()));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_copy_that_ends_after_a_discard_is_dropped() {
+    let (ui, _tx, _rx, generation) = window_waiting_for_a_copy();
+    discard_pending_upload();
+    let path = reviewed_temp_file(b"notes");
+    let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
+    finish_capture(&ui, path.to_path_buf(), generation, captured);
+    assert!(!ui.get_upload_confirm_ready());
+    assert!(PENDING_UPLOAD.with(|pending| pending.borrow().is_none()));
+}
+
+#[test]
+fn a_failed_copy_closes_the_popup_and_reports_the_failure() {
+    let (ui, _tx, _rx, generation) = window_waiting_for_a_copy();
+    let missing = std::path::PathBuf::from("cordiale-test-missing-file.txt");
+    let captured = reviewed_file::ReviewedFile::capture(missing.clone());
+    assert!(captured.is_err());
+    finish_capture(&ui, missing, generation, captured);
+    assert!(!ui.get_upload_confirm_open());
+    assert_eq!(ui.get_status_kind(), "attach-read-failed");
+}
+
+#[test]
+fn the_lifetime_picked_during_the_copy_stays() {
+    let (ui, _tx, _rx, generation) = window_waiting_for_a_copy();
+    ui.set_upload_confirm_ttl_index(2);
+    let path = reviewed_temp_file(b"notes");
+    let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
+    finish_capture(&ui, path.to_path_buf(), generation, captured);
+    assert_eq!(ui.get_upload_confirm_ttl_index(), 2);
+}

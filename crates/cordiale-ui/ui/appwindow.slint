@@ -2453,6 +2453,8 @@ export component AppWindow inherits Window {
     in property <bool> upload-confirm-has-preview: false;
     // A video frame is being prepared in the background.
     in property <bool> upload-confirm-loading: false;
+    // False while the private copy of the file is made: Send waits for it.
+    in property <bool> upload-confirm-ready: false;
     in property <image> upload-confirm-preview;
     in-out property <int> upload-confirm-ttl-index: 0;
     // The same choice for this one upload (videos only); it starts from
@@ -11198,7 +11200,9 @@ export component AppWindow inherits Window {
                         return accept;
                     }
                     if event.text == Key.Return {
-                        upload-confirm-accepted();
+                        if upload-confirm-ready {
+                            upload-confirm-accepted();
+                        }
                         return accept;
                     }
                     return reject;
@@ -11296,6 +11300,7 @@ export component AppWindow inherits Window {
                     Button {
                         text: @tr("Send");
                         primary: true;
+                        enabled: upload-confirm-ready;
                         clicked => { upload-confirm-accepted(); }
                     }
                 }
