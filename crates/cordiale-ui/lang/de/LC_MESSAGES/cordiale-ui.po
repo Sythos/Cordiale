@@ -1221,6 +1221,10 @@ msgid "Couldn't read {}."
 msgstr "{} konnte nicht gelesen werden."
 
 msgctxt "AppWindow"
+msgid "{} changed after the preview. Attach it again."
+msgstr "{} hat sich nach der Vorschau geändert. Hänge es erneut an."
+
+msgctxt "AppWindow"
 msgid "Open a channel or private conversation before attaching a file."
 msgstr "Öffne einen Kanal oder eine private Unterhaltung, bevor du eine Datei anhängst."
 
