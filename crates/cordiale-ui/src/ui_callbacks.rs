@@ -595,6 +595,12 @@ pub(crate) fn register_navigation_callbacks(
         // logout: remove it.
         discard_pending_upload();
         // The history and the command usage belong to the signed-in account.
+        // The saved history of the account goes away with the sign-out.
+        if let Some(ui) = weak_for_disconnect.upgrade() {
+            let account = ui.get_admin_e2e_session().to_string();
+            history_for_disconnect.borrow_mut().sign_out(&account);
+            crate::forget_service_history(&account);
+        }
         history_for_disconnect.borrow_mut().clear();
         usage_for_disconnect.borrow_mut().clear();
         if let Some(ui) = weak_for_disconnect.upgrade() {
@@ -1320,7 +1326,9 @@ pub(crate) fn register_composer_callbacks(
         if let Some(ui) = weak_for_send.upgrade() {
             ui.set_command_picker_open(false);
             if let Some(key) = input_history_key(&ui) {
-                history_for_send.borrow_mut().record(&key, &body);
+                let mut history = history_for_send.borrow_mut();
+                history.bind_account(ui.get_admin_e2e_session().as_str());
+                history.record(&key, &body);
             }
         }
         let _ = tx_for_send.send(WorkerCommand::SendMessage { body });
@@ -1342,9 +1350,11 @@ pub(crate) fn register_composer_callbacks(
         let Some(key) = input_history_key(&ui) else {
             return text;
         };
-        let recalled = input_history
-            .borrow_mut()
-            .navigate(&key, older, text.as_str());
+        let recalled = {
+            let mut history = input_history.borrow_mut();
+            history.bind_account(ui.get_admin_e2e_session().as_str());
+            history.navigate(&key, older, text.as_str())
+        };
         match recalled {
             Some(new_text) => {
                 // Setting `compose-text` from Rust does not fire `edited`,

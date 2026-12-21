@@ -1,0 +1,375 @@
+// MIT License
+//
+// Copyright (c) 2026 Sythos (https://www.sythos.net/)
+
+//! Local storage for the input history of the compose box and of the
+//! Services console. The file stays on the device. Each list belongs to one
+//! account, one network and one channel or one Services console.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::persistence::{create_private_dir_all, data_dir, write_atomic};
+
+/// The most entries kept for one list.
+pub const INPUT_HISTORY_LIMIT: usize = 16;
+
+const FILE_NAME: &str = "input_history.json";
+
+/// Commands, or words of a command, that can carry a password or another
+/// secret.
+const SECRET_WORDS: &[&str] = &[
+    "identify",
+    "id",
+    "login",
+    "logon",
+    "auth",
+    "authenticate",
+    "password",
+    "pass",
+    "passwd",
+    "register",
+    "recover",
+    "resetpass",
+    "sendpass",
+    "confirm",
+    "verify",
+    "group",
+    "ghost",
+    "regain",
+    "release",
+    "oper",
+];
+
+/// Names and short aliases of the network services.
+const SERVICE_NAMES: &[&str] = &[
+    "nickserv", "chanserv", "memoserv", "hostserv", "botserv", "operserv", "authserv", "userserv",
+    "global", "services", "ns", "cs", "ms", "hs", "bs", "os", "q", "x",
+];
+
+/// Commands that send text to a target given as the first argument.
+const TARGET_COMMANDS: &[&str] = &["msg", "query", "notice", "squery", "m", "privmsg"];
+
+/// Commands that send a raw line to the server.
+const RAW_COMMANDS: &[&str] = &["quote", "raw"];
+
+/// True when `text` is a command that can carry a password or another
+/// secret. Such an entry never goes to the history file. Plain text is never
+/// a secret here: only a line that starts with a slash can be a command.
+pub fn contains_secret(text: &str) -> bool {
+    let Some(command) = text.trim().strip_prefix('/') else {
+        return false;
+    };
+    if command.starts_with('/') {
+        // A double slash sends the line as text.
+        return false;
+    }
+    let words: Vec<String> = command
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let is_secret_word = |word: &String| SECRET_WORDS.contains(&word.as_str());
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let rest = &words[1..];
+    if is_secret_word(first) {
+        return true;
+    }
+    if SERVICE_NAMES.contains(&first.as_str()) || RAW_COMMANDS.contains(&first.as_str()) {
+        return rest.iter().any(is_secret_word);
+    }
+    if TARGET_COMMANDS.contains(&first.as_str()) {
+        let to_service = rest
+            .first()
+            .is_some_and(|target| SERVICE_NAMES.contains(&target.as_str()));
+        return to_service && rest.iter().skip(1).any(is_secret_word);
+    }
+    false
+}
+
+/// The saved entries of one list, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredList {
+    pub account: String,
+    pub network: String,
+    pub channel: String,
+    pub entries: Vec<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct StoredFile {
+    #[serde(default)]
+    lists: Vec<StoredList>,
+}
+
+/// The history file at one path.
+#[derive(Debug, Clone)]
+pub struct InputHistoryStore {
+    path: PathBuf,
+}
+
+impl InputHistoryStore {
+    /// A store at `path`.
+    pub fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// The store in the data folder of the app, when the app has one.
+    pub fn in_data_dir() -> Option<Self> {
+        data_dir().map(|dir| Self::at(dir.join(FILE_NAME)))
+    }
+
+    /// Reads the saved lists. A missing or damaged file gives no lists. An
+    /// entry that is empty or that carries a secret is dropped, and a list
+    /// keeps only its newest entries.
+    pub fn load(&self) -> Vec<StoredList> {
+        let Ok(bytes) = fs::read(&self.path) else {
+            return Vec::new();
+        };
+        let Ok(file) = serde_json::from_slice::<StoredFile>(&bytes) else {
+            return Vec::new();
+        };
+        file.lists
+            .into_iter()
+            .filter(|list| !list.account.is_empty())
+            .map(|mut list| {
+                list.entries
+                    .retain(|entry| !entry.trim().is_empty() && !contains_secret(entry));
+                let extra = list.entries.len().saturating_sub(INPUT_HISTORY_LIMIT);
+                list.entries.drain(..extra);
+                list
+            })
+            .filter(|list| !list.entries.is_empty())
+            .collect()
+    }
+
+    /// Replaces the file with `lists`. No list removes the file.
+    pub fn save(&self, lists: &[StoredList]) -> io::Result<()> {
+        if lists.is_empty() {
+            return self.remove();
+        }
+        let file = StoredFile {
+            lists: lists.to_vec(),
+        };
+        let bytes = serde_json::to_vec(&file).map_err(io::Error::other)?;
+        if let Some(parent) = self.path.parent() {
+            create_private_dir_all(parent)?;
+        }
+        write_atomic(&self.path, &bytes)
+    }
+
+    /// Replaces the saved entries of one list. No entry removes the list.
+    /// Only the newest entries stay, and the lists of other accounts and
+    /// channels stay as they are.
+    pub fn replace_list(
+        &self,
+        account: &str,
+        network: &str,
+        channel: &str,
+        entries: &[String],
+    ) -> io::Result<()> {
+        if account.is_empty() {
+            return Ok(());
+        }
+        let mut lists = self.load();
+        lists.retain(|list| {
+            !(list.account == account && list.network == network && list.channel == channel)
+        });
+        let extra = entries.len().saturating_sub(INPUT_HISTORY_LIMIT);
+        let entries: Vec<String> = entries[extra..]
+            .iter()
+            .filter(|entry| !entry.trim().is_empty() && !contains_secret(entry))
+            .cloned()
+            .collect();
+        if !entries.is_empty() {
+            lists.push(StoredList {
+                account: account.to_string(),
+                network: network.to_string(),
+                channel: channel.to_string(),
+                entries,
+            });
+        }
+        self.save(&lists)
+    }
+
+    /// Removes every saved list of one account (used on sign-out).
+    pub fn forget_account(&self, account: &str) -> io::Result<()> {
+        let mut lists = self.load();
+        lists.retain(|list| list.account != account);
+        self.save(&lists)
+    }
+
+    /// The saved entries of one list, oldest first.
+    pub fn entries(&self, account: &str, network: &str, channel: &str) -> Vec<String> {
+        self.load()
+            .into_iter()
+            .find(|list| {
+                list.account == account && list.network == network && list.channel == channel
+            })
+            .map(|list| list.entries)
+            .unwrap_or_default()
+    }
+
+    /// Deletes the file. A missing file is not an error.
+    pub fn remove(&self) -> io::Result<()> {
+        match fs::remove_file(&self.path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// The path of the file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn scratch_path(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cordiale-input-history-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir.join(FILE_NAME)
+    }
+
+    fn list(account: &str, channel: &str, entries: &[&str]) -> StoredList {
+        StoredList {
+            account: account.into(),
+            network: "libera".into(),
+            channel: channel.into(),
+            entries: entries.iter().map(|entry| entry.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn saved_lists_load_again() {
+        let store = InputHistoryStore::at(scratch_path("roundtrip"));
+        let lists = vec![
+            list("a", "#rust", &["one", "two"]),
+            list("b", "#go", &["x"]),
+        ];
+        store.save(&lists).expect("save");
+        assert_eq!(store.load(), lists);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_file_gives_no_lists() {
+        let path = scratch_path("damaged");
+        let store = InputHistoryStore::at(path.clone());
+        assert!(store.load().is_empty());
+        fs::write(&path, b"not json").expect("write");
+        assert!(store.load().is_empty());
+    }
+
+    #[test]
+    fn load_applies_the_limit_and_drops_secrets() {
+        let path = scratch_path("limit");
+        let store = InputHistoryStore::at(path.clone());
+        let many: Vec<String> = (0..20).map(|index| format!("entry {index}")).collect();
+        let mut stored = list("a", "#rust", &[]);
+        stored.entries = many;
+        stored.entries.push("/ns identify hunter2".into());
+        stored.entries.push("  ".into());
+        let bytes = serde_json::to_vec(&StoredFile {
+            lists: vec![stored],
+        })
+        .expect("json");
+        fs::write(&path, bytes).expect("write");
+        let loaded = store.load();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].entries.len(), INPUT_HISTORY_LIMIT);
+        assert_eq!(
+            loaded[0].entries.last().map(String::as_str),
+            Some("entry 19")
+        );
+        assert_eq!(loaded[0].entries[0], "entry 4");
+    }
+
+    #[test]
+    fn saving_no_list_removes_the_file() {
+        let store = InputHistoryStore::at(scratch_path("remove"));
+        store.save(&[list("a", "#rust", &["one"])]).expect("save");
+        assert!(store.path().exists());
+        store.save(&[]).expect("save");
+        assert!(!store.path().exists());
+        store.remove().expect("a missing file is fine");
+    }
+
+    #[test]
+    fn one_list_is_replaced_and_one_account_is_forgotten() {
+        let store = InputHistoryStore::at(scratch_path("replace"));
+        let entry = |text: &str| vec![text.to_string()];
+        store
+            .replace_list("a", "libera", "#rust", &entry("one"))
+            .expect("a");
+        store
+            .replace_list("b", "libera", "#rust", &entry("two"))
+            .expect("b");
+        store
+            .replace_list("a", "libera", "#rust", &entry("three"))
+            .expect("a again");
+        assert_eq!(store.entries("a", "libera", "#rust"), entry("three"));
+        assert_eq!(store.entries("b", "libera", "#rust"), entry("two"));
+        assert!(store.entries("a", "oftc", "#rust").is_empty());
+        store.forget_account("a").expect("forget");
+        assert!(store.entries("a", "libera", "#rust").is_empty());
+        assert_eq!(store.entries("b", "libera", "#rust"), entry("two"));
+        store.forget_account("b").expect("forget");
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn replace_list_keeps_the_newest_entries_and_no_secret() {
+        let store = InputHistoryStore::at(scratch_path("replace-limit"));
+        let mut entries: Vec<String> = (0..17).map(|index| format!("entry {index}")).collect();
+        entries.push("/msg NickServ identify pw".into());
+        store
+            .replace_list("a", "libera", "#rust", &entries)
+            .expect("save");
+        let saved = store.entries("a", "libera", "#rust");
+        assert!(saved.iter().all(|entry| !entry.contains("identify")));
+        assert!(saved.len() <= INPUT_HISTORY_LIMIT);
+        assert_eq!(saved.last().map(String::as_str), Some("entry 16"));
+    }
+
+    #[test]
+    fn secret_commands_are_found() {
+        for text in [
+            "/identify pw",
+            "/ns IDENTIFY pw",
+            "/msg NickServ identify pw",
+            "/msg nickserv set password pw",
+            "/query ChanServ register #x pw",
+            "/oper name pw",
+            "/quote pass pw",
+            "/nickserv ghost nick pw",
+            "  /pass pw",
+        ] {
+            assert!(contains_secret(text), "{text}");
+        }
+        for text in [
+            "hello identify me",
+            "/msg alice identify yourself",
+            "/msg NickServ help",
+            "/join #rust",
+            "//identify",
+            "/",
+            "",
+        ] {
+            assert!(!contains_secret(text), "{text}");
+        }
+    }
+}

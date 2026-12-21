@@ -3,13 +3,17 @@
 // Copyright (c) 2026 Sythos (https://www.sythos.net/)
 
 //! Per-channel input history for the compose box: Up and Down recall the
-//! last submitted entries. The history lives in client memory only and is
-//! separate from the unsent drafts.
+//! last submitted entries. The entries are saved on the device, separate for
+//! each account, network and channel. They are separate from the unsent
+//! drafts.
 
 use std::collections::HashMap;
 
-/// The most entries kept for one `(network, channel)`.
-pub(crate) const INPUT_HISTORY_LIMIT: usize = 8;
+use cordiale_core::input_history_store::{contains_secret, InputHistoryStore};
+use cordiale_core::persistence;
+
+// The most entries kept for one list.
+pub(crate) use cordiale_core::input_history_store::INPUT_HISTORY_LIMIT;
 
 #[derive(Default)]
 struct ChannelHistory {
@@ -21,29 +25,103 @@ struct ChannelHistory {
     saved: String,
 }
 
+/// `(account, network, channel)`.
+type FullKey = (String, String, String);
+
 #[derive(Default)]
 pub(crate) struct InputHistory {
-    channels: HashMap<(String, String), ChannelHistory>,
+    /// The account whose lists `record` and `navigate` use.
+    account: String,
+    channels: HashMap<FullKey, ChannelHistory>,
+    /// Where the lists are saved. `None` keeps them in memory only.
+    store: Option<InputHistoryStore>,
 }
 
 impl InputHistory {
-    /// Drops every entry, cursor and saved draft (used on sign-out).
+    /// A history that loads its lists from the data folder and saves every
+    /// change there.
+    pub(crate) fn persistent() -> Self {
+        match InputHistoryStore::in_data_dir() {
+            Some(store) => Self::with_store(store),
+            None => Self::default(),
+        }
+    }
+
+    /// A history that loads its lists from `store` and saves every change
+    /// there.
+    pub(crate) fn with_store(store: InputHistoryStore) -> Self {
+        let channels = store
+            .load()
+            .into_iter()
+            .map(|list| {
+                (
+                    (list.account, list.network, list.channel),
+                    ChannelHistory {
+                        entries: list.entries,
+                        ..ChannelHistory::default()
+                    },
+                )
+            })
+            .collect();
+        Self {
+            account: String::new(),
+            channels,
+            store: Some(store),
+        }
+    }
+
+    /// Selects the account of the lists that `record` and `navigate` use.
+    /// An empty id means no account. A change of account ends any recall.
+    pub(crate) fn bind_account(&mut self, account: &str) {
+        if self.account != account {
+            self.account = account.to_string();
+            for history in self.channels.values_mut() {
+                history.cursor = None;
+                history.saved.clear();
+            }
+        }
+    }
+
+    /// Drops every entry, cursor and saved draft from memory. The saved
+    /// file stays as it is.
     pub(crate) fn clear(&mut self) {
         self.channels.clear();
     }
 
-    /// Adds a submitted entry. An empty entry is ignored.
+    /// Removes the lists of `account` from memory and from the device.
+    pub(crate) fn sign_out(&mut self, account: &str) {
+        self.channels.retain(|key, _| key.0 != account);
+        if let Some(store) = &self.store {
+            if let Err(error) = store.forget_account(account) {
+                persistence::log_line(&format!("input history not removed: {error}"));
+            }
+        }
+    }
+
+    fn full_key(&self, key: &(String, String)) -> FullKey {
+        (self.account.clone(), key.0.clone(), key.1.clone())
+    }
+
+    /// Adds a submitted entry. An empty entry is ignored, and so is a
+    /// command that can carry a password or another secret.
     pub(crate) fn record(&mut self, key: &(String, String), text: &str) {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || contains_secret(text) {
             return;
         }
-        let history = self.channels.entry(key.clone()).or_default();
+        let full_key = self.full_key(key);
+        let history = self.channels.entry(full_key).or_default();
         history.entries.push(text.to_string());
         if history.entries.len() > INPUT_HISTORY_LIMIT {
             history.entries.remove(0);
         }
         history.cursor = None;
         history.saved.clear();
+        if let Some(store) = &self.store {
+            if let Err(error) = store.replace_list(&self.account, &key.0, &key.1, &history.entries)
+            {
+                persistence::log_line(&format!("input history not saved: {error}"));
+            }
+        }
     }
 
     /// Returns the text to show after Up (`older`) or Down, or `None` when
@@ -54,7 +132,8 @@ impl InputHistory {
         older: bool,
         current: &str,
     ) -> Option<String> {
-        let history = self.channels.get_mut(key)?;
+        let full_key = self.full_key(key);
+        let history = self.channels.get_mut(&full_key)?;
         // The field no longer shows the recalled entry: the user edited it
         // (or the window changed), so navigation ends and the text is the
         // current draft.

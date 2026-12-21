@@ -832,7 +832,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // With no sign-in to wait for, it opens at once.
     startup::watch_sign_in(&ui);
 
-    let input_history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let input_history = Rc::new(RefCell::new(input_history::InputHistory::persistent()));
     let command_usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
     register_navigation_callbacks(&ui, &worker_tx, &input_history, &command_usage);
     // The chat rows report their boxes only when the trace is on.
@@ -1773,7 +1773,7 @@ struct ServiceConsoleState {
 }
 
 /// Number of commands the Services console remembers.
-const SERVICE_HISTORY_LIMIT: usize = 8;
+const SERVICE_HISTORY_LIMIT: usize = cordiale_core::input_history_store::INPUT_HISTORY_LIMIT;
 
 /// Words that mark a service command as one that carries a secret.
 const SERVICE_SECRET_WORDS: &[&str] = &[
@@ -1801,17 +1801,42 @@ const SERVICE_SECRET_WORDS: &[&str] = &[
 
 thread_local! {
     /// The command history of the open Services console (UI thread only).
-    /// Nothing writes it to disk or to a log.
+    /// The device keeps a copy per account, network and service. Nothing
+    /// writes it to a log.
     static SERVICE_HISTORY: RefCell<ServiceCommandHistory> =
         RefCell::new(ServiceCommandHistory::default());
 }
 
-/// Short in-memory command history of one open Services console.
+/// Short command history of one open Services console.
 #[derive(Default)]
 struct ServiceCommandHistory {
     entries: Vec<String>,
     cursor: Option<usize>,
     draft: String,
+    /// The account, network and service of the saved copy. `None` keeps the
+    /// history in memory only.
+    scope: Option<(
+        cordiale_core::input_history_store::InputHistoryStore,
+        String,
+        String,
+        String,
+    )>,
+}
+
+/// The name under which the saved history of a Services console is kept.
+fn service_history_channel(service: &str) -> String {
+    format!("service:{}", service.to_ascii_lowercase())
+}
+
+/// Removes the saved Services console history of `account` and clears the
+/// open console history.
+pub(crate) fn forget_service_history(account: &str) {
+    SERVICE_HISTORY.with(|history| history.borrow_mut().clear());
+    if let Some(store) = cordiale_core::input_history_store::InputHistoryStore::in_data_dir() {
+        if let Err(error) = store.forget_account(account) {
+            persistence::log_line(&format!("service history not removed: {error}"));
+        }
+    }
 }
 
 /// True when the command can carry a password or another secret.
@@ -1839,6 +1864,42 @@ impl ServiceCommandHistory {
             self.entries.remove(0);
             // The entries moved one place: keep the cursor on the same entry.
             self.cursor = self.cursor.and_then(|cursor| cursor.checked_sub(1));
+        }
+        self.save();
+    }
+
+    /// Starts the history of a console: loads the saved entries of the
+    /// account, the network and the service.
+    fn open(&mut self, account: &str, network: &str, service: &str) {
+        *self = Self::default();
+        if let Some(store) = cordiale_core::input_history_store::InputHistoryStore::in_data_dir() {
+            self.open_with(store, account, network, service);
+        }
+    }
+
+    fn open_with(
+        &mut self,
+        store: cordiale_core::input_history_store::InputHistoryStore,
+        account: &str,
+        network: &str,
+        service: &str,
+    ) {
+        *self = Self::default();
+        if account.is_empty() {
+            return;
+        }
+        let channel = service_history_channel(service);
+        self.entries = store.entries(account, network, &channel);
+        self.scope = Some((store, account.to_string(), network.to_string(), channel));
+    }
+
+    /// Saves the entries of this console on the device.
+    fn save(&self) {
+        let Some((store, account, network, channel)) = &self.scope else {
+            return;
+        };
+        if let Err(error) = store.replace_list(account, network, channel, &self.entries) {
+            persistence::log_line(&format!("service history not saved: {error}"));
         }
     }
 
