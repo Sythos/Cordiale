@@ -8142,6 +8142,19 @@ fn network_nick(networks: &[Value], network: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Shows `draft` only while `network` is the selected network and the form
+/// does not show it yet. A queued load of an older selection changes
+/// nothing, and edits in a form that is already shown stay.
+pub(crate) fn show_identity_draft(ui: &AppWindow, network: &str, draft: IdentityDraft) {
+    if ui.get_settings_network() != network || ui.get_identity_network() == network {
+        return;
+    }
+    ui.set_identity_network(network.into());
+    ui.set_identity_nick(draft.nick.into());
+    ui.set_identity_ident(draft.ident.into());
+    ui.set_identity_realname(draft.realname.into());
+}
+
 /// Shows the identity form of `network`: the draft of that network first,
 /// then the nick from the `network` row, and the profile editor. Grappa
 /// does not report ident and realname, so only the draft holds them. A
@@ -8156,10 +8169,7 @@ async fn load_identity_settings(
     let shown_network = network.to_string();
     let shown_draft = draft.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.set_identity_network(shown_network.into());
-        ui.set_identity_nick(shown_draft.nick.into());
-        ui.set_identity_ident(shown_draft.ident.into());
-        ui.set_identity_realname(shown_draft.realname.into());
+        show_identity_draft(&ui, &shown_network, shown_draft);
     });
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;

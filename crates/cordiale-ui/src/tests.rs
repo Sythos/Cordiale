@@ -20725,6 +20725,47 @@ fn a_delayed_identity_response_does_not_change_another_network() {
 }
 
 #[test]
+fn a_queued_identity_draft_of_an_old_selection_is_not_shown() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_identity_network("alpha".into());
+    ui.set_identity_ident("ida".into());
+    // The user selected beta and then gamma while the worker was busy.
+    ui.set_settings_network("gamma".into());
+    show_identity_draft(&ui, "beta", identity_draft("nb", "idb", "rb"));
+    assert_eq!(ui.get_identity_network(), "alpha");
+    assert_eq!(ui.get_identity_ident(), "ida");
+    show_identity_draft(&ui, "gamma", identity_draft("ng", "idg", "rg"));
+    assert_eq!(ui.get_identity_network(), "gamma");
+    assert_eq!(ui.get_identity_nick(), "ng");
+    assert_eq!(ui.get_identity_ident(), "idg");
+    assert_eq!(ui.get_identity_realname(), "rg");
+}
+
+#[test]
+fn an_identity_draft_does_not_erase_edits_in_the_shown_form() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_settings_network("beta".into());
+    ui.set_identity_network("beta".into());
+    ui.set_identity_ident("typed".into());
+    show_identity_draft(&ui, "beta", identity_draft("old", "old", "old"));
+    assert_eq!(ui.get_identity_ident(), "typed");
+}
+
+#[test]
+fn a_failed_load_shows_an_empty_form_for_the_selected_network() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_identity_network("alpha".into());
+    ui.set_identity_ident("ida".into());
+    ui.set_settings_network("beta".into());
+    show_identity_draft(&ui, "beta", IdentityDraft::default());
+    assert_eq!(ui.get_identity_network(), "beta");
+    assert_eq!(ui.get_identity_ident(), "");
+}
+
+#[test]
 fn a_display_pref_change_keeps_only_the_changed_field() {
     let all = DisplayPrefs {
         colored_nicklist: Some(true),

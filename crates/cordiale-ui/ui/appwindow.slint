@@ -7627,16 +7627,19 @@ export component AppWindow inherits Window {
                         placeholder-text: @tr("Nickname");
                         accessible-label: @tr("Nickname");
                         text <=> identity-nick;
+                        enabled: settings-network != "" && identity-network == settings-network;
                     }
                     LineEdit {
                         placeholder-text: @tr("Ident");
                         accessible-label: @tr("Ident");
                         text <=> identity-ident;
+                        enabled: settings-network != "" && identity-network == settings-network;
                     }
                     LineEdit {
                         placeholder-text: @tr("Real name");
                         accessible-label: @tr("Real name");
                         text <=> identity-realname;
+                        enabled: settings-network != "" && identity-network == settings-network;
                     }
                     CheckBox {
                         text: @tr("Accept DCC files from open private conversations automatically");
