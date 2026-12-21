@@ -150,6 +150,10 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
     let ui = AppWindow::new().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     ui.set_pref_upload_confirm(true);
+    // The popup opens only for a file that it can read.
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("clip.mp4");
+    std::fs::write(&path, [0u8; 64]).expect("write");
     for encoder in [false, true] {
         ui.set_video_shrink_available(encoder);
         // (query open, locked flag): the last two are a plain query and a
@@ -157,7 +161,7 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
         for (query, locked) in [(true, true), (false, true), (true, false), (false, false)] {
             ui.set_current_query(query);
             ui.set_current_query_locked(locked);
-            confirm_and_attach(&ui, &tx, std::path::PathBuf::from("clip.mp4"));
+            confirm_and_attach(&ui, &tx, path.clone());
             let encrypted = query && locked;
             assert!(ui.get_upload_confirm_open());
             assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
