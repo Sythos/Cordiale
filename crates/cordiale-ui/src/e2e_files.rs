@@ -107,7 +107,8 @@ fn prepare(
             return Err("attach-source-changed");
         }
         let bytes = std::fs::read(&video.path).map_err(read_failed)?;
-        return clean_and_seal(&video.filename, video.mime, category, bytes, cap);
+        let shrunk_name = video_processing::shrunk_filename(&name);
+        return clean_and_seal(&shrunk_name, video.mime, category, bytes, cap);
     }
     let len = std::fs::metadata(path).map_err(read_failed)?.len();
     if cap.is_some_and(|cap| len > cap) {

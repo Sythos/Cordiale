@@ -59,8 +59,6 @@ pub struct ShrunkVideo {
     dir: PathBuf,
     /// The file to upload.
     pub path: PathBuf,
-    /// Its name for the upload (the original's stem plus `-shrunk.mp4`).
-    pub filename: String,
     /// Its MIME type, always [`SHRUNK_MIME`].
     pub mime: &'static str,
 }
@@ -169,10 +167,11 @@ pub fn shrink(
     let dir = fresh_output_dir().map_err(|err| ShrinkError::Failed(err.to_string()))?;
     let path = dir.join(&filename);
     // Dropping this on any early return removes the folder and what is in it.
+    // The caller names the upload with `shrunk_filename` and the name the
+    // user picked: `input` can be a private copy with another name.
     let video = ShrunkVideo {
         dir,
         path,
-        filename,
         mime: SHRUNK_MIME,
     };
     create_private_file(&video.path).map_err(|err| ShrinkError::Failed(err.to_string()))?;
