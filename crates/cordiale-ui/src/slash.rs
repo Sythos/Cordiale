@@ -588,9 +588,15 @@ async fn open_service_console(
         lines: Vec::new(),
     });
     let service_for_ui = service.clone();
+    let network_for_ui = network.to_string();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        crate::SERVICE_HISTORY.with(|history| history.borrow_mut().clear());
-        ui.set_service_console_service(service_for_ui.into());
+        let account = ui.get_admin_e2e_session().to_string();
+        crate::SERVICE_HISTORY.with(|history| {
+            history
+                .borrow_mut()
+                .open(&account, &network_for_ui, &service_for_ui)
+        });
+        ui.set_service_console_service(service_for_ui.clone().into());
         ui.set_service_console_output("".into());
         ui.set_service_console_command("".into());
         ui.set_service_console_send_failed(false);

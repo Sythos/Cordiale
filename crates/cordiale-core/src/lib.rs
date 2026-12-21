@@ -83,6 +83,7 @@ pub mod e2e_store;
 pub mod e2e_trust;
 pub mod e2e_wire;
 pub mod formatting;
+pub mod input_history_store;
 pub mod isupport;
 pub mod links;
 pub mod media;

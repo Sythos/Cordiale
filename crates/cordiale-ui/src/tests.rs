@@ -133,6 +133,53 @@ fn a_delayed_image_preview_is_dropped_after_cancel_or_replacement() {
 }
 
 #[test]
+fn the_upload_popup_blocks_only_an_encrypted_video_without_the_encoder() {
+    for kind in ["video", "image", "audio", "document"] {
+        for e2e in [false, true] {
+            for encoder in [false, true] {
+                let expected = kind == "video" && e2e && !encoder;
+                assert_eq!(upload_confirm_blocked(kind, e2e, encoder), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    // The popup opens only for a file that it can read.
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("clip.mp4");
+    std::fs::write(&path, [0u8; 64]).expect("write");
+    for encoder in [false, true] {
+        ui.set_video_shrink_available(encoder);
+        // (query open, locked flag): the last two are a plain query and a
+        // channel opened after a locked query.
+        for (query, locked) in [(true, true), (false, true), (true, false), (false, false)] {
+            ui.set_current_query(query);
+            ui.set_current_query_locked(locked);
+            confirm_and_attach(&ui, &tx, path.clone());
+            let encrypted = query && locked;
+            assert!(ui.get_upload_confirm_open());
+            assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
+            finish_upload_confirm(&ui, &tx, true);
+            if encrypted && !encoder {
+                assert!(ui.get_upload_confirm_open());
+                assert!(rx.try_recv().is_err());
+                finish_upload_confirm(&ui, &tx, false);
+            } else {
+                assert!(!ui.get_upload_confirm_open());
+                assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
+            }
+            assert!(!ui.get_upload_confirm_open());
+        }
+    }
+}
+
+#[test]
 fn the_upload_options_follow_the_lifetime_menu_and_the_shrink_switch() {
     assert_eq!(
         upload_options(0, false),
@@ -275,23 +322,57 @@ fn services_console_clears_only_the_command_that_was_submitted() {
 }
 
 #[test]
-fn services_history_keeps_eight_commands_and_walks_both_ways() {
+fn services_history_keeps_sixteen_commands_and_walks_both_ways() {
     let mut history = ServiceCommandHistory::default();
-    for index in 0..10 {
+    for index in 0..18 {
         history.record(&format!("info {index}"));
     }
+    assert_eq!(SERVICE_HISTORY_LIMIT, 16);
     assert_eq!(history.entries.len(), SERVICE_HISTORY_LIMIT);
     assert_eq!(history.entries[0], "info 2");
-    assert_eq!(history.older("draft").as_deref(), Some("info 9"));
-    assert_eq!(history.older("info 9").as_deref(), Some("info 8"));
-    let mut shown = "info 8".to_string();
-    for _ in 0..10 {
+    assert_eq!(history.older("draft").as_deref(), Some("info 17"));
+    assert_eq!(history.older("info 17").as_deref(), Some("info 16"));
+    let mut shown = "info 16".to_string();
+    for _ in 0..20 {
         if let Some(text) = history.older(&shown) {
             shown = text;
         }
     }
     assert_eq!(shown, "info 2");
     assert_eq!(history.newer(&shown).as_deref(), Some("info 3"));
+}
+
+#[test]
+fn services_history_is_saved_for_each_account_network_and_service() {
+    let path = history_store_path("services");
+    let store = || cordiale_core::input_history_store::InputHistoryStore::at(path.clone());
+    let mut history = ServiceCommandHistory::default();
+    history.open_with(store(), "account-a", "libera", "NickServ");
+    history.record("info alice");
+    history.record("identify swordfish");
+    history.record("info bob");
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("swordfish"));
+    history.clear();
+
+    // A new console of the same account, network and service recalls them.
+    let mut again = ServiceCommandHistory::default();
+    again.open_with(store(), "account-a", "libera", "nickserv");
+    assert_eq!(again.older("draft").as_deref(), Some("info bob"));
+    assert_eq!(again.older("info bob").as_deref(), Some("info alice"));
+    assert_eq!(again.newer("info alice").as_deref(), Some("info bob"));
+    assert_eq!(again.newer("info bob").as_deref(), Some("draft"));
+
+    for (account, network, service) in [
+        ("account-b", "libera", "NickServ"),
+        ("account-a", "oftc", "NickServ"),
+        ("account-a", "libera", "ChanServ"),
+    ] {
+        let mut other = ServiceCommandHistory::default();
+        other.open_with(store(), account, network, service);
+        assert_eq!(other.older(""), None, "{network} {service}");
+    }
 }
 
 #[test]
@@ -18790,13 +18871,13 @@ fn input_history_down_restores_the_unsent_draft() {
 }
 
 #[test]
-fn input_history_keeps_eight_entries_and_ignores_empty_input() {
+fn input_history_keeps_sixteen_entries_and_ignores_empty_input() {
     let mut history = input_history::InputHistory::default();
     let key = history_key("libera", "#rust");
     history.record(&key, "");
     history.record(&key, "   ");
     assert_eq!(history.navigate(&key, true, ""), None);
-    for index in 0..10 {
+    for index in 0..17 {
         history.record(&key, &format!("entry {index}"));
     }
     let mut seen = Vec::new();
@@ -18805,9 +18886,159 @@ fn input_history_keeps_eight_entries_and_ignores_empty_input() {
         seen.push(text.clone());
         current = text;
     }
-    assert_eq!(seen.len(), input_history::INPUT_HISTORY_LIMIT);
-    assert_eq!(seen.first().map(String::as_str), Some("entry 9"));
-    assert_eq!(seen.last().map(String::as_str), Some("entry 2"));
+    assert_eq!(input_history::INPUT_HISTORY_LIMIT, 16);
+    assert_eq!(seen.len(), 16);
+    assert_eq!(seen.first().map(String::as_str), Some("entry 16"));
+    // The seventeenth entry removed the oldest one.
+    assert_eq!(seen.last().map(String::as_str), Some("entry 1"));
+}
+
+fn history_store_path(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "cordiale-ui-input-history-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("input_history.json")
+}
+
+fn persistent_history(path: &std::path::Path, account: &str) -> input_history::InputHistory {
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path.to_path_buf());
+    let mut history = input_history::InputHistory::with_store(store);
+    history.bind_account(account);
+    history
+}
+
+#[test]
+fn input_history_is_recalled_after_a_restart_with_the_draft() {
+    let path = history_store_path("restart");
+    let key = history_key("libera", "#rust");
+    let mut history = persistent_history(&path, "server\u{0}alice");
+    history.record(&key, "one");
+    history.record(&key, "two");
+    drop(history);
+
+    let mut history = persistent_history(&path, "server\u{0}alice");
+    assert_eq!(
+        history.navigate(&key, true, "half typed").as_deref(),
+        Some("two")
+    );
+    assert_eq!(history.navigate(&key, true, "two").as_deref(), Some("one"));
+    assert_eq!(history.navigate(&key, false, "one").as_deref(), Some("two"));
+    assert_eq!(
+        history.navigate(&key, false, "two").as_deref(),
+        Some("half typed")
+    );
+}
+
+#[test]
+fn saved_input_history_keeps_sixteen_entries() {
+    let path = history_store_path("limit");
+    let key = history_key("libera", "#rust");
+    let mut history = persistent_history(&path, "account");
+    for index in 0..17 {
+        history.record(&key, &format!("entry {index}"));
+    }
+    drop(history);
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
+    let saved = store.entries("account", "libera", "#rust");
+    assert_eq!(saved.len(), 16);
+    assert_eq!(saved.first().map(String::as_str), Some("entry 1"));
+    assert_eq!(saved.last().map(String::as_str), Some("entry 16"));
+}
+
+#[test]
+fn saved_input_history_is_separate_for_account_network_and_channel() {
+    let path = history_store_path("separate");
+    let key = history_key("libera", "#rust");
+    let mut history = persistent_history(&path, "account-a");
+    history.record(&key, "mine");
+    drop(history);
+
+    let mut other_account = persistent_history(&path, "account-b");
+    assert_eq!(other_account.navigate(&key, true, ""), None);
+    assert_eq!(
+        other_account.navigate(&history_key("oftc", "#rust"), true, ""),
+        None
+    );
+    let mut same_account = persistent_history(&path, "account-a");
+    assert_eq!(
+        same_account.navigate(&history_key("libera", "#go"), true, ""),
+        None
+    );
+    assert_eq!(
+        same_account.navigate(&key, true, "").as_deref(),
+        Some("mine")
+    );
+}
+
+#[test]
+fn input_history_does_not_save_secret_commands() {
+    let path = history_store_path("secret");
+    let key = history_key("libera", "#rust");
+    let mut history = persistent_history(&path, "account");
+    history.record(&key, "/msg NickServ identify swordfish");
+    history.record(&key, "/ns register swordfish mail@example.org");
+    history.record(&key, "/oper admin swordfish");
+    history.record(&key, "/e2e join swordfish");
+    history.record(&key, "/e2e code swordfish");
+    history.record(&key, "/join #rust swordfish");
+    history.record(&key, "hello");
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("swordfish"));
+    drop(history);
+    let mut history = persistent_history(&path, "account");
+    assert_eq!(history.navigate(&key, true, "").as_deref(), Some("hello"));
+    assert_eq!(history.navigate(&key, true, "hello"), None);
+}
+
+#[test]
+fn sign_out_removes_the_saved_history_of_the_account_only() {
+    let path = history_store_path("sign-out");
+    let key = history_key("libera", "#rust");
+    let mut first = persistent_history(&path, "account-a");
+    first.record(&key, "mine");
+    first.bind_account("account-b");
+    first.record(&key, "theirs");
+    first.sign_out("account-a");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("mine"));
+    drop(first);
+
+    let mut again = persistent_history(&path, "account-a");
+    assert_eq!(again.navigate(&key, true, ""), None);
+    let mut other = persistent_history(&path, "account-b");
+    assert_eq!(other.navigate(&key, true, "").as_deref(), Some("theirs"));
+    other.sign_out("account-b");
+    assert!(!path.exists());
+}
+
+#[test]
+fn sign_out_keeps_the_history_of_the_next_account_in_the_same_run() {
+    let path = history_store_path("next-account");
+    let key = history_key("libera", "#rust");
+    let mut setup = persistent_history(&path, "account-a");
+    setup.record(&key, "mine");
+    setup.bind_account("account-b");
+    setup.record(&key, "one");
+    setup.record(&key, "two");
+    drop(setup);
+
+    // The same steps as the sign-out handler, then the next sign-in.
+    let mut history = persistent_history(&path, "account-a");
+    history.sign_out("account-a");
+    history.clear();
+    history.bind_account("account-b");
+    assert_eq!(history.navigate(&key, true, "").as_deref(), Some("two"));
+    history.record(&key, "three");
+
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
+    assert_eq!(
+        store.entries("account-b", "libera", "#rust"),
+        ["one", "two", "three"]
+    );
+    assert!(store.entries("account-a", "libera", "#rust").is_empty());
 }
 
 #[test]
@@ -20812,8 +21043,14 @@ fn an_identity_draft_keeps_only_an_edited_nick() {
         Some("same"),
     );
     assert_eq!(drafts.get("s1", "alpha").nick, "");
-    drafts.store("s1", "alpha", identity_draft("new", "i", "r"), Some("same"));
+    let mut edited = identity_draft("new", "i", "r");
+    edited.nick_edited = true;
+    drafts.store("s1", "alpha", edited, Some("same"));
     assert_eq!(drafts.get("s1", "alpha").nick, "new");
+    // The server changed the nick while the form was open and the user
+    // did not edit it: the old form value is not kept.
+    drafts.store("s1", "beta", identity_draft("old", "i", "r"), Some("newer"));
+    assert_eq!(drafts.get("s1", "beta").nick, "");
     // A form without a network is not kept.
     drafts.store("s1", "", identity_draft("x", "y", "z"), None);
     assert_eq!(drafts.get("s1", ""), IdentityDraft::default());
