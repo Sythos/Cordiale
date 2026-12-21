@@ -2205,17 +2205,33 @@ pub(crate) fn register_settings_callbacks(
     let tx_for_network_selected = worker_tx.clone();
     let weak_for_network_selected = ui.as_weak();
     ui.on_settings_network_selected(move |network| {
-        // A click on the selected network keeps the unsaved edits. A new
-        // network starts with untouched fields: an edit never moves to
-        // another network.
-        if let Some(ui) = weak_for_network_selected.upgrade() {
+        // The form and its network change together on the UI thread, so
+        // this pair always belongs to one network. The edited flags stay
+        // with the draft: an edit never moves to another network, and a
+        // click on the selected network keeps the unsaved edits.
+        let leaving = weak_for_network_selected.upgrade().and_then(|ui| {
             if ui.get_settings_network() != network {
-                reset_identity_edits(&ui);
                 ui.set_settings_network(network.clone());
             }
-        }
-        let _ = tx_for_network_selected
-            .send(WorkerCommand::SettingsNetworkSelected(network.to_string()));
+            let shown = ui.get_identity_network().to_string();
+            (!shown.is_empty()).then(|| {
+                (
+                    shown,
+                    IdentityDraft {
+                        nick: ui.get_identity_nick().to_string(),
+                        ident: ui.get_identity_ident().to_string(),
+                        realname: ui.get_identity_realname().to_string(),
+                        nick_edited: ui.get_identity_nick_edited(),
+                        ident_edited: ui.get_identity_ident_edited(),
+                        realname_edited: ui.get_identity_realname_edited(),
+                    },
+                )
+            })
+        });
+        let _ = tx_for_network_selected.send(WorkerCommand::SettingsNetworkSelected {
+            network: network.to_string(),
+            leaving,
+        });
     });
 
     let tx_for_identity = worker_tx.clone();
@@ -2223,7 +2239,7 @@ pub(crate) fn register_settings_callbacks(
     ui.on_identity_save_requested(move || {
         if let Some(ui) = weak_for_identity.upgrade() {
             let _ = tx_for_identity.send(WorkerCommand::IdentitySave(IdentityEdits {
-                network: ui.get_settings_network().to_string(),
+                network: ui.get_identity_network().to_string(),
                 nick: identity_field_edit(
                     ui.get_identity_nick_edited(),
                     ui.get_identity_nick().to_string(),

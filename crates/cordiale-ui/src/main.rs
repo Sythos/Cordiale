@@ -533,7 +533,12 @@ enum WorkerCommand {
         ip_cap: String,
     },
     AdminReaperRun,
-    SettingsNetworkSelected(String),
+    SettingsNetworkSelected {
+        network: String,
+        /// The form that the user leaves: its network and its values.
+        leaving: Option<(String, IdentityDraft)>,
+    },
+    /// The edits of the form, with the network that the form shows.
     IdentitySave(IdentityEdits),
     /// The edited CTCP USERINFO profile of the Settings network.
     ProfileSave(ProfileFields),
@@ -1438,7 +1443,72 @@ struct PanelState {
     offline_mentions: HashMap<(String, String), VecDeque<i64>>,
 }
 
+/// The identity form of one network, as the user left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdentityDraft {
+    pub(crate) nick: String,
+    pub(crate) ident: String,
+    pub(crate) realname: String,
+    /// Set when the user edited the field, also when the text is empty.
+    /// An untouched field is not saved.
+    pub(crate) nick_edited: bool,
+    pub(crate) ident_edited: bool,
+    pub(crate) realname_edited: bool,
+}
+
+/// The identity drafts, one for each account session and network. The
+/// server does not return ident and real name, so a draft is the only
+/// copy of them on this device.
+#[derive(Default)]
+pub(crate) struct IdentityDrafts {
+    drafts: HashMap<(String, String), IdentityDraft>,
+}
+
+impl IdentityDrafts {
+    /// Keeps `draft` for `network`. A nick equal to `current_nick` is no
+    /// edit, so it is not kept: the server value stays the source.
+    pub(crate) fn store(
+        &mut self,
+        session: &str,
+        network: &str,
+        mut draft: IdentityDraft,
+        current_nick: Option<&str>,
+    ) {
+        if network.is_empty() {
+            return;
+        }
+        if current_nick == Some(draft.nick.as_str()) {
+            draft.nick.clear();
+            draft.nick_edited = false;
+        }
+        self.drafts
+            .insert((session.to_string(), network.to_string()), draft);
+    }
+
+    /// The draft of `network`, or an empty one.
+    pub(crate) fn get(&self, session: &str, network: &str) -> IdentityDraft {
+        self.drafts
+            .get(&(session.to_string(), network.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// A network load changes the form only while the form still shows that
+/// network.
+pub(crate) fn identity_load_applies(shown_network: &str, loaded_network: &str) -> bool {
+    !loaded_network.is_empty() && shown_network == loaded_network
+}
+
+/// The nick the server reports fills the form only when the draft has no
+/// nick and the user typed none.
+pub(crate) fn identity_server_nick_applies(draft: &IdentityDraft, form_nick: &str) -> bool {
+    draft.nick.is_empty() && !draft.nick_edited && form_nick.is_empty()
+}
+
 struct SettingsState {
+    /// The identity form drafts of each network.
+    identity_drafts: IdentityDrafts,
     /// Channels where Denoise was turned on or off, in Grappa's key
     /// spelling (`muted_key`); the rest follow their size. Kept in
     /// `settings.json`.
@@ -1931,6 +2001,7 @@ impl WorkerState {
                 query_peer_links: Vec::new(),
             },
             prefs: SettingsState {
+                identity_drafts: IdentityDrafts::default(),
                 presence_pins: settings.presence_pins,
                 presence_unsynced: settings.presence_unsynced,
                 mute_since: settings.mute_since,
@@ -2902,7 +2973,17 @@ async fn run_worker(
                     Some(WorkerCommand::AdminReaperRun) => {
                         handle_admin_write(&state, &ui, AdminWrite::RunReaper).await;
                     }
-                    Some(WorkerCommand::SettingsNetworkSelected(network)) => {
+                    Some(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
+                        if let Some((from, draft)) = leaving {
+                            let session = current_identity_session(&state);
+                            let current_nick = state.networks.own_nicks.get(&from).cloned();
+                            state.prefs.identity_drafts.store(
+                                &session,
+                                &from,
+                                draft,
+                                current_nick.as_deref(),
+                            );
+                        }
                         load_identity_settings(&mut state, &ui, &network).await;
                         state.prefs.settings_network = Some(network);
                         handle_settings_network_refresh(&mut state, &ui).await;
@@ -3731,6 +3812,10 @@ async fn finish_connect(
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                ui.set_identity_network("".into());
+                ui.set_identity_nick("".into());
+                ui.set_identity_ident("".into());
+                ui.set_identity_realname("".into());
                 // The command picker must not list the aliases of an
                 // earlier account.
                 ui.set_settings_aliases(slint::ModelRc::default());
@@ -7847,6 +7932,8 @@ async fn handle_identity_save(
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
+    // The edits carry their own network: a later selection cannot redirect
+    // them.
     let submitted_nick = edits.nick.clone().unwrap_or_default();
     let Some((network, request)) = edits.into_request() else {
         return;
@@ -8161,14 +8248,38 @@ fn network_nick(networks: &[Value], network: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Fills the identity editor's nick, and the profile editor, from the
-/// `network` row. Grappa no longer reports ident and realname, so those
-/// stay as typed.
+/// Shows `draft` only while `network` is the selected network and the form
+/// does not show it yet. A queued load of an older selection changes
+/// nothing, and edits in a form that is already shown stay.
+pub(crate) fn show_identity_draft(ui: &AppWindow, network: &str, draft: IdentityDraft) {
+    if ui.get_settings_network() != network || ui.get_identity_network() == network {
+        return;
+    }
+    ui.set_identity_network(network.into());
+    ui.set_identity_nick(draft.nick.into());
+    ui.set_identity_ident(draft.ident.into());
+    ui.set_identity_realname(draft.realname.into());
+    ui.set_identity_nick_edited(draft.nick_edited);
+    ui.set_identity_ident_edited(draft.ident_edited);
+    ui.set_identity_realname_edited(draft.realname_edited);
+}
+
+/// Shows the identity form of `network`: the draft of that network first,
+/// then the nick from the `network` row, and the profile editor. Grappa
+/// does not report ident and realname, so only the draft holds them. A
+/// failed load leaves the draft and never the values of another network.
 async fn load_identity_settings(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     network: &str,
 ) {
+    let session = current_identity_session(state);
+    let draft = state.prefs.identity_drafts.get(&session, network);
+    let shown_network = network.to_string();
+    let shown_draft = draft.clone();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        show_identity_draft(&ui, &shown_network, shown_draft);
+    });
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
@@ -8176,7 +8287,14 @@ async fn load_identity_settings(
         return;
     };
     let (nick, fields, avatar) = identity_view(&networks, network);
-    let _ = ui.upgrade_in_event_loop(move |ui| apply_loaded_nick(&ui, nick));
+    let loaded_network = network.to_string();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        if identity_load_applies(&ui.get_identity_network(), &loaded_network)
+            && identity_server_nick_applies(&draft, &ui.get_identity_nick())
+        {
+            apply_loaded_nick(&ui, nick);
+        }
+    });
     show_profile(ui, &fields, avatar);
     state.prefs.profile_baseline = fields;
 }
