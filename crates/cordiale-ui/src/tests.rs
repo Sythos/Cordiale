@@ -20812,8 +20812,14 @@ fn an_identity_draft_keeps_only_an_edited_nick() {
         Some("same"),
     );
     assert_eq!(drafts.get("s1", "alpha").nick, "");
-    drafts.store("s1", "alpha", identity_draft("new", "i", "r"), Some("same"));
+    let mut edited = identity_draft("new", "i", "r");
+    edited.nick_edited = true;
+    drafts.store("s1", "alpha", edited, Some("same"));
     assert_eq!(drafts.get("s1", "alpha").nick, "new");
+    // The server changed the nick while the form was open and the user
+    // did not edit it: the old form value is not kept.
+    drafts.store("s1", "beta", identity_draft("old", "i", "r"), Some("newer"));
+    assert_eq!(drafts.get("s1", "beta").nick, "");
     // A form without a network is not kept.
     drafts.store("s1", "", identity_draft("x", "y", "z"), None);
     assert_eq!(drafts.get("s1", ""), IdentityDraft::default());
