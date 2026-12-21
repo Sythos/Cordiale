@@ -5904,7 +5904,8 @@ fn confirm_and_attach(
         ui.set_upload_confirm_size(format_file_size(size).into());
         ui.set_upload_confirm_ttl_index(ui.get_pref_upload_ttl_index());
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
-        ui.set_upload_confirm_e2e(ui.get_current_query_locked());
+        // The locked flag keeps its value after the user leaves a query.
+        ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
         // A new file replaces the one still waiting: remove that one.
         let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().replace(path));
         if let Some(replaced) = replaced {

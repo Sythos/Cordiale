@@ -106,6 +106,37 @@ fn the_upload_popup_blocks_only_an_encrypted_video_without_the_encoder() {
 }
 
 #[test]
+fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    for encoder in [false, true] {
+        ui.set_video_shrink_available(encoder);
+        // (query open, locked flag): the last two are a plain query and a
+        // channel opened after a locked query.
+        for (query, locked) in [(true, true), (false, true), (true, false), (false, false)] {
+            ui.set_current_query(query);
+            ui.set_current_query_locked(locked);
+            confirm_and_attach(&ui, &tx, std::path::PathBuf::from("clip.mp4"));
+            let encrypted = query && locked;
+            assert!(ui.get_upload_confirm_open());
+            assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
+            finish_upload_confirm(&ui, &tx, true);
+            if encrypted && !encoder {
+                assert!(ui.get_upload_confirm_open());
+                assert!(rx.try_recv().is_err());
+                finish_upload_confirm(&ui, &tx, false);
+            } else {
+                assert!(!ui.get_upload_confirm_open());
+                assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
+            }
+            assert!(!ui.get_upload_confirm_open());
+        }
+    }
+}
+
+#[test]
 fn the_upload_options_follow_the_lifetime_menu_and_the_shrink_switch() {
     assert_eq!(
         upload_options(0, false),
