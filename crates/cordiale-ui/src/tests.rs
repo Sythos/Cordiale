@@ -82,15 +82,54 @@ fn an_image_preview_keeps_its_ratio_inside_the_bounds() {
     image::RgbaImage::from_pixel(1280, 320, image::Rgba([10, 20, 30, 255]))
         .save(&path)
         .expect("write png");
-    let preview = upload_preview(&path).expect("preview");
-    let size = preview.size();
-    assert!(size.width <= 640 && size.height <= 360);
-    assert_eq!(size.width, 4 * size.height);
+    let (width, height, rgba) = image_preview_pixels(&path).expect("preview");
+    assert!(width <= 640 && height <= 360);
+    assert_eq!(width, 4 * height);
+    assert_eq!(rgba.len(), width as usize * height as usize * 4);
     // A file that is not an image has no thumbnail.
     let text = dir.path().join("note.png");
     std::fs::write(&text, b"not an image").expect("write");
-    assert!(upload_preview(&text).is_none());
-    assert!(upload_preview(&dir.path().join("missing.png")).is_none());
+    assert!(image_preview_pixels(&text).is_none());
+    assert!(image_preview_pixels(&dir.path().join("missing.png")).is_none());
+}
+
+#[test]
+fn an_image_preview_refuses_a_file_over_the_limit() {
+    assert!(image_preview_fits(PREVIEW_MAX_BYTES));
+    assert!(!image_preview_fits(PREVIEW_MAX_BYTES + 1));
+}
+
+#[test]
+fn a_delayed_image_preview_is_dropped_after_cancel_or_replacement() {
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("slow.png");
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]))
+        .save(&path)
+        .expect("write png");
+    let started = next_preview_generation();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_path = path.clone();
+    let handle = std::thread::spawn(move || {
+        // The worker waits until the test has moved the request on.
+        rx.recv().expect("go");
+        image_preview_pixels(&worker_path)
+    });
+    // Cancel: the number moves on while the worker still waits.
+    let cancelled = next_preview_generation();
+    tx.send(()).expect("send");
+    let pixels = handle.join().expect("worker");
+    assert!(pixels.is_some());
+    assert!(!preview_is_current(Some(&path), &path, started, cancelled));
+    // Replacement: another file is pending with the newest number.
+    let other = dir.path().join("other.png");
+    assert!(!preview_is_current(
+        Some(&other),
+        &path,
+        cancelled,
+        cancelled
+    ));
+    // The same request still shows its own result.
+    assert!(preview_is_current(Some(&path), &path, cancelled, cancelled));
 }
 
 #[test]
@@ -20898,6 +20937,7 @@ fn identity_draft(nick: &str, ident: &str, realname: &str) -> IdentityDraft {
         nick: nick.to_string(),
         ident: ident.to_string(),
         realname: realname.to_string(),
+        ..IdentityDraft::default()
     }
 }
 
@@ -21032,6 +21072,174 @@ fn a_display_pref_change_keeps_only_the_changed_field() {
     assert_eq!(display_prefs_for_field(99, &all), DisplayPrefs::default());
 }
 
+fn identity_edits(
+    network: &str,
+    nick: Option<&str>,
+    ident: Option<&str>,
+    realname: Option<&str>,
+) -> IdentityEdits {
+    IdentityEdits {
+        network: network.to_string(),
+        nick: nick.map(str::to_string),
+        ident: ident.map(str::to_string),
+        realname: realname.map(str::to_string),
+    }
+}
+
+#[test]
+fn identity_field_edit_is_none_until_the_user_edits() {
+    assert_eq!(identity_field_edit(false, String::new()), None);
+    assert_eq!(identity_field_edit(false, "kept".into()), None);
+    assert_eq!(identity_field_edit(true, "new".into()), Some("new".into()));
+    assert_eq!(
+        identity_field_edit(true, String::new()),
+        Some(String::new())
+    );
+}
+
+#[test]
+fn identity_clear_sends_an_empty_value_for_each_field() {
+    for (nick, ident, realname) in [
+        (Some(""), None, None),
+        (None, Some(""), None),
+        (None, None, Some("")),
+    ] {
+        let (network, request) = identity_edits("libera", nick, ident, realname)
+            .into_request()
+            .expect("a cleared field is a request");
+        assert_eq!(network, "libera");
+        assert_eq!(request.nick.as_deref(), nick);
+        assert_eq!(request.ident.as_deref(), ident);
+        assert_eq!(request.realname.as_deref(), realname);
+    }
+}
+
+#[test]
+fn identity_untouched_fields_are_not_sent() {
+    assert!(identity_edits("libera", None, None, None)
+        .into_request()
+        .is_none());
+    let (_, request) = identity_edits("libera", None, Some(""), None)
+        .into_request()
+        .expect("one field is edited");
+    let body = serde_json::to_value(&request).expect("serialize");
+    assert_eq!(body, serde_json::json!({ "ident": "" }));
+}
+
+#[test]
+fn identity_edit_sends_the_new_value() {
+    let (_, request) = identity_edits("libera", Some("alice"), None, Some("Alice A"))
+        .into_request()
+        .expect("edited fields are a request");
+    let body = serde_json::to_value(&request).expect("serialize");
+    assert_eq!(
+        body,
+        serde_json::json!({ "nick": "alice", "realname": "Alice A" })
+    );
+}
+
+fn identity_window_with_edits() -> (
+    AppWindow,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+    tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+) {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui.set_settings_network("libera".into());
+    ui.set_identity_network("libera".into());
+    ui.set_identity_nick("alice".into());
+    ui.set_identity_ident("".into());
+    ui.set_identity_realname("Alice A".into());
+    ui.set_identity_nick_edited(true);
+    ui.set_identity_ident_edited(true);
+    ui.set_identity_realname_edited(true);
+    (ui, worker_rx, worker_tx)
+}
+
+#[test]
+fn selecting_the_same_network_keeps_the_identity_edits() {
+    let (ui, mut worker_rx, _tx) = identity_window_with_edits();
+    ui.invoke_settings_network_selected("libera".into());
+    match worker_rx.try_recv() {
+        Ok(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
+            assert_eq!(network, "libera");
+            let (from, draft) = leaving.expect("the shown form is kept");
+            assert_eq!(from, "libera");
+            assert_eq!(draft.ident, "");
+            assert!(draft.ident_edited);
+            assert!(draft.nick_edited);
+        }
+        _ => panic!("expected SettingsNetworkSelected"),
+    }
+    assert_eq!(ui.get_identity_realname().as_str(), "Alice A");
+    assert!(ui.get_identity_ident_edited());
+    ui.invoke_identity_save_requested();
+    match worker_rx.try_recv() {
+        Ok(WorkerCommand::IdentitySave(edits)) => {
+            assert_eq!(edits.network, "libera");
+            assert_eq!(edits.nick.as_deref(), Some("alice"));
+            assert_eq!(edits.ident.as_deref(), Some(""));
+            assert_eq!(edits.realname.as_deref(), Some("Alice A"));
+        }
+        _ => panic!("expected IdentitySave"),
+    }
+}
+
+#[test]
+fn selecting_another_network_resets_the_identity_edits() {
+    let (ui, mut worker_rx, _tx) = identity_window_with_edits();
+    ui.invoke_settings_network_selected("oftc".into());
+    match worker_rx.try_recv() {
+        Ok(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
+            assert_eq!(network, "oftc");
+            let (from, draft) = leaving.expect("the shown form is kept");
+            assert_eq!(from, "libera");
+            assert_eq!(draft.realname, "Alice A");
+            assert!(draft.realname_edited);
+        }
+        _ => panic!("expected SettingsNetworkSelected"),
+    }
+    assert_eq!(ui.get_settings_network().as_str(), "oftc");
+    // The form of the new network shows when its draft arrives.
+    show_identity_draft(&ui, "oftc", IdentityDraft::default());
+    assert_eq!(ui.get_identity_network().as_str(), "oftc");
+    assert!(ui.get_identity_realname().is_empty());
+    assert!(!ui.get_identity_realname_edited());
+    ui.invoke_identity_save_requested();
+    match worker_rx.try_recv() {
+        Ok(WorkerCommand::IdentitySave(edits)) => {
+            assert_eq!(edits.network, "oftc");
+            assert_eq!(edits.nick, None);
+            assert_eq!(edits.ident, None);
+            assert_eq!(edits.realname, None);
+        }
+        _ => panic!("expected IdentitySave"),
+    }
+}
+
+#[test]
+fn a_loaded_nick_does_not_replace_an_edited_nick() {
+    let (ui, _rx, _tx) = identity_window_with_edits();
+    apply_loaded_nick(&ui, "server".to_string());
+    assert_eq!(ui.get_identity_nick().as_str(), "alice");
+    reset_identity_edits(&ui);
+    apply_loaded_nick(&ui, "server".to_string());
+    assert_eq!(ui.get_identity_nick().as_str(), "server");
+}
+
+#[test]
+fn identity_clear_keeps_the_network_it_was_made_on() {
+    let first = identity_edits("libera", None, Some(""), None);
+    let second = identity_edits("oftc", Some("bob"), None, None);
+    assert_eq!(first.into_request().expect("request").0, "libera");
+    assert_eq!(second.into_request().expect("request").0, "oftc");
+    assert!(identity_edits("", None, Some(""), None)
+        .into_request()
+        .is_none());
+}
+
 fn reviewed_temp_file(bytes: &[u8]) -> tempfile::TempPath {
     use std::io::Write;
     let mut file = tempfile::Builder::new()
@@ -21096,7 +21304,7 @@ fn a_change_after_the_capture_is_seen_even_when_the_preview_read_the_file() {
     let path = reviewed_temp_file(b"first image bytes");
     // The capture comes first, then the preview reads the file.
     let reviewed = reviewed_file::ReviewedFile::capture(path.to_path_buf()).unwrap();
-    let _ = upload_preview(&path);
+    let _ = image_preview_pixels(&path);
     std::fs::write(&path, b"another image with other bytes").unwrap();
     assert!(!reviewed.is_unchanged());
 }

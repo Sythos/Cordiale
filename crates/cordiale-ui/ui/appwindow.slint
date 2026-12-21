@@ -2564,6 +2564,10 @@ export component AppWindow inherits Window {
     in-out property <string> identity-nick: "";
     in-out property <string> identity-ident: "";
     in-out property <string> identity-realname: "";
+    // Set when the user edits the field; an untouched field is not saved.
+    in-out property <bool> identity-nick-edited: false;
+    in-out property <bool> identity-ident-edited: false;
+    in-out property <bool> identity-realname-edited: false;
     // The CTCP USERINFO profile and own avatar of `settings-network`.
     // `profile-gender-index` is 0 for unset, then male, female, non-binary.
     in-out property <string> profile-age: "";
@@ -3140,6 +3144,7 @@ export component AppWindow inherits Window {
     callback mute-countdown-tick();
     callback denoise-requested();
     callback notification-prefs-changed();
+    // The handler sets `settings-network`: it compares the old and new network.
     callback settings-network-selected(string);
     callback identity-save-requested();
     callback profile-save-requested();
@@ -7629,7 +7634,6 @@ export component AppWindow inherits Window {
                             label: network;
                             selected: settings-network == network;
                             clicked => {
-                                settings-network = network;
                                 settings-network-selected(network);
                             }
                         }
@@ -7639,18 +7643,21 @@ export component AppWindow inherits Window {
                         accessible-label: @tr("Nickname");
                         text <=> identity-nick;
                         enabled: settings-network != "" && identity-network == settings-network;
+                        edited => { identity-nick-edited = true; }
                     }
                     LineEdit {
                         placeholder-text: @tr("Ident");
                         accessible-label: @tr("Ident");
                         text <=> identity-ident;
                         enabled: settings-network != "" && identity-network == settings-network;
+                        edited => { identity-ident-edited = true; }
                     }
                     LineEdit {
                         placeholder-text: @tr("Real name");
                         accessible-label: @tr("Real name");
                         text <=> identity-realname;
                         enabled: settings-network != "" && identity-network == settings-network;
+                        edited => { identity-realname-edited = true; }
                     }
                     CheckBox {
                         text: @tr("Accept DCC files from open private conversations automatically");
@@ -7679,7 +7686,6 @@ export component AppWindow inherits Window {
                             label: network;
                             selected: settings-network == network;
                             clicked => {
-                                settings-network = network;
                                 settings-network-selected(network);
                             }
                         }
@@ -8832,7 +8838,6 @@ export component AppWindow inherits Window {
                             label: network;
                             selected: settings-network == network;
                             clicked => {
-                                settings-network = network;
                                 settings-network-selected(network);
                             }
                         }
@@ -8936,7 +8941,6 @@ export component AppWindow inherits Window {
                         label: network;
                         selected: settings-network == network;
                         clicked => {
-                            settings-network = network;
                             settings-network-selected(network);
                         }
                     }
@@ -9067,7 +9071,6 @@ export component AppWindow inherits Window {
                         label: network;
                         selected: settings-network == network;
                         clicked => {
-                            settings-network = network;
                             settings-network-selected(network);
                         }
                     }

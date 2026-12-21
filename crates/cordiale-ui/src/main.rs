@@ -538,13 +538,8 @@ enum WorkerCommand {
         /// The form that the user leaves: its network and its values.
         leaving: Option<(String, IdentityDraft)>,
     },
-    IdentitySave {
-        /// The network that the form shows.
-        network: String,
-        nick: String,
-        ident: String,
-        realname: String,
-    },
+    /// The edits of the form, with the network that the form shows.
+    IdentitySave(IdentityEdits),
     /// The edited CTCP USERINFO profile of the Settings network.
     ProfileSave(ProfileFields),
     /// An image picked as the Settings network's own avatar.
@@ -1454,6 +1449,11 @@ pub(crate) struct IdentityDraft {
     pub(crate) nick: String,
     pub(crate) ident: String,
     pub(crate) realname: String,
+    /// Set when the user edited the field, also when the text is empty.
+    /// An untouched field is not saved.
+    pub(crate) nick_edited: bool,
+    pub(crate) ident_edited: bool,
+    pub(crate) realname_edited: bool,
 }
 
 /// The identity drafts, one for each account session and network. The
@@ -1479,6 +1479,7 @@ impl IdentityDrafts {
         }
         if current_nick == Some(draft.nick.as_str()) {
             draft.nick.clear();
+            draft.nick_edited = false;
         }
         self.drafts
             .insert((session.to_string(), network.to_string()), draft);
@@ -1502,7 +1503,7 @@ pub(crate) fn identity_load_applies(shown_network: &str, loaded_network: &str) -
 /// The nick the server reports fills the form only when the draft has no
 /// nick and the user typed none.
 pub(crate) fn identity_server_nick_applies(draft: &IdentityDraft, form_nick: &str) -> bool {
-    draft.nick.is_empty() && form_nick.is_empty()
+    draft.nick.is_empty() && !draft.nick_edited && form_nick.is_empty()
 }
 
 struct SettingsState {
@@ -3049,13 +3050,8 @@ async fn run_worker(
                         handle_settings_network_refresh(&mut state, &ui).await;
                         push_notify_nicks(&state, &ui);
                     }
-                    Some(WorkerCommand::IdentitySave {
-                        network,
-                        nick,
-                        ident,
-                        realname,
-                    }) => {
-                        handle_identity_save(&state, &ui, network, nick, ident, realname).await;
+                    Some(WorkerCommand::IdentitySave(edits)) => {
+                        handle_identity_save(&state, &ui, edits).await;
                     }
                     Some(WorkerCommand::ProfileSave(edited)) => {
                         handle_profile_save(&mut state, &ui, edited).await;
@@ -3975,6 +3971,7 @@ async fn finish_connect(
                 let networks: Vec<slint::SharedString> =
                     distinct_networks.into_iter().map(Into::into).collect();
                 ui.set_known_networks(Rc::new(slint::VecModel::from(networks)).into());
+                reset_identity_edits(&ui);
                 let groups = network_groups_model(
                     groups_data,
                     window_states,
@@ -5942,21 +5939,40 @@ thread_local! {
 /// Largest image the confirmation decodes for its thumbnail.
 const PREVIEW_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// A thumbnail of an image file, `None` when it can't be decoded here.
-fn upload_preview(path: &std::path::Path) -> Option<slint::Image> {
-    if std::fs::metadata(path).ok()?.len() > PREVIEW_MAX_BYTES {
+/// Whether an image file of `len` bytes is small enough to decode.
+fn image_preview_fits(len: u64) -> bool {
+    len <= PREVIEW_MAX_BYTES
+}
+
+/// A preview picture: the width, the height and the RGBA pixels.
+type PreviewPixels = (u32, u32, Vec<u8>);
+
+/// Reads a file and prepares its preview. It runs on a worker thread.
+type PreparePreview = fn(&std::path::Path) -> Option<PreviewPixels>;
+
+/// A thumbnail of an image file as RGBA pixels inside the preview bounds.
+/// `None` when the file is too large, missing or not a supported image.
+/// It reads and decodes the file, so it runs on a worker thread.
+fn image_preview_pixels(path: &std::path::Path) -> Option<PreviewPixels> {
+    if !image_preview_fits(std::fs::metadata(path).ok()?.len()) {
         return None;
     }
-    if let Ok(decoded) = image::open(path) {
-        let thumb = decoded.thumbnail(640, 360).to_rgba8();
-        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-            thumb.as_raw(),
-            thumb.width(),
-            thumb.height(),
-        );
-        return Some(slint::Image::from_rgba8(buffer));
-    }
-    slint::Image::load_from_path(path).ok()
+    let decoded = match image::open(path) {
+        Ok(decoded) => decoded,
+        Err(_) => {
+            let is_svg = path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+            if !is_svg {
+                return None;
+            }
+            let drawing = svg_image::render(&std::fs::read(path).ok()?)?;
+            let frame = image::RgbaImage::from_raw(drawing.width, drawing.height, drawing.rgba)?;
+            image::DynamicImage::ImageRgba8(frame)
+        }
+    };
+    let thumb = decoded.thumbnail(640, 360).to_rgba8();
+    Some((thumb.width(), thumb.height(), thumb.into_raw()))
 }
 
 /// Largest video file that the confirmation reads for its poster frame.
@@ -5994,7 +6010,7 @@ fn video_preview_fits(len: u64) -> bool {
 
 /// One early frame of a video file, as RGBA pixels inside the preview bounds.
 /// `None` when the file is too large, corrupt or not supported.
-fn video_preview_pixels(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+fn video_preview_pixels(path: &std::path::Path) -> Option<PreviewPixels> {
     if !video_preview_fits(std::fs::metadata(path).ok()?.len()) {
         return None;
     }
@@ -6008,12 +6024,17 @@ fn video_preview_pixels(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
     Some((thumb.width(), thumb.height(), thumb.into_raw()))
 }
 
-/// Prepares the poster frame of `path` on a background thread. The result
-/// shows only while the confirmation of `generation` is still open.
-fn start_video_preview(ui: &AppWindow, path: std::path::PathBuf, generation: u64) {
+/// Prepares a preview of `path` with `prepare` on a background thread. The
+/// result shows only while the confirmation of `generation` is still open.
+fn start_preview(
+    ui: &AppWindow,
+    path: std::path::PathBuf,
+    generation: u64,
+    prepare: PreparePreview,
+) {
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let pixels = video_preview_pixels(&path);
+        let pixels = prepare(&path);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -6079,17 +6100,17 @@ fn confirm_and_attach(
             .unwrap_or_default();
         let category = mime_for_filename(&name).map(|(_, category)| category);
         let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
-        let preview = match category {
-            Some(UploadCategory::Image) => upload_preview(&path),
+        let generation = next_preview_generation();
+        let prepare: Option<PreparePreview> = match category {
+            Some(UploadCategory::Image) => Some(image_preview_pixels),
+            Some(UploadCategory::Video) => Some(video_preview_pixels),
             _ => None,
         };
-        let generation = next_preview_generation();
-        let loading = category == Some(UploadCategory::Video);
-        ui.set_upload_confirm_has_preview(preview.is_some());
-        ui.set_upload_confirm_preview(preview.unwrap_or_default());
-        ui.set_upload_confirm_loading(loading);
-        if loading {
-            start_video_preview(ui, path.clone(), generation);
+        ui.set_upload_confirm_has_preview(false);
+        ui.set_upload_confirm_preview(slint::Image::default());
+        ui.set_upload_confirm_loading(prepare.is_some());
+        if let Some(prepare) = prepare {
+            start_preview(ui, path.clone(), generation, prepare);
         }
         let kind = match category {
             Some(UploadCategory::Image) => "image",
@@ -7926,11 +7947,54 @@ async fn handle_personal_prefs_save(
     set_status("personal-prefs-saved");
 }
 
-fn non_empty(value: String) -> Option<String> {
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
+/// The identity editor as it was when the user pressed Save. A field is
+/// `None` when the user did not touch it; `Some("")` is an explicit clear.
+/// `network` is the network that was selected at that moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IdentityEdits {
+    pub(crate) network: String,
+    pub(crate) nick: Option<String>,
+    pub(crate) ident: Option<String>,
+    pub(crate) realname: Option<String>,
+}
+
+impl IdentityEdits {
+    /// The network and request body to send, or `None` when there is no
+    /// network or no field was touched.
+    fn into_request(self) -> Option<(String, cordiale_core::profile::NetworkIdentityRequest)> {
+        if self.network.is_empty()
+            || (self.nick.is_none() && self.ident.is_none() && self.realname.is_none())
+        {
+            return None;
+        }
+        let request = cordiale_core::profile::NetworkIdentityRequest {
+            nick: self.nick,
+            ident: self.ident,
+            realname: self.realname,
+        };
+        Some((self.network, request))
+    }
+}
+
+/// The value of one identity field: `None` if the user did not edit it.
+pub(crate) fn identity_field_edit(edited: bool, text: String) -> Option<String> {
+    edited.then_some(text)
+}
+
+/// Marks every identity field as untouched and blanks ident and realname,
+/// which the server does not report.
+pub(crate) fn reset_identity_edits(ui: &AppWindow) {
+    ui.set_identity_nick_edited(false);
+    ui.set_identity_ident_edited(false);
+    ui.set_identity_realname_edited(false);
+    ui.set_identity_ident("".into());
+    ui.set_identity_realname("".into());
+}
+
+/// Shows the nick the server reports, unless the user edited the field.
+pub(crate) fn apply_loaded_nick(ui: &AppWindow, nick: String) {
+    if !ui.get_identity_nick_edited() {
+        ui.set_identity_nick(nick.into());
     }
 }
 
@@ -7948,28 +8012,20 @@ fn identity_save_status(failure: Option<Option<u16>>) -> &'static str {
 async fn handle_identity_save(
     state: &WorkerState,
     ui: &slint::Weak<AppWindow>,
-    network: String,
-    nick: String,
-    ident: String,
-    realname: String,
+    edits: IdentityEdits,
 ) {
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
-    // The form carries its own network: a later selection cannot redirect it.
-    if network.is_empty() {
+    // The edits carry their own network: a later selection cannot redirect
+    // them.
+    let submitted_nick = edits.nick.clone().unwrap_or_default();
+    let Some((network, request)) = edits.into_request() else {
         return;
-    }
-    let network = &network;
-    let submitted_nick = nick.clone();
-    let request = cordiale_core::profile::NetworkIdentityRequest {
-        nick: non_empty(nick),
-        ident: non_empty(ident),
-        realname: non_empty(realname),
     };
     // The edit fields are never cleared here, so a failure keeps the edits.
     let reply = client
-        .update_network_identity(token, network, &request)
+        .update_network_identity(token, &network, &request)
         .await
         .map_err(|err| {
             persistence::log_line(&format!("identity save failed: {err:?}"));
@@ -8288,6 +8344,9 @@ pub(crate) fn show_identity_draft(ui: &AppWindow, network: &str, draft: Identity
     ui.set_identity_nick(draft.nick.into());
     ui.set_identity_ident(draft.ident.into());
     ui.set_identity_realname(draft.realname.into());
+    ui.set_identity_nick_edited(draft.nick_edited);
+    ui.set_identity_ident_edited(draft.ident_edited);
+    ui.set_identity_realname_edited(draft.realname_edited);
 }
 
 /// Shows the identity form of `network`: the draft of that network first,
@@ -8318,7 +8377,7 @@ async fn load_identity_settings(
         if identity_load_applies(&ui.get_identity_network(), &loaded_network)
             && identity_server_nick_applies(&draft, &ui.get_identity_nick())
         {
-            ui.set_identity_nick(nick.into());
+            apply_loaded_nick(&ui, nick);
         }
     });
     show_profile(ui, &fields, avatar);
