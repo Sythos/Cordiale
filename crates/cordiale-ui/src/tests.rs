@@ -18361,6 +18361,48 @@ fn media_save_writes_the_open_image_and_reports_outcomes() {
 }
 
 #[test]
+fn closing_the_media_viewer_releases_the_media_data() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+    register_link_callbacks(&ui, &worker_tx);
+    let folder = tempfile::tempdir().expect("test folder");
+
+    let bytes: Arc<[u8]> = Arc::from(vec![1u8, 2, 3]);
+    let held = Arc::downgrade(&bytes);
+    media_save::remember("png", bytes);
+    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(2, 2);
+    ui.set_media_image(slint::Image::from_rgba8(pixels));
+    ui.set_media_text("text of the earlier item".into());
+    ui.set_media_url("https://example.org/a.png".into());
+    ui.set_media_title("a.png".into());
+    ui.set_media_saveable(true);
+    assert_eq!(
+        media_save::save_to_dir(folder.path(), "a.png"),
+        media_save::Outcome::Done
+    );
+    assert!(held.upgrade().is_some());
+
+    ui.invoke_media_closed();
+
+    assert!(held.upgrade().is_none());
+    assert_eq!(ui.get_media_image().size().width, 0);
+    assert_eq!(ui.get_media_text().as_str(), "");
+    assert_eq!(ui.get_media_url().as_str(), "");
+    assert_eq!(ui.get_media_title().as_str(), "");
+    assert!(!ui.get_media_saveable());
+    assert!(media_save::saved_dir().is_none());
+    // The finished save stays complete.
+    assert_eq!(
+        std::fs::read(folder.path().join("a.png")).expect("saved file"),
+        vec![1, 2, 3]
+    );
+}
+
+#[test]
 fn media_open_download_folder_uses_the_saved_folder_only() {
     let _guard = MEDIA_SAVE_TEST_LOCK
         .lock()
