@@ -21696,6 +21696,47 @@ fn every_dcc_result_shape_shows_its_sentence_with_the_event_values() {
     );
 }
 
+/// Saves the fake accounts A and B on one server, B last, then reads the
+/// file again as a restart does.
+fn servers_file_after_restart(server_url: &str) -> persistence::ServersFile {
+    let mut file = persistence::ServersFile::default();
+    select_after_sign_in(&mut file, server_url, "account-a");
+    select_after_sign_in(&mut file, server_url, "account-b");
+    let saved = serde_json::to_string(&file).unwrap();
+    serde_json::from_str(&saved).unwrap()
+}
+
+#[test]
+fn the_selected_profile_is_the_saved_profile_after_a_restart() {
+    let server_url = "https://irc.example.test";
+    let file = servers_file_after_restart(server_url);
+
+    let profile = select_saved_profile(&file, server_url).unwrap();
+
+    assert_eq!(profile.identifier, "account-b");
+    assert_eq!(profile.server_base_url, server_url);
+}
+
+#[test]
+fn an_unavailable_selection_falls_back_to_the_first_remembered_profile() {
+    let server_url = "https://irc.example.test";
+    let mut file = servers_file_after_restart(server_url);
+    let identifier = |file: &persistence::ServersFile| {
+        select_saved_profile(file, server_url).map(|profile| profile.identifier.clone())
+    };
+
+    // The selected profile is not remembered.
+    file.profiles[1].remembered = false;
+    assert_eq!(identifier(&file).as_deref(), Some("account-a"));
+
+    // The selection names a profile of another server only.
+    select_after_sign_in(&mut file, "https://other.example.test", "account-c");
+    assert_eq!(identifier(&file).as_deref(), Some("account-a"));
+
+    file.profiles[0].remembered = false;
+    assert_eq!(identifier(&file), None);
+}
+
 #[test]
 fn a_row_without_a_known_dcc_event_keeps_the_server_body() {
     set_headless_software_platform();
