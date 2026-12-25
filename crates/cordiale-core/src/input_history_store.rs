@@ -422,11 +422,16 @@ impl Shared {
                 self.storage.save(&lists)
             });
 
+            // The log is a file too: write it before the lock, so a slow disk
+            // does not block `submit` or `flush`.
+            if let Err(error) = &result {
+                log_line(&format!("input history not saved: {error}"));
+            }
+
             queue = self.queue();
             let mut unsaved = std::mem::take(&mut queue.writing);
             queue.failed = result.is_err();
-            if let Err(error) = result {
-                log_line(&format!("input history not saved: {error}"));
+            if result.is_err() {
                 // Keep the changes for the next write, before the newer ones.
                 for change in std::mem::take(&mut queue.pending) {
                     push_change(&mut unsaved, change);
