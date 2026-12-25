@@ -608,7 +608,7 @@ pub(crate) fn register_navigation_callbacks(
         history_for_disconnect.borrow_mut().clear();
         usage_for_disconnect.borrow_mut().clear();
         if let Some(ui) = weak_for_disconnect.upgrade() {
-            clear_share_link(&ui);
+            reset_security_page(&ui);
             reset_identity_view(&ui, "");
             // A copy that is still running must not open the popup later.
             ui.set_upload_confirm_open(false);

@@ -1744,6 +1744,9 @@ struct SessionState {
     shrink_cancel: std::sync::Arc<CancelFlag>,
     /// A sign-in waiting for its second factor (issue #118).
     pending_totp: Option<PendingTotp>,
+    /// The number of the session in Settings > Security (see
+    /// `next_security_session`); zero while signed out.
+    security_session: i32,
     /// The token confirming a TOTP enrolment started in Settings.
     totp_enrollment: Option<String>,
     /// The token proving the passwordless recovery codes were shown
@@ -2043,6 +2046,7 @@ impl WorkerState {
                 own_listener_ready: std::collections::HashSet::new(),
                 shrink_cancel: std::sync::Arc::new(CancelFlag::default()),
                 pending_totp: None,
+                security_session: 0,
                 totp_enrollment: None,
                 passwordless_recovery_token: None,
             },
@@ -3862,6 +3866,8 @@ async fn finish_connect(
             state.conn.identifier = Some(session_identifier.clone());
             state.conn.login_identifier = Some(identifier.clone());
             state.conn.session = Some(handle);
+            let security_session = next_security_session();
+            state.conn.security_session = security_session;
             // A new session starts its tracked refs again.
             frames::forget_kickban_lookups(state);
             state.conn.joined_topics = entries
@@ -3889,6 +3895,8 @@ async fn finish_connect(
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                reset_security_page(&ui);
+                ui.set_security_session(security_session);
                 ui.set_identity_network("".into());
                 ui.set_identity_nick("".into());
                 ui.set_identity_ident("".into());
@@ -4136,15 +4144,69 @@ fn try_copy_text(text: &str) -> bool {
     }
 }
 
+/// A new number for the Security page of a sign-in; never zero.
+fn next_security_session() -> i32 {
+    static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Writes a result on the Security page only while `session`, the one that
+/// made the request, is still the session of the page.
+fn apply_security_reply(ui: &AppWindow, session: i32, reply: impl FnOnce(&AppWindow)) {
+    if ui.get_security_session() == session {
+        reply(ui);
+    }
+}
+
+/// `apply_security_reply` from a worker task.
+fn post_security_reply(
+    ui: &slint::Weak<AppWindow>,
+    session: i32,
+    reply: impl FnOnce(&AppWindow) + Send + 'static,
+) {
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_security_reply(&ui, session, reply));
+}
+
+/// Empties every value of Settings > Security and ends its session, so a
+/// late reply can't fill the page again.
+pub(crate) fn reset_security_page(ui: &AppWindow) {
+    ui.set_security_session(0);
+    ui.set_security_totp_state("".into());
+    ui.set_security_totp_step("".into());
+    ui.set_security_totp_secret("".into());
+    ui.set_security_totp_uri("".into());
+    ui.set_security_totp_qr(slint::Image::default());
+    ui.set_security_recovery_codes(slint::ModelRc::default());
+    ui.set_security_totp_error("".into());
+    ui.set_security_totp_busy(false);
+    ui.set_security_password("".into());
+    ui.set_security_totp_code("".into());
+    ui.set_security_passkey_state("".into());
+    ui.set_security_passkey_mode("".into());
+    ui.set_security_passkeys(slint::ModelRc::default());
+    ui.set_security_passkey_error("".into());
+    ui.set_security_passkey_busy(false);
+    ui.set_security_passkey_password("".into());
+    ui.set_security_passkey_name("".into());
+    ui.set_security_passwordless_codes(slint::ModelRc::default());
+    ui.set_passkey_origin_saved(false);
+    clear_share_link(ui);
+    // The page loads its data when the user selects it again.
+    if ui.get_settings_section() == "security" {
+        ui.set_settings_section("general".into());
+    }
+}
+
 /// Settings > Security: reads whether TOTP is armed. A per-client token is
 /// refused (403 `client_token_scope`) and the page says so; a visitor
 /// session has no account, so it asks nothing and the page says that.
 async fn handle_security_totp_refresh(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
     if !home::account_security_available(state.home.session_kind()) {
-        let _ = ui.upgrade_in_event_loop(|ui| {
+        post_security_reply(ui, session, |ui| {
             ui.set_security_totp_state("visitor".into());
             ui.set_security_totp_error("".into());
         });
@@ -4162,14 +4224,14 @@ async fn handle_security_totp_refresh(state: &WorkerState, ui: &slint::Weak<AppW
             }
         }
     };
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    post_security_reply(ui, session, move |ui| {
         ui.set_security_totp_state(status.into());
         ui.set_security_totp_error("".into());
     });
 }
 
-fn set_security_busy(ui: &slint::Weak<AppWindow>, busy: bool) {
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+fn set_security_busy(ui: &slint::Weak<AppWindow>, session: i32, busy: bool) {
+    post_security_reply(ui, session, move |ui| {
         ui.set_security_totp_busy(busy);
         if busy {
             ui.set_security_totp_error("".into());
@@ -4177,10 +4239,10 @@ fn set_security_busy(ui: &slint::Weak<AppWindow>, busy: bool) {
     });
 }
 
-fn set_security_error(ui: &slint::Weak<AppWindow>, err: &GrappaClientError) {
+fn set_security_error(ui: &slint::Weak<AppWindow>, session: i32, err: &GrappaClientError) {
     persistence::log_line(&format!("totp settings refused: {err:?}"));
     let key = totp::settings_error_key(err);
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    post_security_reply(ui, session, move |ui| {
         ui.set_security_totp_busy(false);
         ui.set_security_totp_error(key.into());
         if key == "client-token" {
@@ -4196,16 +4258,17 @@ async fn handle_security_totp_start(
     ui: &slint::Weak<AppWindow>,
     password: String,
 ) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
-    set_security_busy(ui, true);
-    let _ = ui.upgrade_in_event_loop(|ui| ui.set_security_password("".into()));
+    set_security_busy(ui, session, true);
+    post_security_reply(ui, session, |ui| ui.set_security_password("".into()));
     match client.start_totp_enrollment(&token, &password).await {
         Ok(enrollment) => {
             state.conn.totp_enrollment = Some(enrollment.enrollment_token.clone());
             let qr = totp::qr_rgb(&enrollment.provisioning_uri);
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_security_reply(ui, session, move |ui| {
                 let image = qr
                     .map(|(side, rgb)| {
                         slint::Image::from_rgb8(slint::SharedPixelBuffer::clone_from_slice(
@@ -4223,9 +4286,11 @@ async fn handle_security_totp_start(
         }
         Err(err) => {
             if totp::settings_error_key(&err) == "already-enabled" {
-                let _ = ui.upgrade_in_event_loop(|ui| ui.set_security_totp_state("enabled".into()));
+                post_security_reply(ui, session, |ui| {
+                    ui.set_security_totp_state("enabled".into())
+                });
             }
-            set_security_error(ui, &err);
+            set_security_error(ui, session, &err);
         }
     }
 }
@@ -4236,6 +4301,7 @@ async fn handle_security_totp_confirm(
     ui: &slint::Weak<AppWindow>,
     code: String,
 ) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token), Some(enrollment)) = (
         state.conn.client.clone(),
         state.conn.token.clone(),
@@ -4244,14 +4310,14 @@ async fn handle_security_totp_confirm(
         return;
     };
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    set_security_busy(ui, true);
+    set_security_busy(ui, session, true);
     match client
         .confirm_totp_enrollment(&token, &enrollment, &code)
         .await
     {
         Ok(codes) => {
             state.conn.totp_enrollment = None;
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_security_reply(ui, session, move |ui| {
                 let codes: Vec<slint::SharedString> = codes.into_iter().map(Into::into).collect();
                 ui.set_security_recovery_codes(Rc::new(slint::VecModel::from(codes)).into());
                 ui.set_security_totp_secret("".into());
@@ -4263,7 +4329,7 @@ async fn handle_security_totp_confirm(
                 ui.set_security_totp_busy(false);
             });
         }
-        Err(err) => set_security_error(ui, &err),
+        Err(err) => set_security_error(ui, session, &err),
     }
 }
 
@@ -4273,19 +4339,20 @@ async fn handle_security_totp_disable(
     ui: &slint::Weak<AppWindow>,
     password: String,
 ) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
-    set_security_busy(ui, true);
-    let _ = ui.upgrade_in_event_loop(|ui| ui.set_security_password("".into()));
+    set_security_busy(ui, session, true);
+    post_security_reply(ui, session, |ui| ui.set_security_password("".into()));
     match client.disable_totp(&token, &password).await {
         Ok(()) => {
-            let _ = ui.upgrade_in_event_loop(|ui| {
+            post_security_reply(ui, session, |ui| {
                 ui.set_security_totp_state("disabled".into());
                 ui.set_security_totp_busy(false);
             });
         }
-        Err(err) => set_security_error(ui, &err),
+        Err(err) => set_security_error(ui, session, &err),
     }
 }
 
@@ -4293,11 +4360,12 @@ async fn handle_security_totp_disable(
 /// is refused (403 `client_token_scope`) and the page says so; a visitor
 /// session has no account, so it asks nothing and the page says that.
 async fn handle_security_passkeys_refresh(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
     if !home::account_security_available(state.home.session_kind()) {
-        let _ = ui.upgrade_in_event_loop(|ui| {
+        post_security_reply(ui, session, |ui| {
             ui.set_security_passkeys(slint::ModelRc::default());
             ui.set_security_passkey_state("visitor".into());
             ui.set_security_passkey_busy(false);
@@ -4307,7 +4375,7 @@ async fn handle_security_passkeys_refresh(state: &WorkerState, ui: &slint::Weak<
     match client.fetch_passkeys(&token).await {
         Ok(status) => {
             let mode = passkeys::mode_key(status.mode);
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_security_reply(ui, session, move |ui| {
                 let rows: Vec<PasskeyRow> = status
                     .passkeys
                     .into_iter()
@@ -4336,7 +4404,7 @@ async fn handle_security_passkeys_refresh(state: &WorkerState, ui: &slint::Weak<
             } else {
                 "unavailable"
             };
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_security_reply(ui, session, move |ui| {
                 ui.set_security_passkeys(slint::ModelRc::default());
                 ui.set_security_passkey_state(status.into());
                 ui.set_security_passkey_busy(false);
@@ -4354,10 +4422,11 @@ async fn handle_security_passkey_delete(
     id: String,
     password: String,
 ) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
-    let _ = ui.upgrade_in_event_loop(|ui| {
+    post_security_reply(ui, session, |ui| {
         ui.set_security_passkey_busy(true);
         ui.set_security_passkey_error("".into());
         ui.set_security_passkey_password("".into());
@@ -4375,7 +4444,7 @@ async fn handle_security_passkey_delete(
     if key.is_empty() {
         handle_security_passkeys_refresh(state, ui).await;
     } else {
-        let _ = ui.upgrade_in_event_loop(move |ui| {
+        post_security_reply(ui, session, move |ui| {
             ui.set_security_passkey_busy(false);
             ui.set_security_passkey_error(key.into());
             if key == "client-token" {
@@ -4401,12 +4470,13 @@ fn spawn_passkey_change(
     worker_self: &mpsc::UnboundedSender<WorkerCommand>,
     change: PasskeyChange,
 ) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
     let ui = ui.clone();
     let worker = worker_self.clone();
-    let _ = ui.upgrade_in_event_loop(|ui| {
+    post_security_reply(&ui, session, |ui| {
         ui.set_security_passkey_busy(true);
         ui.set_security_passkey_error("".into());
         ui.set_security_passkey_password("".into());
@@ -4417,7 +4487,7 @@ fn spawn_passkey_change(
             Ok(()) => "",
             Err(key) => key,
         };
-        let _ = ui.upgrade_in_event_loop(move |ui| {
+        post_security_reply(&ui, session, move |ui| {
             ui.set_security_passkey_busy(false);
             ui.set_security_passkey_error(key.into());
             if key.is_empty() {
@@ -4426,12 +4496,13 @@ fn spawn_passkey_change(
             if key == "client-token" {
                 ui.set_security_passkey_state("client-token".into());
             }
+            // Only the session that made the change sends the follow-ups.
+            // Armed: the recovery codes and their token are done with.
+            if passwordless && key.is_empty() {
+                let _ = worker.send(WorkerCommand::SecurityPasswordlessCancel);
+            }
+            let _ = worker.send(WorkerCommand::SecurityPasskeysRefresh);
         });
-        // Armed: the recovery codes and their token are done with.
-        if passwordless && key.is_empty() {
-            let _ = worker.send(WorkerCommand::SecurityPasswordlessCancel);
-        }
-        let _ = worker.send(WorkerCommand::SecurityPasskeysRefresh);
     });
 }
 
@@ -4513,10 +4584,11 @@ async fn handle_security_passwordless_prepare(
     ui: &slint::Weak<AppWindow>,
     password: String,
 ) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
-    let _ = ui.upgrade_in_event_loop(|ui| {
+    post_security_reply(ui, session, |ui| {
         ui.set_security_passkey_busy(true);
         ui.set_security_passkey_error("".into());
         ui.set_security_passkey_password("".into());
@@ -4525,7 +4597,7 @@ async fn handle_security_passwordless_prepare(
         Ok(recovery) => {
             state.conn.passwordless_recovery_token = Some(recovery.recovery_token);
             let codes = recovery.recovery_codes;
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_security_reply(ui, session, move |ui| {
                 let codes: Vec<slint::SharedString> = codes.into_iter().map(Into::into).collect();
                 ui.set_security_passwordless_codes(Rc::new(slint::VecModel::from(codes)).into());
                 ui.set_security_passkey_busy(false);
@@ -4533,7 +4605,7 @@ async fn handle_security_passwordless_prepare(
         }
         Err(err) => {
             let key = passkey_change_refused("passwordless recovery", &err, "mode-failed");
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_security_reply(ui, session, move |ui| {
                 ui.set_security_passkey_busy(false);
                 ui.set_security_passkey_error(key.into());
                 if key == "client-token" {
@@ -4559,10 +4631,11 @@ fn clear_share_link(ui: &AppWindow) {
 /// ever lives in the UI properties (never in the log) and is dropped by
 /// `clear_share_link`.
 async fn handle_security_share_mint(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
+    let session = state.conn.security_session;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
-    let _ = ui.upgrade_in_event_loop(|ui| {
+    post_security_reply(ui, session, |ui| {
         ui.set_security_share_busy(true);
         ui.set_security_share_error("".into());
     });
@@ -4571,7 +4644,7 @@ async fn handle_security_share_mint(state: &WorkerState, ui: &slint::Weak<AppWin
             let link = share::share_link(client.base_url(), &minted.token);
             let qr = totp::qr_rgb(&link);
             let expires = share_expiry_text(&minted.expires_at);
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_security_reply(ui, session, move |ui| {
                 let image = qr
                     .map(|(side, rgb)| {
                         slint::Image::from_rgb8(slint::SharedPixelBuffer::clone_from_slice(
@@ -4588,7 +4661,7 @@ async fn handle_security_share_mint(state: &WorkerState, ui: &slint::Weak<AppWin
         Err(err) => {
             persistence::log_line(&format!("share token mint refused: {err:?}"));
             let key = share_mint_error_key(&err);
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_security_reply(ui, session, move |ui| {
                 ui.set_security_share_busy(false);
                 ui.set_security_share_error(key.into());
             });

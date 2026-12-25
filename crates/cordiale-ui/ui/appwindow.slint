@@ -1720,6 +1720,9 @@ export component AppWindow inherits Window {
     // code field is open too (not when a passkey is the only factor).
     in property <bool> totp-passkey-offered: false;
     in property <bool> totp-code-accepted: true;
+    // The signed-in session that may fill Settings > Security; zero after a
+    // sign-out. A reply that carries another number is ignored.
+    in property <int> security-session: 0;
     // Settings > Security, TOTP (issue #118). `security-totp-state` is ""
     // (loading), `enabled`, `disabled`, `client-token` (a per-client token
     // can't manage second factors), `visitor` (a guest or visitor session has
