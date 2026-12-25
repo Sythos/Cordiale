@@ -265,12 +265,22 @@ Cordiale also covers:
   image, text, audio and video links open in the media viewer, a popup over
   the chat that Escape or Close dismisses (fit or actual size; text
   read-only, with Copy). The chat, its scroll position and the draft stay as
-  they are. Everything is decoded in Rust with pure Rust crates, so it does not
-  depend on the codecs of the platform: PNG, JPEG, GIF and APNG (animated),
-  WebP, BMP, ICO, AVIF and SVG (drawn without scripts or external content);
-  MP3, Ogg Vorbis and Opus (also from older iOS devices), FLAC, WAV, AAC and
+  they are. The software decoding path uses pure Rust decoders and does not
+  need the codecs of the platform. It reads these formats: PNG, JPEG, GIF and
+  APNG (animated), WebP, BMP, ICO, AVIF and SVG (drawn without scripts or
+  external content); MP3, Ogg Vorbis and Opus (also from older iOS devices), FLAC, WAV, AAC and
   M4A with play, pause, seek and volume; MP4, MOV and M4V video with H.264 or
   HEVC/H.265, and WebM video with VP8, VP9 or AV1 and Opus or Vorbis sound.
+  A build with the `hw-decode` feature can also use FFmpeg to decode H.264,
+  HEVC, VP9 and AV1 video on the hardware of the computer. The release
+  packages get this feature as follows:
+  - Windows x64 and ARM64: D3D11VA or DXVA2, with FFmpeg linked statically.
+  - macOS x64 and ARM64: VideoToolbox, with FFmpeg linked statically.
+  - Linux: no hardware decoding and no FFmpeg.
+
+  If the hardware build of a Windows or macOS package fails, that package uses
+  software decoding only and does not link FFmpeg. If the hardware cannot
+  decode a video or stops during playback, the player uses the Rust decoder.
   A file that can't be decoded shows an error message. A video whose sound
   can't play (for example AC-3, or more than 2 channels) plays without it
   and says so in a note under the controls. Other links open in the browser.
