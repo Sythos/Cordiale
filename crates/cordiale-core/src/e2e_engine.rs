@@ -7524,9 +7524,11 @@ mod tests {
         let key = queued.key.expect("key");
         let row_id = row_of(&alice, &key);
         // The deadline is 90 s; the margin of 2 s makes 88 s too late.
-        alice.clock.advance(secs(87));
+        // The clock also counts real time, so stay far from the limit.
+        // The queue tests in `e2e_pacing` check the exact limit.
+        alice.clock.advance(secs(60));
         assert!(alice.expire_queue().is_empty());
-        alice.clock.advance(secs(1));
+        alice.clock.advance(secs(28));
         let late = alice.expire_queue();
         assert_eq!(late.len(), 1);
         assert_eq!(late[0].reason, DropReason::Late);
