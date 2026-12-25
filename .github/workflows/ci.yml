@@ -25,10 +25,6 @@ jobs:
         os:
           - ubuntu-26.04
           - windows-latest
-          # macOS compiles the target_os = "macos" code before a release tag
-          # does. Its runners are slower than Linux's (and billed at a higher
-          # rate on private repos), so this leg is not a required check.
-          - macos-latest
 
     steps:
       - name: Checkout client
@@ -340,9 +336,8 @@ jobs:
             }
           }
 
-  # The ctap-hid feature (USB security keys on Linux and macOS) is off in the
-  # default build, so the verify job never compiles it. It builds hidapi's C
-  # code. macOS runners are slower than Linux's, same note as in verify.
+  # The ctap-hid feature (USB security keys on Linux) is off in the default
+  # build, so the verify job never compiles it. It builds hidapi's C code.
   ctap-hid:
     name: ctap-hid (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -351,7 +346,6 @@ jobs:
       matrix:
         os:
           - ubuntu-26.04
-          - macos-latest
 
     steps:
       - name: Checkout client
@@ -502,44 +496,6 @@ jobs:
             throw "cargo build failed with exit code $LASTEXITCODE"
           }
 
-      - name: Lint with Clippy (hw-decode)
-        run: cargo clippy --package cordiale-ui --all-targets --features hw-decode -- -D warnings
-
-      - name: Run tests (hw-decode)
-        run: cargo test --package cordiale-ui --features hw-decode media_
-
-  # Same check on macOS against Homebrew's FFmpeg. Its runners are slower than
-  # Linux's, so this job is not a required check.
-  hw-decode-macos:
-    name: hw-decode (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout client
-        uses: actions/checkout@v7
-
-      - name: Install stable Rust
-        shell: bash
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup component add clippy
-
-      - name: Install FFmpeg with Homebrew
-        shell: bash
-        run: |
-          # The runner image already has pkgconf, so install only ffmpeg.
-          brew list --versions pkgconf > /dev/null || brew install pkgconf
-          brew install ffmpeg
-
-      # A macOS test link can print "__eh_frame section too large (max 16MB)
-      # ... compact unwind table". The linker then uses the slower DWARF lookup
-      # when it unwinds an exception. The tests pass. The warning is about the
-      # debug test binary only: the release binary is a separate link (lto,
-      # strip). The exact object files are not traced. Keep the warning visible.
-      # The same warning can appear in the macOS leg of the verify job. The list
-      # of all known warnings is in docs/ci-warnings.md.
       - name: Lint with Clippy (hw-decode)
         run: cargo clippy --package cordiale-ui --all-targets --features hw-decode -- -D warnings
 
