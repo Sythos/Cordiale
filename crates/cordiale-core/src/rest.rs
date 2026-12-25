@@ -320,6 +320,12 @@ pub struct HomeNetworkRow {
     pub connection_state: String,
     #[serde(default)]
     pub connection_state_reason: Option<String>,
+    /// The reason as a stable code (protocol 70). The set can grow.
+    #[serde(default)]
+    pub connection_state_code: Option<String>,
+    /// What the IRC server said, beside the code (protocol 70).
+    #[serde(default)]
+    pub connection_state_detail: Option<String>,
     /// The credential carries a NickServ secret, so `/recover` has
     /// something to identify with.
     #[serde(default)]
@@ -1222,6 +1228,8 @@ mod tests {
                 nick: "guest".into(),
                 connection_state: "parked".into(),
                 connection_state_reason: Some("user requested".into()),
+                connection_state_code: None,
+                connection_state_detail: None,
                 recoverable: true,
             }]
         );
@@ -1230,6 +1238,23 @@ mod tests {
             vec![AvailableNetworkRow {
                 slug: "libera".into()
             }]
+        );
+    }
+
+    #[test]
+    fn home_data_rows_read_the_connection_state_code_and_detail() {
+        let row: HomeNetworkRow = serde_json::from_value(serde_json::json!({
+            "slug": "azzurra",
+            "connection_state": "failed",
+            "connection_state_reason": "k-line: You are banned",
+            "connection_state_code": "k_line",
+            "connection_state_detail": "You are banned"
+        }))
+        .expect("deserialize");
+        assert_eq!(row.connection_state_code.as_deref(), Some("k_line"));
+        assert_eq!(
+            row.connection_state_detail.as_deref(),
+            Some("You are banned")
         );
     }
 

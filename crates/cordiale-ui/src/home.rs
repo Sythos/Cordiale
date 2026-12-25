@@ -206,6 +206,26 @@ pub(crate) fn account_security_available(session_kind: &str) -> bool {
     !matches!(session_kind, "visitor-guest" | "visitor-registered")
 }
 
+/// The `connection_state_code` values that the home page translates
+/// (`home-reason-message` in the interface). Any other code shows the reason.
+const CONNECTION_STATE_CODES: [&str; 15] = [
+    "k_line",
+    "sasl",
+    "killed",
+    "static_mapping_no_source",
+    "static_mapping_no_prefix",
+    "static_mapping_disarmed",
+    "disconnected_by_admin",
+    "user_disconnect",
+    "link_refused",
+    "link_timeout",
+    "link_host_unreachable",
+    "link_network_unreachable",
+    "link_reset",
+    "link_dns",
+    "link_closed",
+];
+
 /// One attached network as the sidebar knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HomeRowInput {
@@ -215,6 +235,9 @@ pub(crate) struct HomeRowInput {
     /// `connected`, `failing`, `parked` or `failed`.
     pub(crate) state: &'static str,
     pub(crate) reason: Option<String>,
+    /// The reason as a code, and what the IRC server said.
+    pub(crate) code: Option<String>,
+    pub(crate) detail: Option<String>,
     /// The services verdict for this network.
     pub(crate) identified: bool,
 }
@@ -227,6 +250,10 @@ pub(crate) struct HomeRowView {
     pub(crate) state: &'static str,
     pub(crate) connected: bool,
     pub(crate) reason: String,
+    /// A known code, or empty: then the row shows `reason`.
+    pub(crate) reason_code: String,
+    /// The server's words for a known code, unchanged.
+    pub(crate) reason_detail: String,
     pub(crate) error: &'static str,
     pub(crate) reconnecting: bool,
     pub(crate) can_remove: bool,
@@ -251,6 +278,14 @@ pub(crate) fn home_rows(home: &HomeState, mut inputs: Vec<HomeRowInput>) -> Vec<
                 .filter(|nick| !nick.is_empty())
                 .or_else(|| home.nicks.get(&input.network).cloned())
                 .unwrap_or_default();
+            let reason_code = input
+                .code
+                .filter(|code| !connected && CONNECTION_STATE_CODES.contains(&code.as_str()))
+                .unwrap_or_default();
+            let reason_detail = input
+                .detail
+                .filter(|_| !reason_code.is_empty())
+                .unwrap_or_default();
             HomeRowView {
                 nick,
                 state: input.state,
@@ -260,6 +295,8 @@ pub(crate) fn home_rows(home: &HomeState, mut inputs: Vec<HomeRowInput>) -> Vec<
                 } else {
                     input.reason.unwrap_or_default()
                 },
+                reason_code,
+                reason_detail,
                 error: home.row_errors.get(&input.network).copied().unwrap_or(""),
                 reconnecting: home.reconnecting.contains(&input.network),
                 can_remove: !connected && home.subject == SubjectKind::User,
@@ -323,6 +360,8 @@ mod tests {
             nick: Some("sythos".into()),
             state,
             reason: Some("user requested".into()),
+            code: None,
+            detail: None,
             identified: false,
         }
     }
@@ -460,6 +499,43 @@ mod tests {
         home.subject = SubjectKind::Visitor;
         let rows = home_rows(&home, vec![input("azzurra", "failed")]);
         assert!(!rows[0].can_remove);
+    }
+
+    #[test]
+    fn a_known_code_keeps_the_server_detail_unchanged() {
+        let mut row = input("libera", "failed");
+        row.code = Some("k_line".into());
+        row.detail = Some("You are {banned}: \"go\"".into());
+        let rows = home_rows(&HomeState::default(), vec![row.clone()]);
+        assert_eq!(rows[0].reason_code, "k_line");
+        assert_eq!(rows[0].reason_detail, "You are {banned}: \"go\"");
+
+        // A connected row shows no reason.
+        row.state = "connected";
+        let rows = home_rows(&HomeState::default(), vec![row]);
+        assert_eq!(rows[0].reason_code, "");
+        assert_eq!(rows[0].reason_detail, "");
+    }
+
+    #[test]
+    fn an_unknown_or_absent_code_shows_the_reason() {
+        for code in [None, Some("future_code")] {
+            let mut row = input("libera", "failed");
+            row.code = code.map(str::to_string);
+            row.detail = Some("server text".into());
+            let rows = home_rows(&HomeState::default(), vec![row]);
+            assert_eq!(rows[0].reason_code, "", "{code:?}");
+            assert_eq!(rows[0].reason_detail, "", "{code:?}");
+            assert_eq!(rows[0].reason, "user requested", "{code:?}");
+        }
+    }
+
+    #[test]
+    fn every_known_code_has_an_interface_message() {
+        let interface = include_str!("../ui/appwindow.slint");
+        for code in CONNECTION_STATE_CODES {
+            assert!(interface.contains(&format!("code == \"{code}\"")), "{code}");
+        }
     }
 
     #[test]

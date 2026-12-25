@@ -5879,6 +5879,8 @@ fn parked_network_state(base_url: &str) -> WorkerState {
         NetworkConnectionSnapshot {
             status: NetworkConnectionStatus::Parked,
             reason: None,
+            code: None,
+            detail: None,
             changed_at: None,
         },
     );
@@ -6112,6 +6114,8 @@ fn a_join_on_a_failing_network_goes_out_without_a_question() {
         NetworkConnectionSnapshot {
             status: NetworkConnectionStatus::Failing,
             reason: None,
+            code: None,
+            detail: None,
             changed_at: None,
         },
     );
@@ -13738,6 +13742,8 @@ fn connecting_label_outranks_the_durable_connection_label() {
         NetworkConnectionSnapshot {
             status: NetworkConnectionStatus::Failing,
             reason: None,
+            code: None,
+            detail: None,
             changed_at: None,
         },
     )]);
@@ -13857,6 +13863,8 @@ fn parse_connection_state_changed_accepts_guest_user_topic_and_additive_fields()
             "connection_state": "failing",
             "connection_state_reason": "connection lost",
             "connection_state_changed_at": "2026-09-22T10:20:30Z",
+            "connection_state_code": "link_reset",
+            "connection_state_detail": null,
             "future_field": true
         },
         "future_field": true
@@ -13876,6 +13884,8 @@ fn parse_connection_state_changed_accepts_guest_user_topic_and_additive_fields()
         transition.snapshot.changed_at.as_deref(),
         Some("2026-09-22T10:20:30Z")
     );
+    assert_eq!(transition.snapshot.code.as_deref(), Some("link_reset"));
+    assert_eq!(transition.snapshot.detail, None);
 }
 
 #[test]
@@ -13954,6 +13964,45 @@ fn network_connection_states_keep_failing_distinct_from_terminal_failure() {
 }
 
 #[test]
+fn connection_state_code_and_detail_are_read_from_events_and_rows() {
+    let row = serde_json::json!({
+        "slug": "libera",
+        "connection_state": "failed",
+        "connection_state_reason": "k-line: You are banned",
+        "connection_state_code": "k_line",
+        "connection_state_detail": "You are banned"
+    });
+    let states = network_connection_states_from_entries(std::slice::from_ref(&row));
+    assert_eq!(states["libera"].code.as_deref(), Some("k_line"));
+    assert_eq!(states["libera"].detail.as_deref(), Some("You are banned"));
+
+    let payload = serde_json::json!({
+        "kind": "connection_state_changed",
+        "user_id": null,
+        "network_id": 7,
+        "network_slug": "libera",
+        "from": "connected",
+        "to": "failed",
+        "reason": "k-line: You are banned",
+        "at": null,
+        "network": row
+    });
+    let transition = parse_connection_state_changed_event(&payload, "grappa:user:guest", "guest")
+        .expect("valid transition");
+    assert_eq!(transition.snapshot, states["libera"]);
+
+    // A server below protocol 70 sends neither field.
+    let old = network_connection_states_from_entries(&[serde_json::json!({
+        "slug": "libera",
+        "connection_state": "failed",
+        "connection_state_reason": "connection lost"
+    })]);
+    assert_eq!(old["libera"].code, None);
+    assert_eq!(old["libera"].detail, None);
+    assert_eq!(old["libera"].reason.as_deref(), Some("connection lost"));
+}
+
+#[test]
 fn network_connection_transition_returns_home_only_on_a_new_terminal_state() {
     let mut states = network_connection_states_from_entries(&[
         serde_json::json!({"slug":"libera", "connection_state":"connected"}),
@@ -13963,6 +14012,8 @@ fn network_connection_transition_returns_home_only_on_a_new_terminal_state() {
     let parked = NetworkConnectionSnapshot {
         status: NetworkConnectionStatus::Parked,
         reason: None,
+        code: None,
+        detail: None,
         changed_at: Some("2026-09-22T10:20:30Z".to_string()),
     };
 
@@ -13982,6 +14033,8 @@ fn network_connection_transition_returns_home_only_on_a_new_terminal_state() {
     let failed = NetworkConnectionSnapshot {
         status: NetworkConnectionStatus::Failed,
         reason: None,
+        code: None,
+        detail: None,
         changed_at: None,
     };
     assert_eq!(
@@ -14002,6 +14055,8 @@ fn network_groups_show_per_network_connection_state() {
         NetworkConnectionSnapshot {
             status: NetworkConnectionStatus::Parked,
             reason: None,
+            code: None,
+            detail: None,
             changed_at: None,
         },
     )]);

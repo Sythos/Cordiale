@@ -4818,3 +4818,63 @@ msgstr "Der Server hat die Änderung der Identität abgelehnt. Deine Änderungen
 msgctxt "AppWindow"
 msgid "Couldn't reach the server. Your edits are kept."
 msgstr "Der Server ist nicht erreichbar. Deine Änderungen bleiben erhalten."
+
+msgctxt "AppWindow"
+msgid "The IRC server banned you (K-line)"
+msgstr "Der IRC-Server hat dich gebannt (K-Line)"
+
+msgctxt "AppWindow"
+msgid "SASL authentication failed"
+msgstr "SASL-Authentifizierung fehlgeschlagen"
+
+msgctxt "AppWindow"
+msgid "The IRC server disconnected you (KILL)"
+msgstr "Der IRC-Server hat dich getrennt (KILL)"
+
+msgctxt "AppWindow"
+msgid "The static address mapping has no source address"
+msgstr "Die statische Adresszuordnung hat keine Quelladresse"
+
+msgctxt "AppWindow"
+msgid "The static address mapping has no prefix"
+msgstr "Die statische Adresszuordnung hat kein Präfix"
+
+msgctxt "AppWindow"
+msgid "The static address mapping is not active"
+msgstr "Die statische Adresszuordnung ist nicht aktiv"
+
+msgctxt "AppWindow"
+msgid "An administrator disconnected this network"
+msgstr "Ein Administrator hat dieses Netzwerk getrennt"
+
+msgctxt "AppWindow"
+msgid "You disconnected this network"
+msgstr "Du hast dieses Netzwerk getrennt"
+
+msgctxt "AppWindow"
+msgid "The IRC server refused the connection"
+msgstr "Der IRC-Server hat die Verbindung abgelehnt"
+
+msgctxt "AppWindow"
+msgid "The connection timed out"
+msgstr "Zeitüberschreitung bei der Verbindung"
+
+msgctxt "AppWindow"
+msgid "The IRC server is unreachable"
+msgstr "Der IRC-Server ist nicht erreichbar"
+
+msgctxt "AppWindow"
+msgid "The network is unreachable"
+msgstr "Das Netzwerk ist nicht erreichbar"
+
+msgctxt "AppWindow"
+msgid "The connection was reset"
+msgstr "Die Verbindung wurde zurückgesetzt"
+
+msgctxt "AppWindow"
+msgid "The IRC server name was not found"
+msgstr "Der Name des IRC-Servers wurde nicht gefunden"
+
+msgctxt "AppWindow"
+msgid "The connection was closed"
+msgstr "Die Verbindung wurde geschlossen"
