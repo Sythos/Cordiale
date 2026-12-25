@@ -637,6 +637,8 @@ pub(crate) fn register_navigation_callbacks(
             // This also removes the share link.
             reset_security_page(&ui);
             reset_identity_view(&ui, "");
+            // A reply of this account that is still queued is dropped.
+            reset_admin_view(&ui);
             // A copy that is still running must not open the popup later.
             ui.set_upload_confirm_open(false);
             ui.set_upload_confirm_loading(false);

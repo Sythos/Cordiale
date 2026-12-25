@@ -19726,6 +19726,7 @@ fn radio_and_admin_settings_keep_controls_at_the_top_in_tall_windows() {
     ui.set_theme("dark".into());
     ui.set_screen("settings".into());
     ui.show().unwrap();
+    ui.set_is_admin(true);
     for (section, admin_section) in [("radio", "sessions"), ("admin", "e2e-identity")] {
         ui.set_settings_section(section.into());
         ui.set_admin_section(admin_section.into());
@@ -22784,4 +22785,180 @@ fn connect_does_not_send_the_saved_password_of_another_profile() {
         panic!("the owner of the saved password can sign in");
     };
     assert_eq!(sent, placeholder_password());
+}
+
+/// Puts the data of an administrator on every part of Settings > Admin.
+fn fill_admin_view(ui: &AppWindow, session: i32) {
+    let text: slint::SharedString = "first-account".into();
+    let lines = || slint::ModelRc::from(Rc::new(slint::VecModel::from(vec![text.clone()])));
+    ui.set_is_admin(true);
+    ui.set_admin_session(session);
+    ui.set_settings_section("admin".into());
+    ui.set_admin_section("users".into());
+    ui.set_admin_loading(true);
+    ui.set_admin_refresh_error(text.clone());
+    ui.set_admin_overview_text(text.clone());
+    ui.set_admin_events(lines());
+    ui.set_admin_session_log(lines());
+    ui.set_admin_users(
+        Rc::new(slint::VecModel::from(vec![AdminUserRow {
+            label: text.clone(),
+            is_admin: true,
+            user_id: "1".into(),
+        }]))
+        .into(),
+    );
+    ui.set_admin_user_names(lines());
+    ui.set_admin_network_names(lines());
+    ui.set_admin_vhost_names(lines());
+    ui.set_admin_setting_sizes(lines());
+    ui.set_admin_settings_loaded(true);
+    ui.set_admin_setting_prefix(text.clone());
+    ui.set_admin_uploads_loaded(true);
+    ui.set_admin_session_confirm_id(text.clone());
+    ui.set_admin_network_confirm_id(text.clone());
+    ui.set_admin_upload_confirm_id(text.clone());
+    ui.set_admin_new_user_name(text.clone());
+    ui.set_admin_new_user_password(placeholder_password().into());
+    ui.set_admin_cred_password(placeholder_password().into());
+    ui.set_admin_edit_cred_user_id(text.clone());
+    ui.set_admin_edit_cred_password(placeholder_password().into());
+    ui.set_admin_edit_network(text.clone());
+    ui.set_admin_edit_server_id(text.clone());
+    ui.set_admin_subject_query(text);
+    ui.set_admin_cred_user_index(1);
+}
+
+fn assert_admin_view_is_empty(ui: &AppWindow) {
+    use slint::Model as _;
+    assert!(!ui.get_is_admin());
+    assert_eq!(ui.get_settings_section(), "general");
+    assert_eq!(ui.get_admin_section(), "sessions");
+    assert!(!ui.get_admin_loading());
+    assert!(!ui.get_admin_settings_loaded());
+    assert!(!ui.get_admin_uploads_loaded());
+    assert_eq!(ui.get_admin_events().row_count(), 0);
+    assert_eq!(ui.get_admin_session_log().row_count(), 0);
+    assert_eq!(ui.get_admin_users().row_count(), 0);
+    assert_eq!(ui.get_admin_user_names().row_count(), 0);
+    assert_eq!(ui.get_admin_network_names().row_count(), 0);
+    assert_eq!(ui.get_admin_vhost_names().row_count(), 0);
+    assert_eq!(ui.get_admin_setting_sizes().row_count(), 0);
+    assert_eq!(ui.get_admin_cred_user_index(), 0);
+    for value in [
+        ui.get_admin_refresh_error(),
+        ui.get_admin_overview_text(),
+        ui.get_admin_setting_prefix(),
+        ui.get_admin_session_confirm_id(),
+        ui.get_admin_network_confirm_id(),
+        ui.get_admin_upload_confirm_id(),
+        ui.get_admin_new_user_name(),
+        ui.get_admin_new_user_password(),
+        ui.get_admin_cred_password(),
+        ui.get_admin_edit_cred_user_id(),
+        ui.get_admin_edit_cred_password(),
+        ui.get_admin_edit_network(),
+        ui.get_admin_edit_server_id(),
+        ui.get_admin_subject_query(),
+    ] {
+        assert_eq!(value, "");
+    }
+}
+
+/// Runs `end` on a window that shows Admin data, after the callbacks of the
+/// sign-out are in place.
+fn end_admin_session(end: impl FnOnce(&AppWindow)) {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    let session = next_security_session();
+    fill_admin_view(&ui, session);
+
+    end(&ui);
+
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::Disconnect)
+    ));
+    assert_admin_view_is_empty(&ui);
+    // A reply that was still queued does not fill the view again.
+    apply_admin_reply(&ui, session, |ui| fill_admin_view(ui, session));
+    assert_admin_view_is_empty(&ui);
+}
+
+#[test]
+fn signing_out_empties_the_admin_view() {
+    end_admin_session(|ui| ui.invoke_disconnect_requested());
+}
+
+#[test]
+fn a_revoked_session_empties_the_admin_view() {
+    end_admin_session(|ui| show_revoked_session(ui, "reauthentication-required"));
+}
+
+/// Answers the users request and refuses all the other Admin requests.
+fn admin_users_route(request: &str) -> (u16, &'static str) {
+    if request.contains("/admin/users") {
+        (200, r#"{"users":[{"id":"1","name":"first-account"}]}"#)
+    } else {
+        (503, "{}")
+    }
+}
+
+#[test]
+fn a_delayed_admin_reply_never_reaches_a_new_session() {
+    use slint::Model as _;
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (url, _log) = recording_server_with(admin_users_route);
+    let client = GrappaClient::new(url);
+    let runtime = network_test_runtime();
+    let first = next_security_session();
+    let second = next_security_session();
+    let late = runtime.block_on(admin_refresh_reply(&client, "test-token"));
+
+    // Another account signs in before the answer of the first one arrives.
+    reset_admin_view(&ui);
+    ui.set_is_admin(true);
+    ui.set_admin_session(second);
+    apply_admin_reply(&ui, first, late);
+
+    assert_eq!(ui.get_admin_users().row_count(), 0);
+    assert_eq!(ui.get_admin_refresh_error(), "");
+}
+
+#[test]
+fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
+    use slint::Model as _;
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let runtime = network_test_runtime();
+    let (good_url, _good_log) = recording_server_with(admin_users_route);
+    let (bad_url, _bad_log) = recording_server_with(|_| (503, "{}"));
+    let refresh = |url: &str, session: i32| {
+        let client = GrappaClient::new(url.to_string());
+        let reply = runtime.block_on(admin_refresh_reply(&client, "test-token"));
+        apply_admin_reply(&ui, session, reply);
+    };
+
+    let first = next_security_session();
+    ui.set_admin_session(first);
+    refresh(&good_url, first);
+    assert_eq!(ui.get_admin_users().row_count(), 1);
+    refresh(&bad_url, first);
+    assert_eq!(ui.get_admin_users().row_count(), 1);
+    assert!(ui.get_admin_refresh_error().contains("users"));
+
+    let second = next_security_session();
+    reset_admin_view(&ui);
+    ui.set_admin_session(second);
+    refresh(&bad_url, second);
+    assert_eq!(ui.get_admin_users().row_count(), 0);
+    assert!(ui.get_admin_refresh_error().contains("users"));
 }

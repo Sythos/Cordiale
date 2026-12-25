@@ -3906,6 +3906,9 @@ async fn finish_connect(
                 reset_identity_view(&ui, &identity_session);
                 reset_security_page(&ui);
                 ui.set_security_session(security_session);
+                // No Admin data of an earlier account stays.
+                reset_admin_view(&ui);
+                ui.set_admin_session(security_session);
                 ui.set_identity_network("".into());
                 ui.set_identity_nick("".into());
                 ui.set_identity_ident("".into());
@@ -14711,13 +14714,16 @@ fn end_revoked_session(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, flo
         "reauthentication-required"
     };
     let ui = ui.clone();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.invoke_disconnect_requested();
-        ui.set_saved_profile_identifier("".into());
-        ui.set_saved_profile_server_url("".into());
-        ui.set_status_kind(status.into());
-        ui.set_status_message("".into());
-    });
+    let _ = ui.upgrade_in_event_loop(move |ui| show_revoked_session(&ui, status));
+}
+
+/// The window side of `end_revoked_session`.
+fn show_revoked_session(ui: &AppWindow, status: &str) {
+    ui.invoke_disconnect_requested();
+    ui.set_saved_profile_identifier("".into());
+    ui.set_saved_profile_server_url("".into());
+    ui.set_status_kind(status.into());
+    ui.set_status_message("".into());
 }
 
 /// Status key for a refused auto-away nick suffix: 422 is a tail that isn't
