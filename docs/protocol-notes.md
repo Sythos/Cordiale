@@ -1132,6 +1132,16 @@ ancora provato contro un server reale.
 
 **Profilo esteso e avatar** (Settings → Generale → Profilo di rete) — `PATCH /networks/:slug/profile` con `{age?, gender?, location?, languages?, custom?}` (stringhe; campo omesso = invariato, `""` = cancella). `gender` ammette solo `male`, `female`, `nonbinary` o vuoto; gli altri quattro campi al massimo 100 byte (non caratteri) e senza CR/LF/NUL, altrimenti `422`. Non riavvia la connessione. `PUT /networks/:slug/avatar` è multipart con campo `file`: stessa allowlist MIME e stesso tetto per file delle immagini di `POST /api/uploads` (`415` tipo non immagine, `413` oltre il tetto, `507` spazio esaurito), `400` se il file manca; `DELETE /networks/:slug/avatar` risponde `200` anche senza avatar. Le tre chiamate rispondono con la credenziale aggiornata (`avatar_url`, `null` se assente). Cordiale invia solo i campi cambiati rispetto all'ultimo valore letto da `GET /networks`. Verificato sul codice del server, non ancora provato contro un server reale.
 
+**Limiti di avatar e sfondo** — L'avatar usa `image_per_file_cap_bytes`:
+Cordiale controlla la dimensione prima di leggere il file e non legge più di
+un byte oltre il tetto. Se il server non ha annunciato i limiti, decide il
+server (`413`). Per `POST /themes/background` non c'è un tetto confermato:
+`docs/CLIENT_PROTOCOL.md` di Grappa non lo indica e il sorgente del server
+non è stato verificato. Cordiale non ne inventa uno e mostra il `413` del
+server. `MAX_WALLPAPER_BYTES` riguarda solo il download. Lettura e invio
+girano in un task separato; logout, cambio rete (avatar) e chiusura
+dell'editor (sfondo) li annullano.
+
 **Non implementato per scelta esplicita** (non ambiguità, elencato per
 completezza; aggiornato al 2026-09-30): password/`server_pass` di rete
 (`PUT /networks/:slug/password`, `GET/PUT /networks/:slug/server_pass` — dati
