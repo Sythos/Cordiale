@@ -3862,6 +3862,7 @@ pub(crate) fn handle_select_locked_query(
     load_locked_rows(state, &network, &nick);
     refresh_network_groups(state, ui);
     show_locked_window(state, ui, &network, &nick);
+    acknowledge_window_switch(state, ui);
     mark_active_window_read(state, ui);
 }
 

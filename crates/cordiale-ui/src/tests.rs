@@ -2,6 +2,8 @@ use super::*;
 
 use cordiale_core::slash::SlashCommand;
 
+mod send_binding;
+
 #[test]
 fn a_late_video_preview_is_dropped() {
     let path = std::path::Path::new("clip.mp4");
@@ -293,16 +295,17 @@ fn only_send_starts_an_upload() {
     let file = reviewed_file::ReviewedFile::unreviewed(path.clone());
     let options = upload_options(3, true);
     // Send hands the pending file and the chosen options to the worker.
-    match upload_command(Some(file.clone()), options, true) {
-        Some(WorkerCommand::AttachFile(sent, sent_options)) => {
+    let context = SendContext::default();
+    match upload_command(Some(file.clone()), options, context.clone(), true) {
+        Some(WorkerCommand::AttachFile(sent, sent_options, _)) => {
             assert_eq!(sent.path(), path);
             assert_eq!(sent_options, options);
         }
         _ => panic!("send must start the upload"),
     }
     // Cancel starts nothing, and nor does Send with no pending file.
-    assert!(upload_command(Some(file), options, false).is_none());
-    assert!(upload_command(None, options, true).is_none());
+    assert!(upload_command(Some(file), options, context.clone(), false).is_none());
+    assert!(upload_command(None, options, context, true).is_none());
 }
 
 #[test]
@@ -21279,7 +21282,7 @@ fn sending_a_message_asks_for_the_focus_in_the_compose_field() {
         assert_eq!(ui.get_compose_text(), "");
         assert!(matches!(
             worker_rx.try_recv(),
-            Ok(WorkerCommand::SendMessage { body: sent }) if sent == body
+            Ok(WorkerCommand::SendMessage { body: sent, .. }) if sent == body
         ));
     }
 }
@@ -21325,7 +21328,7 @@ fn a_message_is_queued_while_the_history_write_is_delayed() {
         ui.invoke_send_chat_message(body.into());
         assert!(matches!(
             worker_rx.try_recv(),
-            Ok(WorkerCommand::SendMessage { body: sent }) if sent == body
+            Ok(WorkerCommand::SendMessage { body: sent, .. }) if sent == body
         ));
     }
     // No save can finish, and the writer still holds the entries.
@@ -21424,7 +21427,7 @@ fn typing_continues_after_a_bracket_and_after_enter() {
     // Each typed key also queues a draft update: keep only the sent bodies.
     let sent: Vec<String> = std::iter::from_fn(|| worker_rx.try_recv().ok())
         .filter_map(|command| match command {
-            WorkerCommand::SendMessage { body } => Some(body),
+            WorkerCommand::SendMessage { body, .. } => Some(body),
             _ => None,
         })
         .collect();
@@ -21503,7 +21506,7 @@ fn typing_continues_after_each_send_path_in_every_compose_context() {
         let mut sent: Vec<String> = Vec::new();
         let mut drain = |sent: &mut Vec<String>| {
             while let Ok(command) = worker_rx.try_recv() {
-                if let WorkerCommand::SendMessage { body } = command {
+                if let WorkerCommand::SendMessage { body, .. } = command {
                     sent.push(body);
                 }
             }

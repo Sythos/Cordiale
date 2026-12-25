@@ -48,6 +48,7 @@ pub(crate) async fn handle_select_query(
     refresh_network_groups(state, ui);
     push_mute_bar(state, ui);
     show_query_window(state, ui, &query, &key);
+    acknowledge_window_switch(state, ui);
     sync_window_ignores(state, ui).await;
 
     // Cicchetto loads the latest page when a query is selected, independently
@@ -269,8 +270,8 @@ pub(crate) fn show_query_window(
     let (label, peer_nick) = query_label(state, query);
     let window_status = window_status_for(state);
     let chat_state = crate::e2e_runtime::plain_entry_state_key(state, &query.network);
-    let source_network = query.network.clone();
-    let source_target = query.target_nick.clone();
+    // The exact key of the open window: a send is checked against it.
+    let (source_network, source_target) = key.clone();
     push_peer_away_banner(state, ui);
     push_shared_channels(state, ui, &query.network, &peer_nick);
     let history_refused = query_history_refused(state, query);

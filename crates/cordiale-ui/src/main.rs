@@ -72,6 +72,7 @@ mod reconnect_join;
 mod reply;
 mod reply_presence;
 mod reviewed_file;
+mod send_context;
 mod side_whois;
 mod slash;
 mod startup;
@@ -148,6 +149,7 @@ use history_requests::*;
 use mentions::*;
 use queries::*;
 use reconnect_join::{JoinOrigin, PendingReconnectJoin, ReconnectJoinOutcome};
+use send_context::*;
 use side_whois::*;
 use slash::*;
 use ui_callbacks::*;
@@ -357,15 +359,19 @@ enum WorkerCommand {
     UmodeClose,
     DismissPeerAway,
     ToggleNetwork(String),
+    /// A line for the window in `context`. `composer` is set for the text
+    /// of the compose box.
     SendMessage {
         body: String,
+        context: SendContext,
+        composer: bool,
     },
     /// Sends a command from the centered Services console.
     ServiceConsoleSend(String),
     /// Stops mirroring notices into the Services console.
     ServiceConsoleClose,
-    /// A picked file and what was chosen for it.
-    AttachFile(reviewed_file::ReviewedFile, UploadOptions),
+    /// A picked file, what was chosen for it, and the window it is for.
+    AttachFile(reviewed_file::ReviewedFile, UploadOptions, SendContext),
     /// A file of a locked window that is sealed and uploaded: its descriptor
     /// goes to the peer through the engine.
     E2eFileReady {
@@ -377,7 +383,6 @@ enum WorkerCommand {
         ttl: Option<i64>,
         confirm: bool,
     },
-    ComposeTextChanged(String),
     /// Reply on a chat row: the author's nick and the raw message body.
     ReplyToMessage {
         nick: String,
@@ -1819,6 +1824,8 @@ struct WindowState {
     current_query: bool,
     current_query_ready: bool,
     current_channel: Option<(String, String)>,
+    /// A window request of the user that the UI still waits for.
+    switch_unacknowledged: bool,
     /// Whether the connected chat pane is currently shown, and whether its
     /// ListView follows the newest row. Read state advances only in this case.
     chat_visible: bool,
@@ -2153,6 +2160,7 @@ impl WorkerState {
                 current_query: false,
                 current_query_ready: false,
                 current_channel: None,
+                switch_unacknowledged: false,
                 chat_visible: false,
                 chat_follow_bottom: true,
                 e2e_send_confirmed: std::collections::HashSet::new(),
@@ -2434,8 +2442,10 @@ async fn run_worker(
                         });
                     }
                     Some(WorkerCommand::SelectChannel { network, channel }) => {
+                        state.windows.switch_unacknowledged = true;
                         write_back_read_cursor(&mut state);
                         handle_select_channel(&mut state, &ui, network, channel).await;
+                        acknowledge_window_switch(&mut state, &ui);
                     }
                     Some(WorkerCommand::ChatReadStateChanged {
                         visible,
@@ -2460,14 +2470,18 @@ async fn run_worker(
                         unread_divider::mark_row_visible(&mut state, &ui, &id);
                     }
                     Some(WorkerCommand::SelectNetwork(network)) => {
+                        state.windows.switch_unacknowledged = true;
                         run_select_network(&mut state, &ui, network).await;
+                        acknowledge_window_switch(&mut state, &ui);
                     }
                     Some(WorkerCommand::PartChannel { network, channel }) => {
                         handle_part_channel(&mut state, &ui, network, channel, None).await;
                     }
                     Some(WorkerCommand::SelectQuery { network, nick }) => {
+                        state.windows.switch_unacknowledged = true;
                         write_back_read_cursor(&mut state);
                         handle_select_query(&mut state, &ui, network, nick).await;
+                        acknowledge_window_switch(&mut state, &ui);
                     }
                     Some(WorkerCommand::CloseQuery { network, nick }) => {
                         if !close_locked_query(&mut state, &ui, &network, &nick) {
@@ -2630,15 +2644,17 @@ async fn run_worker(
                         *expanded = !*expanded;
                         refresh_network_groups(&state, &ui);
                     }
-                    Some(WorkerCommand::AttachFile(file, options)) => {
-                        handle_attach_file(
-                            &mut state,
-                            &ui,
-                            file,
-                            options,
-                            (&worker_self, Arc::clone(&shrink_notices)),
-                        )
-                        .await;
+                    Some(WorkerCommand::AttachFile(file, options, context)) => {
+                        if upload_still_applies(&state, &ui, &file, &context) {
+                            handle_attach_file(
+                                &mut state,
+                                &ui,
+                                file,
+                                options,
+                                (&worker_self, Arc::clone(&shrink_notices)),
+                            )
+                            .await;
+                        }
                     }
                     Some(WorkerCommand::E2eFileReady {
                         network,
@@ -2651,24 +2667,18 @@ async fn run_worker(
                     Some(WorkerCommand::UploadPrefsChanged { ttl, confirm }) => {
                         run_upload_prefs_changed(&mut state, ttl, confirm).await;
                     }
-                    Some(WorkerCommand::SendMessage { body }) => {
-                        handle_send_message(&mut state, &ui, body).await;
-                        if let Some(key) = state.windows.current_channel.clone() {
-                            state.transcript.drafts.remove(&key);
-                            state.transcript.reply_contexts.remove(&key);
-                        }
-                        reply_presence::push_reply_presence(&state, &ui);
+                    Some(WorkerCommand::SendMessage {
+                        body,
+                        context,
+                        composer,
+                    }) => {
+                        handle_send_request(&mut state, &ui, body, context, composer).await;
                     }
                     Some(WorkerCommand::ServiceConsoleSend(command)) => {
                         send_service_console_command(&mut state, &ui, command, true).await;
                     }
                     Some(WorkerCommand::ServiceConsoleClose) => {
                         state.service_console = None;
-                    }
-                    Some(WorkerCommand::ComposeTextChanged(text)) => {
-                        if let Some(key) = state.windows.current_channel.clone() {
-                            reply_presence::store_draft(&mut state, &ui, key, text);
-                        }
                     }
                     // A draft the worker was told about for the window it
                     // belongs to, not for whichever one is open by now.
@@ -6391,7 +6401,11 @@ fn confirm_and_attach(
     }
     let options = upload_options(ui.get_pref_upload_ttl_index(), ui.get_pref_shrink_videos());
     let file = reviewed_file::ReviewedFile::unreviewed(path);
-    let _ = tx.send(WorkerCommand::AttachFile(file, options));
+    let _ = tx.send(WorkerCommand::AttachFile(
+        file,
+        options,
+        SendContext::of_ui(ui),
+    ));
 }
 
 /// Takes the size of the file for the open confirmation (read on a background
@@ -6573,7 +6587,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
             temp_files::discard_generated(file.path());
         }
     }
-    if let Some(command) = upload_command(file, options, send) {
+    if let Some(command) = upload_command(file, options, SendContext::of_ui(ui), send) {
         let _ = tx.send(command);
     }
 }
@@ -6597,10 +6611,11 @@ fn upload_options(ttl_index: i32, shrink: bool) -> UploadOptions {
 fn upload_command(
     file: Option<reviewed_file::ReviewedFile>,
     options: UploadOptions,
+    context: SendContext,
     send: bool,
 ) -> Option<WorkerCommand> {
     match file {
-        Some(file) if send => Some(WorkerCommand::AttachFile(file, options)),
+        Some(file) if send => Some(WorkerCommand::AttachFile(file, options, context)),
         _ => None,
     }
 }
