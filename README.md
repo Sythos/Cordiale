@@ -7,9 +7,14 @@ It doesn't speak IRC directly: it uses REST and Phoenix Channels/WebSocket
 per Grappa's documented client protocol. It keeps pace with Cicchetto's
 everyday features without bringing a browser engine to chat.
 
+**macOS support ended on 25 December 2026.** The macOS runners on the current
+GitHub Free plan are difficult to maintain. Future release packages and CI jobs
+do not support macOS. Published releases and their macOS assets stay unchanged
+on the [Releases page](https://github.com/Sythos/Cordiale/releases).
+
 ## Why Cordiale
 
-Some of us just want to sit on Grappa without hauling a full browser engine along for the ride. Gecko, WebKit, Chromium — doesn't matter which one, even the "vanilla" build with zero bloatware still helps itself to 700–800MB of RAM just to render some chat. Cordiale's whole pitch is being the cheap-on-resources alternative: Rust and Slint give it enough cross-compile flexibility to cover Windows on both x64 and ARM64 (yes, Surface people, you're covered), a handful of popular Linux distros as proper native packages, macOS on both Apple Silicon and Intel, and the usual adaptable `.tar.gz` for whichever distro didn't make the automated build lineup.
+Some of us just want to sit on Grappa without hauling a full browser engine along for the ride. Gecko, WebKit, Chromium — doesn't matter which one, even the "vanilla" build with zero bloatware still helps itself to 700–800MB of RAM just to render some chat. Cordiale's whole pitch is being the cheap-on-resources alternative: Rust and Slint give it enough cross-compile flexibility to cover Windows on both x64 and ARM64 (yes, Surface people, you're covered), a handful of popular Linux distros as proper native packages, and the usual adaptable `.tar.gz` for whichever distro didn't make the automated build lineup.
 
 ## The wider Grappa ecosystem
 
@@ -47,7 +52,7 @@ pick, as in Cicchetto.
 
 In the chat, a message is selectable in place, also with links or mixed
 colors: drag over the time, the nick or the text, or use Shift with the arrow
-keys, then press Ctrl+C (Cmd+C on macOS). A plain click on a nick still opens
+keys, then press Ctrl+C. A plain click on a nick still opens
 its action. In a row with a link and a sender, or in a join, part or quit row
 with a link, the text input takes the clicks: right-click the row and pick the
 link to open it. A row that mixes bold and plain text shows all its text in
@@ -57,7 +62,7 @@ Ctrl+C copies them with time and nick, and Escape drops the pick.
 
 **Actions → Copy text** stays available. This read-only
 snapshot contains the currently loaded messages with timestamps and nicknames.
-Select with the mouse or keyboard and use **Copy** or Ctrl+C (Cmd+C on macOS).
+Select with the mouse or keyboard and use **Copy** or Ctrl+C.
 **Back** or Escape returns to the chat; its formatted messages and links stay intact.
 
 Right-click a join, part or quit row to open the user menu for the nick of that
@@ -92,10 +97,9 @@ reliably says "Not available"; the keyboard layout is only read on Windows,
 and the input method isn't detected yet.
 
 Cordiale keeps its files where each platform expects them: settings and
-servers in the config folder (`~/.config/cordiale`, `%APPDATA%\Cordiale`,
-`~/Library/Application Support/Cordiale`), the keyring fallback in the local
-data folder and the log in the state or log folder (`~/.local/state/cordiale`,
-`%LOCALAPPDATA%\Cordiale`, `~/Library/Logs/Cordiale`). An older `~/.cordiale`
+servers in the config folder (`~/.config/cordiale`, `%APPDATA%\Cordiale`),
+the keyring fallback in the local data folder and the log in the state or log
+folder (`~/.local/state/cordiale`, `%LOCALAPPDATA%\Cordiale`). An older `~/.cordiale`
 folder is copied across on the first start (each file is checked, then the old
 ones are removed; if that fails the old folder stays in use and the Debug page
 says so). Files are written atomically and, on Unix, privately (folders 0700,
@@ -116,11 +120,13 @@ is drawn behind the window, full-bleed or tiled at the theme's opacity, and
 the member list colors op, halfop and voice markers with the theme's role
 colors.
 
-At launch Cordiale signs in automatically with the last remembered profile,
-using its Grappa bearer or the login password kept in the OS keyring if the
+At launch Cordiale signs in automatically with the last profile you signed in
+with. The sign-in form shows the same profile. If the server has no such
+profile, both use the first remembered profile of that server. Cordiale uses
+its Grappa bearer, or the login password kept in the OS keyring if the
 bearer is rejected. It restores the last selected channel when that channel
 is still joined. The login password stays in the native keyring (Windows
-Credential Manager, macOS Keychain, or Linux Secret Service), never in
+Credential Manager or Linux Secret Service), never in
 Cordiale's own files; without a keyring it is not stored. The Disconnect
 button in the Account card of the Home pane, or Switch account in the
 Actions menu, signs out and turns off automatic sign-in until the next
@@ -147,12 +153,12 @@ Cordiale also covers:
   `webauthn.dll` (Windows Hello, security keys, a phone): passkey as second
   factor, passwordless sign-in from the connect screen, and in Settings >
   Security adding a passkey, changing the passkey mode and turning on
-  passwordless. Testers confirmed adding and changing a passkey on Windows
-  and macOS. Client token management and account deletion stay in Cicchetto,
+  passwordless. Testers confirmed adding and changing a passkey on Windows.
+  Client token management and account deletion stay in Cicchetto,
   and a scoped client token cannot use Grappa's account-security endpoints.
   Builds made with the optional `ctap-hid` cargo feature do the same on
-  Linux and macOS with a USB security key and its PIN (CI builds and lints
-  it on Linux and macOS; the release packages leave it off). Elsewhere, passkey-only sign-in still
+  Linux with a USB security key and its PIN (CI builds and lints
+  it on Linux; the release packages leave it off). Elsewhere, passkey-only sign-in still
   needs a share link or client token from Cicchetto; an account whose
   passkey is backed by recovery codes can sign
   in with one of those, and a passwordless account can sign in from the
@@ -296,10 +302,10 @@ Cordiale also covers:
 ## Known gaps
 
 - **Platform limits:**
-  - Files dropped on the window reach Cordiale on Windows, macOS and X11,
+  - Files dropped on the window reach Cordiale on Windows and X11,
     not on Wayland, where the windowing layer doesn't report them.
-  - The unread badge is drawn only on the Windows taskbar; macOS and Linux
-    show the count in the window title.
+  - The unread badge is drawn only on the Windows taskbar; Linux
+    shows the count in the window title.
   - Themes restyle the window, chat and member list, while buttons and
     menus keep Slint's own widget style in its dark or light variant.
 
@@ -338,8 +344,8 @@ cargo build --release --package cordiale-ui
   `docs/packaging-windows.md` and `docs/packaging-linux.md`), and
   `packaging/check-linux-deps.sh`, which
   maps the binary's shared libraries to each distro's package names;
-- `.github/workflows` — CI (formatting, clippy and tests on Linux, Windows and
-  macOS, plus the `ctap-hid` feature) and the release packaging;
+- `.github/workflows` — CI (formatting, clippy and tests on Linux and Windows,
+  plus the `ctap-hid` feature) and the release packaging;
 - `docs/` — technical documentation: Grappa protocol contract
   (`protocol-notes.md`), feature matrix (`feature-matrix.md`), packaging
   notes, how to [install a release](docs/installation.md), and a

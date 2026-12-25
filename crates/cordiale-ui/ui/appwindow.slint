@@ -3829,6 +3829,8 @@ export component AppWindow inherits Window {
             return @tr("Type /e2e channel in a channel window.");
         } else if status-kind == "e2e-text-only" {
             return @tr("An encrypted chat takes text and files only. Nothing was sent.");
+        } else if status-kind == "e2e-file-text-only" {
+            return @tr("An encrypted channel takes text only, so no file was uploaded.");
         } else if status-kind == "e2e-file-unsupported-server" {
             return @tr("This server cannot store encrypted files, so {} was not sent.", status-attach-name);
         } else if status-kind == "e2e-file-strip-failed" {
@@ -4122,6 +4124,8 @@ export component AppWindow inherits Window {
             return @tr("Grappa is busy right now. Try again in a moment.");
         } else if status-kind == "recovery-failed" {
             return @tr("Couldn't sign in with that recovery code. Try again.");
+        } else if status-kind == "server-url-scheme" {
+            return @tr("The server address must start with one http:// or https:// scheme, or with no scheme.");
         } else if status-kind == "server-url-unsafe" {
             return @tr("The server address is not valid. Remove any user name, password, query or fragment from it.");
         } else if status-kind == "share-invalid" {

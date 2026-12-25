@@ -13,6 +13,20 @@ pub(crate) fn flatten_compose_lines(text: &str) -> String {
         .join(" ")
 }
 
+/// Stops the player and drops the data of the item in the viewer: the file
+/// bytes, the picture, the text, the link and the names. A save holds the
+/// media slot until it ends, so this never cuts a save short.
+pub(crate) fn release_media_viewer(ui: &AppWindow) {
+    media_player::end();
+    media_save::forget();
+    ui.set_media_saveable(false);
+    ui.set_media_image(slint::Image::default());
+    ui.set_media_text("".into());
+    ui.set_media_url("".into());
+    ui.set_media_title("".into());
+    ui.set_media_error("".into());
+}
+
 /// Radio playback and stations, plus the font size setting.
 pub(crate) fn register_radio_callbacks(
     ui: &AppWindow,
@@ -614,6 +628,10 @@ pub(crate) fn register_navigation_callbacks(
         history_for_disconnect.borrow_mut().clear();
         usage_for_disconnect.borrow_mut().clear();
         if let Some(ui) = weak_for_disconnect.upgrade() {
+            // The viewer data belongs to this account, also when the viewer
+            // is closed.
+            release_media_viewer(&ui);
+            // This also removes the share link.
             reset_security_page(&ui);
             reset_identity_view(&ui, "");
             // A copy that is still running must not open the popup later.
@@ -1159,9 +1177,12 @@ pub(crate) fn register_link_callbacks(
             player.set_volume(audio_output::media_gain(volume));
         }
     });
-    ui.on_media_closed(|| {
+    let weak_for_media_close = ui.as_weak();
+    ui.on_media_closed(move || {
         media_player::invalidate_links();
-        media_player::end();
+        if let Some(ui) = weak_for_media_close.upgrade() {
+            release_media_viewer(&ui);
+        }
     });
 
     ui.on_credits_link_clicked(|href| open_in_browser(&href));
@@ -1237,9 +1258,11 @@ pub(crate) fn register_attach_callbacks(
         let Some(ui) = weak_for_attach.upgrade() else {
             return;
         };
-        // The native file picker and the confirmation are modal and must run
-        // on the UI thread (a requirement on macOS); the upload itself
-        // happens in the worker.
+        // The native file picker and the confirmation are modal and run on
+        // the UI thread; the upload itself happens in the worker.
+        if refuse_text_only_upload(&ui) {
+            return;
+        }
         let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
@@ -1262,7 +1285,7 @@ pub(crate) fn register_attach_callbacks(
     });
 
     // Files dropped on the window go through the paperclip's flow, like
-    // Cicchetto's drop zone. Winit reports them (Windows, macOS, X11);
+    // Cicchetto's drop zone. Winit reports them (Windows, X11);
     // the confirmation runs once the event has been handled.
     {
         use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
@@ -1292,7 +1315,7 @@ pub(crate) fn register_composer_callbacks(
     input_history: &Rc<RefCell<input_history::InputHistory>>,
     command_usage: &Rc<RefCell<command_usage::CommandUsage>>,
 ) {
-    // Ctrl+V (Cmd+V) in the compose box: an image on the clipboard is
+    // Ctrl+V in the compose box: an image on the clipboard is
     // uploaded like a picked file, and a multi-line text can go up as a .txt
     // instead of being flattened into one message. Plain text pastes as
     // usual.

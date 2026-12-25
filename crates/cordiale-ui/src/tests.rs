@@ -166,8 +166,13 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
             assert!(ui.get_upload_confirm_open());
             assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
             assert!(!ui.get_upload_confirm_ready());
-            // No event loop runs here: hand over the private copy directly.
+            // No event loop runs here: hand over the size and the private
+            // copy directly.
             let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+            finish_preflight(&ui, path.clone(), generation, attach_file_len(&path));
+            // An encrypted video without the encoder gets no copy.
+            let copying = ATTACH_REQUEST.with(|request| request.borrow().copying.is_some());
+            assert_eq!(copying, !encrypted || encoder);
             let captured = reviewed_file::ReviewedFile::capture(path.clone());
             finish_capture(&ui, path.clone(), generation, captured);
             assert!(ui.get_upload_confirm_ready());
@@ -183,6 +188,83 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
             assert!(!ui.get_upload_confirm_open());
         }
     }
+}
+
+#[test]
+fn a_text_only_channel_refuses_a_file_before_the_copy() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    ui.set_current_query(true);
+    ui.set_current_query_locked(true);
+    // The paperclip and the drop zone, with and without the question.
+    for confirm in [false, true] {
+        ui.set_pref_upload_confirm(confirm);
+        ui.set_current_query_peer_nick("#chan".into());
+        ui.set_status_kind("".into());
+        assert!(refuse_text_only_upload(&ui));
+        confirm_and_attach(&ui, &tx, path.clone());
+        assert_eq!(ui.get_status_kind(), "e2e-file-text-only");
+        assert!(!ui.get_upload_confirm_open());
+        assert!(rx.try_recv().is_err());
+    }
+    // An encrypted private query takes the file.
+    ui.set_pref_upload_confirm(false);
+    ui.set_current_query_peer_nick("bob".into());
+    assert!(!refuse_text_only_upload(&ui));
+    confirm_and_attach(&ui, &tx, path.clone());
+    assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
+}
+
+/// Gives `path` to the upload of the locked window of `name` on `libera`.
+async fn attach_in_locked_window(
+    state: &mut WorkerState,
+    name: &str,
+    path: std::path::PathBuf,
+    worker: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+) {
+    state.windows.current_query = true;
+    state.windows.current_channel = Some((
+        "libera".to_string(),
+        cordiale_core::e2e_engine::locked_label(name),
+    ));
+    handle_attach_file(
+        state,
+        &slint::Weak::<AppWindow>::default(),
+        reviewed_file::ReviewedFile::unreviewed(path),
+        upload_options(0, false),
+        (worker, Arc::default()),
+    )
+    .await;
+}
+
+#[test]
+fn only_an_encrypted_private_query_posts_a_file() {
+    let (url, seen) = recording_server_with(|_| (500, ""));
+    let (mut state, dir) = key_request_state(&url);
+    state.conn.server_protocol_version = Some(e2e_files::ENCRYPTED_UPLOAD_PROTOCOL);
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    network_test_runtime().block_on(async {
+        attach_in_locked_window(&mut state, "#chan", path.clone(), &tx).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(seen.lock().expect("log").is_empty());
+
+        attach_in_locked_window(&mut state, "bob", path.clone(), &tx).await;
+        for _ in 0..500 {
+            if !seen.lock().expect("log").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    let log = seen.lock().expect("log");
+    assert_eq!(log.len(), 1);
+    assert!(log[0].0.starts_with("POST /api/uploads/encrypted "));
 }
 
 #[test]
@@ -8204,7 +8286,6 @@ fn chat_row_keyboard_and_mouse_selection_copy_only_the_selected_text() {
             ui.window()
                 .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
         }
-        // Slint reports the Command key on macOS as Control.
         let shortcut = Key::Control;
         let clipboard = Rc::new(RefCell::new(String::new()));
         slint::platform::set_platform(Box::new(Headless(clipboard.clone()))).unwrap();
@@ -15335,6 +15416,78 @@ fn only_a_clean_typed_address_passes_the_server_url_check() {
 }
 
 #[test]
+fn server_url_schemes_ignore_case() {
+    for (typed, expected) in [
+        ("HTTPS://irc.sythos.dev", "https://irc.sythos.dev"),
+        ("HtTpS://irc.sythos.dev/", "https://irc.sythos.dev"),
+        ("HTTP://irc.sythos.dev:6680", "http://irc.sythos.dev:6680"),
+        (
+            " Http://irc.sythos.dev:6680/grappa// ",
+            "http://irc.sythos.dev:6680/grappa",
+        ),
+    ] {
+        assert_eq!(server_url_problem(&typed_server_url(typed)), None);
+        assert_eq!(normalize_server_url(typed), expected, "{typed}");
+    }
+}
+
+#[test]
+fn server_url_without_a_scheme_gets_https_and_keeps_port_and_path() {
+    for (typed, expected) in [
+        ("localhost:4000", "https://localhost:4000"),
+        ("[::1]:4000", "https://[::1]:4000"),
+        (
+            "irc.sythos.dev:8443/grappa/",
+            "https://irc.sythos.dev:8443/grappa",
+        ),
+    ] {
+        assert_eq!(server_url_problem(&typed_server_url(typed)), None);
+        assert_eq!(normalize_server_url(typed), expected, "{typed}");
+    }
+}
+
+#[test]
+fn unsupported_server_url_schemes_are_refused() {
+    for typed in [
+        "ftp://irc.sythos.dev",
+        "WSS://irc.sythos.dev",
+        "file:///etc/hosts",
+        "http:/irc.sythos.dev",
+        "HTTPS:/irc.sythos.dev",
+        "https://HTTP://irc.sythos.dev",
+    ] {
+        assert_eq!(
+            server_url_problem(&typed_server_url(typed)),
+            Some("server-url-scheme"),
+            "{typed}"
+        );
+    }
+}
+
+#[test]
+fn rest_and_websocket_use_the_same_host_and_port() {
+    for (typed, rest, socket) in [
+        (
+            "HTTPS://irc.sythos.dev:8443/grappa",
+            "https://irc.sythos.dev:8443/grappa",
+            "wss://irc.sythos.dev:8443/grappa",
+        ),
+        (
+            "Http://localhost:4000/",
+            "http://localhost:4000",
+            "ws://localhost:4000",
+        ),
+    ] {
+        let base = normalize_server_url(typed);
+        assert_eq!(base, rest);
+        assert_eq!(
+            to_ws_url(&base),
+            format!("{socket}/socket/websocket?vsn=2.0.0&client_proto={CLIENT_PROTOCOL_VERSION}")
+        );
+    }
+}
+
+#[test]
 fn to_ws_url_upgrades_https_to_wss() {
     assert_eq!(
         to_ws_url("https://irc.sindro.me"),
@@ -18360,6 +18513,127 @@ fn media_save_writes_the_open_image_and_reports_outcomes() {
     media_save::forget();
 }
 
+/// Writes two bytes, then fails like a full disk.
+fn write_two_bytes_then_fail(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    file.write_all(&bytes[..2])?;
+    Err(std::io::Error::other("disk full"))
+}
+
+/// The names of all entries in `dir`, sorted.
+fn entry_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("folder")
+        .map(|entry| {
+            let name = entry.expect("entry").file_name();
+            name.to_string_lossy().into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn media_save_leaves_no_partial_file_after_a_failed_write() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path();
+    media_save::remember("png", vec![1, 2, 3, 4]);
+
+    assert_eq!(
+        media_save::save_to_dir_with(dir, "photo.png", write_two_bytes_then_fail),
+        media_save::Outcome::Failed
+    );
+    assert!(entry_names(dir).is_empty());
+    assert!(media_save::saved_dir().is_none());
+
+    // The retry gets the original name.
+    assert_eq!(
+        media_save::save_to_dir(dir, "photo.png"),
+        media_save::Outcome::Done
+    );
+    assert_eq!(entry_names(dir), ["photo.png"]);
+
+    // A failed second save keeps the complete file.
+    media_save::remember("png", vec![5, 6, 7]);
+    assert_eq!(
+        media_save::save_to_dir_with(dir, "photo.png", write_two_bytes_then_fail),
+        media_save::Outcome::Failed
+    );
+    assert_eq!(entry_names(dir), ["photo.png"]);
+    assert_eq!(
+        std::fs::read(dir.join("photo.png")).expect("first file"),
+        vec![1, 2, 3, 4]
+    );
+    media_save::forget();
+}
+
+#[test]
+fn media_direct_write_removes_only_the_file_that_it_created() {
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path();
+    let target = dir.join("photo.png");
+
+    let failed = media_save::create_and_write(&target, &[1, 2, 3], write_two_bytes_then_fail);
+    assert_eq!(
+        failed.map_err(|err| err.kind()),
+        Err(std::io::ErrorKind::Other)
+    );
+    assert!(entry_names(dir).is_empty());
+
+    std::fs::write(&target, [9]).expect("earlier file");
+    let taken = media_save::create_and_write(&target, &[1, 2, 3], write_two_bytes_then_fail);
+    assert_eq!(
+        taken.map_err(|err| err.kind()),
+        Err(std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(&target).expect("earlier file"), vec![9]);
+}
+
+#[test]
+fn closing_the_media_viewer_releases_the_media_data() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+    register_link_callbacks(&ui, &worker_tx);
+    let folder = tempfile::tempdir().expect("test folder");
+
+    let bytes: Arc<[u8]> = Arc::from(vec![1u8, 2, 3]);
+    let held = Arc::downgrade(&bytes);
+    media_save::remember("png", bytes);
+    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(2, 2);
+    ui.set_media_image(slint::Image::from_rgba8(pixels));
+    ui.set_media_text("text of the earlier item".into());
+    ui.set_media_url("https://example.org/a.png".into());
+    ui.set_media_title("a.png".into());
+    ui.set_media_saveable(true);
+    assert_eq!(
+        media_save::save_to_dir(folder.path(), "a.png"),
+        media_save::Outcome::Done
+    );
+    assert!(held.upgrade().is_some());
+
+    ui.invoke_media_closed();
+
+    assert!(held.upgrade().is_none());
+    assert_eq!(ui.get_media_image().size().width, 0);
+    assert_eq!(ui.get_media_text().as_str(), "");
+    assert_eq!(ui.get_media_url().as_str(), "");
+    assert_eq!(ui.get_media_title().as_str(), "");
+    assert!(!ui.get_media_saveable());
+    assert!(media_save::saved_dir().is_none());
+    // The finished save stays complete.
+    assert_eq!(
+        std::fs::read(folder.path().join("a.png")).expect("saved file"),
+        vec![1, 2, 3]
+    );
+}
+
 #[test]
 fn media_open_download_folder_uses_the_saved_folder_only() {
     let _guard = MEDIA_SAVE_TEST_LOCK
@@ -19016,7 +19290,7 @@ fn saved_input_history_keeps_sixteen_entries() {
     }
     drop(history);
     let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
-    let saved = store.entries("account", "libera", "#rust");
+    let saved = store.entries("account", "libera", "#rust").unwrap();
     assert_eq!(saved.len(), 16);
     assert_eq!(saved.first().map(String::as_str), Some("entry 1"));
     assert_eq!(saved.last().map(String::as_str), Some("entry 16"));
@@ -19109,10 +19383,56 @@ fn sign_out_keeps_the_history_of_the_next_account_in_the_same_run() {
 
     let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
     assert_eq!(
-        store.entries("account-b", "libera", "#rust"),
+        store.entries("account-b", "libera", "#rust").unwrap(),
         ["one", "two", "three"]
     );
-    assert!(store.entries("account-a", "libera", "#rust").is_empty());
+    assert!(store
+        .entries("account-a", "libera", "#rust")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_failed_history_read_does_not_replace_the_saved_lists() {
+    let path = history_store_path("read-error");
+    let aside = path.with_file_name("saved.json");
+    let key = history_key("libera", "#rust");
+    let mut setup = persistent_history(&path, "account-a");
+    setup.record(&key, "one");
+    setup.bind_account("account-b");
+    setup.record(&key, "theirs");
+    drop(setup);
+    let bytes = std::fs::read(&path).unwrap();
+
+    // A folder at the path of the file makes every read fail.
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut history = persistent_history(&path, "account-a");
+    let mut console = ServiceCommandHistory::default();
+    console.open_with(
+        cordiale_core::input_history_store::InputHistoryStore::at(path.clone()),
+        "account-a",
+        "libera",
+        "NickServ",
+    );
+    history.record(&key, "two");
+    history.sign_out("account-c");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    console.record("info alice");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // The next read succeeds: the saved entries stay before the new ones.
+    history.record(&key, "three");
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
+    assert_eq!(
+        store.entries("account-a", "libera", "#rust").unwrap(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(
+        store.entries("account-b", "libera", "#rust").unwrap(),
+        ["theirs"]
+    );
 }
 
 #[test]
@@ -21594,6 +21914,119 @@ fn the_lifetime_picked_during_the_copy_stays() {
     assert_eq!(ui.get_upload_confirm_ttl_index(), 2);
 }
 
+/// A file of `len` bytes, without the cost of writing them.
+fn sized_file(dir: &std::path::Path, name: &str, len: u64) -> std::path::PathBuf {
+    let path = dir.join(name);
+    let file = std::fs::File::create(&path).expect("create");
+    file.set_len(len).expect("size");
+    path
+}
+
+fn attach_cancel_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    ATTACH_REQUEST.with(|request| std::sync::Arc::clone(&request.borrow().cancel))
+}
+
+#[test]
+fn replace_and_cancel_stop_the_copy_that_nobody_waits_for() {
+    use std::sync::atomic::Ordering;
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    let mut flags = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let path = sized_file(dir.path(), name, 8 * 1024 * 1024);
+        confirm_and_attach(&ui, &tx, path);
+        flags.push(attach_cancel_flag());
+    }
+    assert!(flags[0].load(Ordering::Relaxed));
+    assert!(flags[1].load(Ordering::Relaxed));
+    assert!(!flags[2].load(Ordering::Relaxed));
+    finish_upload_confirm(&ui, &tx, false);
+    assert!(flags[2].load(Ordering::Relaxed));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_refused_file_gets_no_copy() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    UI_UPLOAD_LIMITS.with(|limits| {
+        *limits.borrow_mut() = Some(UploadLimits {
+            host: "embedded".into(),
+            image_bytes: 10,
+            video_bytes: 10,
+            video_seconds: None,
+            document_bytes: 10,
+            audio_bytes: 10,
+        });
+    });
+    ui.set_server_upload_limits_known(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    // The type needs no read of the file: no popup opens.
+    let path = sized_file(dir.path(), "large.exe", 8 * 1024 * 1024);
+    confirm_and_attach(&ui, &tx, path);
+    assert_eq!(ui.get_status_kind(), "attach-unsupported-type");
+    assert!(!ui.get_upload_confirm_open());
+    assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
+    let large = sized_file(dir.path(), "large.txt", 8 * 1024 * 1024);
+    let missing = dir.path().join("missing.txt");
+    for (path, kind) in [(large, "attach-too-large"), (missing, "attach-read-failed")] {
+        confirm_and_attach(&ui, &tx, path.clone());
+        // The popup opens before anything reads the file.
+        assert!(ui.get_upload_confirm_open());
+        // No event loop runs here: hand over the size directly.
+        let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+        let len = attach_file_len(&path);
+        finish_preflight(&ui, path, generation, len);
+        assert_eq!(ui.get_status_kind(), kind);
+        assert!(!ui.get_upload_confirm_open());
+        assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_size_that_arrives_after_cancel_starts_no_copy() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = sized_file(dir.path(), "a.txt", 8 * 1024 * 1024);
+    confirm_and_attach(&ui, &tx, path.clone());
+    let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+    finish_upload_confirm(&ui, &tx, false);
+    let len = attach_file_len(&path);
+    finish_preflight(&ui, path, generation, len);
+    assert!(!ui.get_upload_confirm_open());
+    assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn the_check_before_a_copy_keeps_the_shrink_path() {
+    let video = Some(UploadCategory::Video);
+    assert_eq!(attach_refusal(video, 11, Some(10), true, false), None);
+    assert_eq!(
+        attach_refusal(video, 11, Some(10), false, false),
+        Some("attach-too-large")
+    );
+    assert_eq!(attach_refusal(video, 10, Some(10), false, false), None);
+    assert_eq!(attach_refusal(video, 11, None, false, false), None);
+    assert_eq!(
+        attach_refusal(video, 1, None, true, true),
+        Some("attach-failed")
+    );
+    assert_eq!(
+        attach_refusal(None, 1, None, true, false),
+        Some("attach-unsupported-type")
+    );
+}
+
 /// A history row of a failed DCC transfer with `event` as `meta.event`.
 fn dcc_result_row(event: Value) -> Value {
     serde_json::json!({
@@ -21694,6 +22127,47 @@ fn every_dcc_result_shape_shows_its_sentence_with_the_event_values() {
         shown_dcc_row(&ui, &dcc_result_row(nameless)).selectable_body,
         "DCC from bob, unnamed file: the offer expired."
     );
+}
+
+/// Saves the fake accounts A and B on one server, B last, then reads the
+/// file again as a restart does.
+fn servers_file_after_restart(server_url: &str) -> persistence::ServersFile {
+    let mut file = persistence::ServersFile::default();
+    file.remember_profile(server_url, "account-a");
+    file.remember_profile(server_url, "account-b");
+    let saved = serde_json::to_string(&file).unwrap();
+    serde_json::from_str(&saved).unwrap()
+}
+
+#[test]
+fn the_selected_profile_is_the_saved_profile_after_a_restart() {
+    let server_url = "https://irc.example.test";
+    let file = servers_file_after_restart(server_url);
+
+    let profile = select_saved_profile(&file, server_url).unwrap();
+
+    assert_eq!(profile.identifier, "account-b");
+    assert_eq!(profile.server_base_url, server_url);
+}
+
+#[test]
+fn an_unavailable_selection_falls_back_to_the_first_remembered_profile() {
+    let server_url = "https://irc.example.test";
+    let mut file = servers_file_after_restart(server_url);
+    let identifier = |file: &persistence::ServersFile| {
+        select_saved_profile(file, server_url).map(|profile| profile.identifier.clone())
+    };
+
+    // The selected profile is not remembered.
+    file.profiles[1].remembered = false;
+    assert_eq!(identifier(&file).as_deref(), Some("account-a"));
+
+    // The selection names a profile of another server only.
+    file.remember_profile("https://other.example.test", "account-c");
+    assert_eq!(identifier(&file).as_deref(), Some("account-a"));
+
+    file.profiles[0].remembered = false;
+    assert_eq!(identifier(&file), None);
 }
 
 #[test]
@@ -21818,6 +22292,35 @@ fn the_security_page_of_one_session_never_reaches_the_next() {
     });
     assert_eq!(ui.get_security_totp_state(), "second-account");
     assert_eq!(ui.get_security_totp_secret(), "");
+}
+
+#[test]
+fn ending_the_session_stops_the_read_cursor_retry() {
+    let (url, log) = recording_server_with(|_| (503, "{}"));
+    let runtime = network_test_runtime();
+    let _guard = runtime.enter();
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(url));
+    state.conn.token = Some("test-token".to_string());
+    assert!(write_back_read_cursor_through(&mut state, "net", "#a", 10));
+    runtime.block_on(async {
+        for _ in 0..500 {
+            if !log.lock().expect("log").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    assert_eq!(log.lock().expect("log").len(), 1);
+
+    stop_read_cursor_sync(&state);
+    state = WorkerState::new();
+    // Longer than the delay before the first retry.
+    let wait = read_cursor_sync::retry_delay(1) + std::time::Duration::from_millis(500);
+    runtime.block_on(async { tokio::time::sleep(wait).await });
+
+    assert_eq!(log.lock().expect("log").len(), 1);
+    assert!(state.windows.read_cursors.is_empty());
 }
 
 const FIRST_SERVER: &str = "https://one.example.invalid";

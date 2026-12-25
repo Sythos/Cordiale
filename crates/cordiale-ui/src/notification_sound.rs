@@ -283,8 +283,8 @@ fn audio_thread(commands: mpsc::Receiver<Command>) {
             Command::Play { sound, volume } => {
                 if device.is_none() {
                     match crate::audio_output::open_selected_sink() {
-                        Ok(sink) => {
-                            crate::audio_output::log_opened(&sink);
+                        Ok((sink, output)) => {
+                            crate::audio_output::log_opened(&sink, &output);
                             device = Some(sink);
                         }
                         Err(err) => {

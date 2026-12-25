@@ -176,6 +176,12 @@ pub(crate) fn handle_attach_locked(
     // on a failure below. A file the user picked is never removed.
     let owned = temp_files::Owned::new(reviewed.path().to_path_buf());
     let fail = |kind: &'static str| set_attach_status(ui, kind, filename.clone());
+    // The locked window of a channel takes text only: no message could carry
+    // the file, so nothing is uploaded.
+    if cordiale_core::slash::is_channel(&nick) {
+        fail("e2e-file-text-only");
+        return;
+    }
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         fail("e2e-not-ready");
         return;
@@ -536,9 +542,7 @@ fn show_decrypted(
                 if drop_if_stale(&session, written.as_deref().ok()) {
                     return;
                 }
-                media_player::end();
-                media_save::forget();
-                ui.set_media_saveable(false);
+                release_media_viewer(&ui);
                 ui.set_media_url(url.into());
                 ui.set_media_title(name.into());
                 ui.set_media_zoom(false);
@@ -571,9 +575,7 @@ fn show_decrypted(
                 if drop_if_stale(&session, None) {
                     return;
                 }
-                media_player::end();
-                media_save::forget();
-                ui.set_media_saveable(false);
+                release_media_viewer(&ui);
                 ui.set_media_url(url.into());
                 ui.set_media_title(name.into());
                 ui.set_media_zoom(false);
