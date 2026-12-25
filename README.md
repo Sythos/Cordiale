@@ -116,8 +116,10 @@ is drawn behind the window, full-bleed or tiled at the theme's opacity, and
 the member list colors op, halfop and voice markers with the theme's role
 colors.
 
-At launch Cordiale signs in automatically with the last remembered profile,
-using its Grappa bearer or the login password kept in the OS keyring if the
+At launch Cordiale signs in automatically with the last profile you signed in
+with. The sign-in form shows the same profile. If the server has no such
+profile, both use the first remembered profile of that server. Cordiale uses
+its Grappa bearer, or the login password kept in the OS keyring if the
 bearer is rejected. It restores the last selected channel when that channel
 is still joined. The login password stays in the native keyring (Windows
 Credential Manager, macOS Keychain, or Linux Secret Service), never in
