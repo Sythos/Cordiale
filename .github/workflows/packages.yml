@@ -645,7 +645,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: source
-          sparse-checkout: docs/release-notes
+          sparse-checkout: |
+            docs/release-notes
+            packaging
 
       - name: Render release notes
         id: notes
@@ -658,7 +660,9 @@ jobs:
         run: |
           template="source/docs/release-notes/${TAG}.md"
           if [[ -f "$template" ]]; then
-            sed -e "s/\${PACKAGE_VERSION}/${PACKAGE_VERSION}/g"                 -e "s/\${VERSION}/${VERSION}/g"                 -e "s/\${BUILD_ID}/${BUILD_ID}/g"                 -e "s/\${BUILD_ATTEMPT}/${BUILD_ATTEMPT}/g"                 "$template" > release-notes.md
+            # Also compares the package version with the archive names.
+            bash source/packaging/render-release-notes.sh "$template" release-notes.md release-assets
+            cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
             echo "path=release-notes.md" >> "$GITHUB_OUTPUT"
           else
             echo "path=" >> "$GITHUB_OUTPUT"
