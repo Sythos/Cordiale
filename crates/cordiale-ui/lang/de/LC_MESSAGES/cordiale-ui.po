@@ -4954,3 +4954,15 @@ msgstr "Der Name des IRC-Servers wurde nicht gefunden"
 msgctxt "AppWindow"
 msgid "The connection was closed"
 msgstr "Die Verbindung wurde geschlossen"
+
+msgctxt "AppWindow"
+msgid "The file is encrypted end to end."
+msgstr "Die Datei ist Ende-zu-Ende-verschlüsselt."
+
+msgctxt "AppWindow"
+msgid "The file is not encrypted end to end."
+msgstr "Die Datei ist nicht Ende-zu-Ende-verschlüsselt."
+
+msgctxt "AppWindow"
+msgid "The destination changed, so {} was not sent. Attach it again."
+msgstr "Das Ziel hat sich geändert, daher wurde {} nicht gesendet. Hänge die Datei erneut an."

@@ -161,8 +161,8 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
         for (query, locked) in [(true, true), (false, true), (true, false), (false, false)] {
             ui.set_current_query(query);
             ui.set_current_query_locked(locked);
-            confirm_and_attach(&ui, &tx, path.clone());
             let encrypted = query && locked;
+            attach_to(&ui, &tx, path.clone(), test_target("bob", encrypted));
             assert!(ui.get_upload_confirm_open());
             assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
             assert!(!ui.get_upload_confirm_ready());
@@ -206,7 +206,7 @@ fn a_text_only_channel_refuses_a_file_before_the_copy() {
         ui.set_current_query_peer_nick("#chan".into());
         ui.set_status_kind("".into());
         assert!(refuse_text_only_upload(&ui));
-        confirm_and_attach(&ui, &tx, path.clone());
+        attach_to(&ui, &tx, path.clone(), test_target("#chan", true));
         assert_eq!(ui.get_status_kind(), "e2e-file-text-only");
         assert!(!ui.get_upload_confirm_open());
         assert!(rx.try_recv().is_err());
@@ -215,7 +215,7 @@ fn a_text_only_channel_refuses_a_file_before_the_copy() {
     ui.set_pref_upload_confirm(false);
     ui.set_current_query_peer_nick("bob".into());
     assert!(!refuse_text_only_upload(&ui));
-    confirm_and_attach(&ui, &tx, path.clone());
+    attach_to(&ui, &tx, path.clone(), test_target("bob", true));
     assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
 }
 
@@ -231,11 +231,12 @@ async fn attach_in_locked_window(
         "libera".to_string(),
         cordiale_core::e2e_engine::locked_label(name),
     ));
+    let target = attach_target(state).expect("destination");
     handle_attach_file(
         state,
         &slint::Weak::<AppWindow>::default(),
         reviewed_file::ReviewedFile::unreviewed(path),
-        upload_options(0, false),
+        (upload_options(0, false), target),
         (worker, Arc::default()),
     )
     .await;
@@ -293,16 +294,18 @@ fn only_send_starts_an_upload() {
     let file = reviewed_file::ReviewedFile::unreviewed(path.clone());
     let options = upload_options(3, true);
     // Send hands the pending file and the chosen options to the worker.
-    match upload_command(Some(file.clone()), options, true) {
-        Some(WorkerCommand::AttachFile(sent, sent_options)) => {
+    let target = test_target("#chan", false);
+    match upload_command(Some(file.clone()), Some(target.clone()), options, true) {
+        Some(WorkerCommand::AttachFile(sent, sent_options, sent_target)) => {
+            assert_eq!(*sent_target, target);
             assert_eq!(sent.path(), path);
             assert_eq!(sent_options, options);
         }
         _ => panic!("send must start the upload"),
     }
     // Cancel starts nothing, and nor does Send with no pending file.
-    assert!(upload_command(Some(file), options, false).is_none());
-    assert!(upload_command(None, options, true).is_none());
+    assert!(upload_command(Some(file), Some(target.clone()), options, false).is_none());
+    assert!(upload_command(None, Some(target), options, true).is_none());
 }
 
 #[test]
@@ -22065,6 +22068,9 @@ fn window_waiting_for_a_copy() -> (
     let ui = AppWindow::new().unwrap();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let generation = next_preview_generation();
+    let target = test_target("#chan", false);
+    set_attach_target(&ui, Some(target.clone()));
+    set_confirm_target(target);
     ui.set_upload_confirm_open(true);
     ui.set_upload_confirm_loading(true);
     ui.set_upload_confirm_ready(false);
@@ -22164,7 +22170,7 @@ fn replace_and_cancel_stop_the_copy_that_nobody_waits_for() {
     let mut flags = Vec::new();
     for name in ["a.txt", "b.txt", "c.txt"] {
         let path = sized_file(dir.path(), name, 8 * 1024 * 1024);
-        confirm_and_attach(&ui, &tx, path);
+        attach_to(&ui, &tx, path, test_target("#chan", false));
         flags.push(attach_cancel_flag());
     }
     assert!(flags[0].load(Ordering::Relaxed));
@@ -22195,14 +22201,14 @@ fn a_refused_file_gets_no_copy() {
     let dir = tempfile::tempdir().expect("test folder");
     // The type needs no read of the file: no popup opens.
     let path = sized_file(dir.path(), "large.exe", 8 * 1024 * 1024);
-    confirm_and_attach(&ui, &tx, path);
+    attach_to(&ui, &tx, path, test_target("#chan", false));
     assert_eq!(ui.get_status_kind(), "attach-unsupported-type");
     assert!(!ui.get_upload_confirm_open());
     assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
     let large = sized_file(dir.path(), "large.txt", 8 * 1024 * 1024);
     let missing = dir.path().join("missing.txt");
     for (path, kind) in [(large, "attach-too-large"), (missing, "attach-read-failed")] {
-        confirm_and_attach(&ui, &tx, path.clone());
+        attach_to(&ui, &tx, path.clone(), test_target("#chan", false));
         // The popup opens before anything reads the file.
         assert!(ui.get_upload_confirm_open());
         // No event loop runs here: hand over the size directly.
@@ -22224,7 +22230,7 @@ fn a_size_that_arrives_after_cancel_starts_no_copy() {
     ui.set_pref_upload_confirm(true);
     let dir = tempfile::tempdir().expect("test folder");
     let path = sized_file(dir.path(), "a.txt", 8 * 1024 * 1024);
-    confirm_and_attach(&ui, &tx, path.clone());
+    attach_to(&ui, &tx, path.clone(), test_target("#chan", false));
     let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
     finish_upload_confirm(&ui, &tx, false);
     let len = attach_file_len(&path);
@@ -22784,4 +22790,179 @@ fn connect_does_not_send_the_saved_password_of_another_profile() {
         panic!("the owner of the saved password can sign in");
     };
     assert_eq!(sent, placeholder_password());
+}
+
+/// A destination on `libera` for the window `target`.
+fn test_target(target: &str, encrypted: bool) -> AttachTarget {
+    AttachTarget {
+        session: 1,
+        link: 0,
+        online: true,
+        server: "http://localhost".into(),
+        network: "libera".into(),
+        target: target.into(),
+        window: target.into(),
+        query: !target.starts_with('#'),
+        encrypted,
+    }
+}
+
+/// Attaches `path` while `target` is the current destination.
+fn attach_to(
+    ui: &AppWindow,
+    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    path: std::path::PathBuf,
+    target: AttachTarget,
+) {
+    set_attach_target(ui, Some(target.clone()));
+    confirm_and_attach(ui, tx, path, Some(target));
+}
+
+#[test]
+fn a_stale_destination_closes_the_confirmation_and_removes_the_file() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    let captured = test_target("bob", true);
+    let reconnect = AttachTarget {
+        link: 1,
+        ..captured.clone()
+    };
+    let other_network = AttachTarget {
+        network: "oftc".into(),
+        ..captured.clone()
+    };
+    // Reconnect, channel, query, network, E2E to plain and logout.
+    for changed in [
+        Some(reconnect),
+        Some(test_target("#chan", false)),
+        Some(test_target("eve", true)),
+        Some(other_network),
+        Some(test_target("bob", false)),
+        None,
+    ] {
+        let path = temp_files::private_subdir()
+            .expect("folder")
+            .join("paste.txt");
+        std::fs::write(&path, b"notes").expect("write");
+        attach_to(&ui, &tx, path.clone(), captured.clone());
+        assert_eq!(ui.get_upload_confirm_destination(), "bob (libera)");
+        assert!(ui.get_upload_confirm_e2e());
+        let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+        let reviewed = reviewed_file::ReviewedFile::capture(path.clone());
+        finish_capture(&ui, path.clone(), generation, reviewed);
+        // The same destination keeps the confirmation open.
+        set_attach_target(&ui, Some(captured.clone()));
+        assert!(ui.get_upload_confirm_open());
+
+        set_attach_target(&ui, changed);
+        assert!(!ui.get_upload_confirm_open());
+        assert_eq!(ui.get_status_kind(), "attach-destination-changed");
+        assert!(PENDING_UPLOAD.with(|pending| pending.borrow().is_none()));
+        assert!(!path.exists());
+        finish_upload_confirm(&ui, &tx, true);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_confirmed_upload_keeps_its_destination_and_lifetime() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    // The type comes from the name.
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    let captured = test_target("#chan", false);
+    attach_to(&ui, &tx, path.clone(), captured.clone());
+    let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+    let reviewed = reviewed_file::ReviewedFile::capture(path.clone());
+    finish_capture(&ui, path, generation, reviewed);
+    ui.set_upload_confirm_ttl_index(2);
+    finish_upload_confirm(&ui, &tx, true);
+    let Ok(WorkerCommand::AttachFile(_, options, target)) = rx.try_recv() else {
+        panic!("send must start the upload");
+    };
+    assert_eq!(options.expire, Some(43_200));
+    assert_eq!(*target, captured);
+}
+
+#[test]
+fn the_worker_refuses_a_file_for_a_stale_destination() {
+    use cordiale_core::e2e_engine::locked_label;
+    let (url, seen) = recording_server_with(|_| (500, ""));
+    let (mut state, dir) = key_request_state(&url);
+    state.conn.server_protocol_version = Some(e2e_files::ENCRYPTED_UPLOAD_PROTOCOL);
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let window = |network: &str, name: &str| Some((network.to_string(), name.to_string()));
+    // One runtime for all calls: the upload runs in its own task.
+    let runtime = network_test_runtime();
+    let upload = |state: &mut WorkerState, captured: AttachTarget| {
+        let file = reviewed_file::ReviewedFile::unreviewed(path.clone());
+        runtime.block_on(async {
+            handle_attach_file(
+                state,
+                &slint::Weak::<AppWindow>::default(),
+                file,
+                (upload_options(0, false), captured),
+                (&tx, Arc::default()),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+    };
+
+    // A reconnect.
+    let captured = attach_target(&state).expect("destination");
+    reset_query_session_readiness(&mut state);
+    upload(&mut state, captured);
+    // Another channel, another network and a query.
+    for (network, name, query) in [
+        ("libera", "#other", false),
+        ("oftc", "#chan", false),
+        ("libera", "bob", true),
+    ] {
+        state.windows.current_channel = window("libera", "#chan");
+        state.windows.current_query = false;
+        let captured = attach_target(&state).expect("destination");
+        state.windows.current_channel = window(network, name);
+        state.windows.current_query = query;
+        upload(&mut state, captured);
+    }
+    // From the encrypted query to the plain one.
+    state.windows.current_query = true;
+    state.windows.current_query_ready = true;
+    state.windows.current_channel = window("libera", &locked_label("bob"));
+    let captured = attach_target(&state).expect("destination");
+    assert!(captured.encrypted);
+    state.windows.current_channel = window("libera", "bob");
+    upload(&mut state, captured);
+    // A logout.
+    let captured = attach_target(&state).expect("destination");
+    let token = state.conn.token.take();
+    upload(&mut state, captured);
+    assert!(seen.lock().expect("log").is_empty());
+
+    // With no change, the file goes up.
+    state.conn.token = token;
+    state.windows.current_query = false;
+    state.windows.current_channel = window("libera", "#chan");
+    let captured = attach_target(&state).expect("destination");
+    upload(&mut state, captured);
+    runtime.block_on(async {
+        for _ in 0..500 {
+            if !seen.lock().expect("log").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    let log = seen.lock().expect("log");
+    assert_eq!(log.len(), 1);
+    assert!(log[0].0.starts_with("POST /api/uploads "));
 }

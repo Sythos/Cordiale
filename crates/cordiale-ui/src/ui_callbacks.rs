@@ -618,6 +618,9 @@ pub(crate) fn register_navigation_callbacks(
         // A pasted file that waits for the confirmation is not sent after
         // logout: remove it.
         discard_pending_upload();
+        if let Some(ui) = weak_for_disconnect.upgrade() {
+            set_attach_target(&ui, None);
+        }
         // The history and the command usage belong to the signed-in account.
         // The saved history of the account goes away with the sign-out.
         if let Some(ui) = weak_for_disconnect.upgrade() {
@@ -1281,10 +1284,12 @@ pub(crate) fn register_attach_callbacks(
         if refuse_text_only_upload(&ui) {
             return;
         }
+        // Taken before the dialog, which can stay open for a long time.
+        let target = current_attach_target();
         let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
-        confirm_and_attach(&ui, &tx_for_attach, path);
+        confirm_and_attach(&ui, &tx_for_attach, path, target);
     });
 
     let tx_for_confirm = worker_tx.clone();
@@ -1316,9 +1321,10 @@ pub(crate) fn register_attach_callbacks(
             let path = path.clone();
             let tx = tx_for_drop.clone();
             let weak = weak_for_drop.clone();
+            let target = current_attach_target();
             slint::Timer::single_shot(std::time::Duration::ZERO, move || {
                 if let Some(ui) = weak.upgrade() {
-                    confirm_and_attach(&ui, &tx, path);
+                    confirm_and_attach(&ui, &tx, path, target);
                 }
             });
             EventResult::PreventDefault
@@ -1343,10 +1349,12 @@ pub(crate) fn register_composer_callbacks(
         let Some(ui) = weak_for_paste.upgrade() else {
             return false;
         };
+        // Taken before the question about a pasted text.
+        let target = current_attach_target();
         let Some(path) = clipboard_upload(&ui) else {
             return false;
         };
-        confirm_and_attach(&ui, &tx_for_paste, path);
+        confirm_and_attach(&ui, &tx_for_paste, path, target);
         true
     });
 
