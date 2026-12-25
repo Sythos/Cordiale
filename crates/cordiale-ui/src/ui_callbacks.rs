@@ -634,7 +634,8 @@ pub(crate) fn register_navigation_callbacks(
             // The viewer data belongs to this account, also when the viewer
             // is closed.
             release_media_viewer(&ui);
-            clear_share_link(&ui);
+            // This also removes the share link.
+            reset_security_page(&ui);
             reset_identity_view(&ui, "");
             // A copy that is still running must not open the popup later.
             ui.set_upload_confirm_open(false);

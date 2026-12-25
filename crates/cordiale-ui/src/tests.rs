@@ -22350,6 +22350,108 @@ fn a_row_without_a_known_dcc_event_keeps_the_server_body() {
     }
 }
 
+/// Fills every value of the Security page with fake data.
+fn fill_security_page(ui: &AppWindow, label: &str) {
+    let text = || slint::SharedString::from(label);
+    let list = || slint::ModelRc::new(slint::VecModel::from(vec![text()]));
+    let image = || slint::Image::from_rgb8(slint::SharedPixelBuffer::new(1, 1));
+    ui.set_settings_section("security".into());
+    ui.set_security_totp_state(text());
+    ui.set_security_totp_step(text());
+    ui.set_security_totp_secret(text());
+    ui.set_security_totp_uri(text());
+    ui.set_security_totp_qr(image());
+    ui.set_security_recovery_codes(list());
+    ui.set_security_totp_error(text());
+    ui.set_security_totp_busy(true);
+    ui.set_security_password(text());
+    ui.set_security_totp_code(text());
+    ui.set_security_share_link(text());
+    ui.set_security_share_qr(image());
+    ui.set_security_share_expires(text());
+    ui.set_security_share_error(text());
+    ui.set_security_share_busy(true);
+    ui.set_security_passkey_state(text());
+    ui.set_security_passkey_mode(text());
+    ui.set_security_passkeys(slint::ModelRc::new(slint::VecModel::from(vec![
+        PasskeyRow {
+            id: text(),
+            name: text(),
+            added: text(),
+            last_used: text(),
+        },
+    ])));
+    ui.set_security_passkey_error(text());
+    ui.set_security_passkey_busy(true);
+    ui.set_security_passkey_password(text());
+    ui.set_security_passkey_name(text());
+    ui.set_security_passwordless_codes(list());
+    ui.set_passkey_origin_saved(true);
+}
+
+fn assert_security_page_is_empty(ui: &AppWindow) {
+    use slint::Model as _;
+    for value in [
+        ui.get_security_totp_state(),
+        ui.get_security_totp_step(),
+        ui.get_security_totp_secret(),
+        ui.get_security_totp_uri(),
+        ui.get_security_totp_error(),
+        ui.get_security_password(),
+        ui.get_security_totp_code(),
+        ui.get_security_share_link(),
+        ui.get_security_share_expires(),
+        ui.get_security_share_error(),
+        ui.get_security_passkey_state(),
+        ui.get_security_passkey_mode(),
+        ui.get_security_passkey_error(),
+        ui.get_security_passkey_password(),
+        ui.get_security_passkey_name(),
+    ] {
+        assert_eq!(value, "");
+    }
+    assert_eq!(ui.get_security_totp_qr().size().width, 0);
+    assert_eq!(ui.get_security_share_qr().size().width, 0);
+    assert_eq!(ui.get_security_recovery_codes().row_count(), 0);
+    assert_eq!(ui.get_security_passwordless_codes().row_count(), 0);
+    assert_eq!(ui.get_security_passkeys().row_count(), 0);
+    assert!(!ui.get_security_totp_busy());
+    assert!(!ui.get_security_share_busy());
+    assert!(!ui.get_security_passkey_busy());
+    assert!(!ui.get_passkey_origin_saved());
+}
+
+#[test]
+fn the_security_page_of_one_session_never_reaches_the_next() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let first = next_security_session();
+    let second = next_security_session();
+    assert_ne!(first, second);
+
+    ui.set_security_session(first);
+    fill_security_page(&ui, "first-account");
+    // Sign-out or account change: nothing stays.
+    reset_security_page(&ui);
+    assert_security_page_is_empty(&ui);
+    assert_eq!(ui.get_settings_section(), "general");
+
+    // A late reply of the first session, before and after the next sign-in.
+    let late = |ui: &AppWindow| fill_security_page(ui, "first-account");
+    apply_security_reply(&ui, first, late);
+    assert_security_page_is_empty(&ui);
+    ui.set_security_session(second);
+    apply_security_reply(&ui, first, late);
+    assert_security_page_is_empty(&ui);
+
+    // The new session loads its own data.
+    apply_security_reply(&ui, second, |ui| {
+        ui.set_security_totp_state("second-account".into());
+    });
+    assert_eq!(ui.get_security_totp_state(), "second-account");
+    assert_eq!(ui.get_security_totp_secret(), "");
+}
+
 #[test]
 fn ending_the_session_stops_the_read_cursor_retry() {
     let (url, log) = recording_server_with(|_| (503, "{}"));
