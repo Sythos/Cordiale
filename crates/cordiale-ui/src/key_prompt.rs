@@ -21,7 +21,7 @@
 // SOFTWARE.
 
 //! The security key prompt of the USB backend (issue #161): with no system
-//! dialog on Linux and macOS, Cordiale says when to touch the key, asks for
+//! dialog on Linux, Cordiale says when to touch the key, asks for
 //! its PIN and offers a retry in an overlay of its own (`key-prompt-*` in
 //! the window). The ceremony runs on a blocking thread while the worker
 //! waits for it, so the overlay's answers go straight to that thread over

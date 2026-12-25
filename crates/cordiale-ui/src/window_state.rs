@@ -433,7 +433,7 @@ pub struct WindowStateSaver {
 
 impl WindowStateSaver {
     /// Writes the last sampled state if the file does not hold it yet. It
-    /// covers exits that send no close request (for example Cmd+Q on macOS).
+    /// covers exits that send no close request.
     /// The window can be gone by now, so it does not sample.
     pub fn flush(&self) {
         let mut gate = self.gate.borrow_mut();

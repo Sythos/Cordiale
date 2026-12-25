@@ -9,7 +9,7 @@ Use the trace to measure a blank band between chat rows in a running build.
 3. Open the channel that shows the gap.
 4. Read the standard error output of the terminal.
 
-Example for a Linux or macOS shell:
+Example for a Linux shell:
 
 ```sh
 CORDIALE_LAYOUT_TRACE=1 cordiale 2> cordiale-layout.log
