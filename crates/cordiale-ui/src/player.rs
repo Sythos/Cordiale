@@ -118,6 +118,8 @@ fn audio_thread(commands: Receiver<Command>, on_event: EventSink) {
     // The station that plays now, to tune it again on another output.
     let mut tuned: Option<(String, bool, &'static str, u64)> = None;
     let gate = Arc::new(Mutex::new(()));
+    // The stream of `tuned` failed or ended: a new output doesn't restart it.
+    let mut over = Arc::new(AtomicBool::new(false));
     for command in commands {
         let command = match command {
             Command::Reopen => {
@@ -143,12 +145,16 @@ fn audio_thread(commands: Receiver<Command>, on_event: EventSink) {
                     }
                 }
                 match tuned.clone() {
-                    Some((url, allow_local, hint, generation)) if active => Command::Play {
-                        url,
-                        allow_local,
-                        hint,
-                        generation,
-                    },
+                    Some((url, allow_local, hint, generation))
+                        if active && !over.load(Ordering::Relaxed) =>
+                    {
+                        Command::Play {
+                            url,
+                            allow_local,
+                            hint,
+                            generation,
+                        }
+                    }
                     _ => continue,
                 }
             }
@@ -164,6 +170,7 @@ fn audio_thread(commands: Receiver<Command>, on_event: EventSink) {
             } => {
                 stop_current(&mut current, &gate);
                 tuned = Some((url.clone(), allow_local, hint, generation));
+                over = Arc::new(AtomicBool::new(false));
                 if device.is_none() || stale {
                     match crate::audio_output::open_selected_sink() {
                         Ok(sink) => {
@@ -188,7 +195,7 @@ fn audio_thread(commands: Receiver<Command>, on_event: EventSink) {
                 let events = guarded_sink(
                     Arc::clone(&gate),
                     Arc::clone(&cancelled),
-                    Arc::clone(&on_event),
+                    marking_sink(Arc::clone(&over), Arc::clone(&on_event)),
                 );
                 start_stream(
                     url,
@@ -239,6 +246,16 @@ fn guarded_sink(
         if !cancelled.load(Ordering::Relaxed) {
             on_event(generation, event);
         }
+    })
+}
+
+/// Wraps `on_event` to set `over` when the stream fails or ends.
+fn marking_sink(over: Arc<AtomicBool>, on_event: EventSink) -> EventSink {
+    Arc::new(move |generation, event| {
+        if matches!(event, PlayerEvent::Failed(_) | PlayerEvent::Ended) {
+            over.store(true, Ordering::Relaxed);
+        }
+        on_event(generation, event);
     })
 }
 
@@ -600,6 +617,22 @@ mod tests {
         sink(1, PlayerEvent::Title("late".to_string()));
         sink(1, PlayerEvent::Playing);
         assert_eq!(*seen.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn only_a_failed_or_ended_stream_is_marked_as_over() {
+        for (event, expected) in [
+            (PlayerEvent::Playing, false),
+            (PlayerEvent::Title("song".to_string()), false),
+            (PlayerEvent::Failed("gone".to_string()), true),
+            (PlayerEvent::Ended, true),
+        ] {
+            let over = Arc::new(AtomicBool::new(false));
+            let (events, seen) = network_events();
+            marking_sink(Arc::clone(&over), events)(1, event.clone());
+            assert_eq!(over.load(Ordering::Relaxed), expected, "{event:?}");
+            assert_eq!(*seen.lock().unwrap(), vec![event]);
+        }
     }
 
     #[test]
