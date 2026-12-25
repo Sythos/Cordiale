@@ -365,7 +365,7 @@ If the message matters, ask the peer if they got it.
 ## 7. Encrypted channels
 
 A channel can have an encrypted window next to its plain window.
-The server must use protocol 62 or later.
+The server must use protocol 63 or later.
 
 1. Open the plain channel window.
 2. Type `/e2e channel`.
@@ -383,3 +383,6 @@ Cordiale adds a locked window with the name of the channel. The plain window doe
 If the channel has no key, Cordiale sends nothing. It never sends the text as clear text.
 Type the text again after the banner shows that the channel is active.
 A locked channel window takes text only. It does not take files.
+If you use the upload button, drop a file or paste an image there, Cordiale shows the reason.
+It does not copy or upload the file. A pasted text stays text: Cordiale does not offer a `.txt` upload.
+To send a file, use an encrypted query.

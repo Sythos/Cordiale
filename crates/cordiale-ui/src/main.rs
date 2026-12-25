@@ -30,7 +30,7 @@ mod admin_uploads;
 mod audio_output;
 mod avif_image;
 mod ceremony;
-#[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ctap-hid", target_os = "linux"))]
 mod ceremony_ctap;
 mod channels;
 mod command_replies;
@@ -48,7 +48,7 @@ mod history_requests;
 mod home;
 mod input_history;
 mod invite_link;
-#[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ctap-hid", target_os = "linux"))]
 mod key_prompt;
 mod layout_trace;
 mod link_failure;
@@ -814,7 +814,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_passkey_available(ceremony::available());
     // USB security keys have no system dialog: Cordiale's own prompt asks
     // for the PIN and the touch (issue #161).
-    #[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(feature = "ctap-hid", target_os = "linux"))]
     key_prompt::install(&ui);
 
     register_passkey_callbacks(&ui, &worker_tx);
@@ -858,9 +858,8 @@ fn main() -> Result<(), slint::PlatformError> {
     // auto-away and the push suppression. The window counts as foreground
     // when it has keyboard focus and is not minimized. The state is polled
     // from winit rather than rebuilt from window events: Wayland reports no
-    // minimize, and macOS' focus events are unreliable (Slint queries the
-    // window itself there too). Grappa debounces the signal by minutes, so
-    // a second of latency is invisible.
+    // minimize. Grappa debounces the signal by minutes, so a second of
+    // latency is invisible.
     let foreground_timer = slint::Timer::default();
     {
         use slint::winit_030::WinitWindowAccessor;
@@ -905,6 +904,8 @@ fn main() -> Result<(), slint::PlatformError> {
         window_state_timer.flush();
     }
     let _ = ui.hide();
+    // The Services console uses the same writer, so this covers it too.
+    input_history.borrow().flush();
 
     // Closing the window quits: tell Grappa the client is leaving, so
     // auto-away doesn't wait for the visibility report to go stale. Bounded,
@@ -1892,7 +1893,7 @@ struct ServiceCommandHistory {
     /// The account, network and service of the saved copy. `None` keeps the
     /// history in memory only.
     scope: Option<(
-        cordiale_core::input_history_store::InputHistoryStore,
+        cordiale_core::input_history_store::InputHistoryWriter,
         String,
         String,
         String,
@@ -1908,10 +1909,8 @@ fn service_history_channel(service: &str) -> String {
 /// open console history.
 pub(crate) fn forget_service_history(account: &str) {
     SERVICE_HISTORY.with(|history| history.borrow_mut().clear());
-    if let Some(store) = cordiale_core::input_history_store::InputHistoryStore::in_data_dir() {
-        if let Err(error) = store.forget_account(account) {
-            persistence::log_line(&format!("service history not removed: {error}"));
-        }
+    if let Some(writer) = input_history::shared_writer() {
+        writer.forget_account(account);
     }
 }
 
@@ -1948,14 +1947,14 @@ impl ServiceCommandHistory {
     /// account, the network and the service.
     fn open(&mut self, account: &str, network: &str, service: &str) {
         *self = Self::default();
-        if let Some(store) = cordiale_core::input_history_store::InputHistoryStore::in_data_dir() {
-            self.open_with(store, account, network, service);
+        if let Some(writer) = input_history::shared_writer() {
+            self.open_with(writer, account, network, service);
         }
     }
 
     fn open_with(
         &mut self,
-        store: cordiale_core::input_history_store::InputHistoryStore,
+        writer: cordiale_core::input_history_store::InputHistoryWriter,
         account: &str,
         network: &str,
         service: &str,
@@ -1965,18 +1964,22 @@ impl ServiceCommandHistory {
             return;
         }
         let channel = service_history_channel(service);
-        self.entries = store.entries(account, network, &channel);
-        self.scope = Some((store, account.to_string(), network.to_string(), channel));
+        match writer.entries(account, network, &channel) {
+            Ok(entries) => {
+                self.entries = entries;
+                self.scope = Some((writer, account.to_string(), network.to_string(), channel));
+            }
+            // This console stays in memory, so the saved list is not replaced.
+            Err(error) => persistence::log_line(&format!("service history not read: {error}")),
+        }
     }
 
     /// Saves the entries of this console on the device.
     fn save(&self) {
-        let Some((store, account, network, channel)) = &self.scope else {
+        let Some((writer, account, network, channel)) = &self.scope else {
             return;
         };
-        if let Err(error) = store.replace_list(account, network, channel, &self.entries) {
-            persistence::log_line(&format!("service history not saved: {error}"));
-        }
+        writer.replace_list(account, network, channel, &self.entries);
     }
 
     /// Forgets the stored commands and the draft.
@@ -2582,14 +2585,7 @@ async fn run_worker(
                         tick_pairing(&mut state, &ui).await;
                     }
                     Some(WorkerCommand::RadioTrack { generation, track }) => {
-                        if let Some(tuned) = radio_state
-                            .tuned
-                            .as_mut()
-                            .filter(|_| radio_state.generation == generation)
-                        {
-                            if let Some(track) = track {
-                                tuned.track = Some((track, std::time::Instant::now()));
-                            }
+                        if radio_state.apply_track(generation, track) {
                             push_radio_now(&ui, &radio_state);
                         }
                     }
@@ -3137,6 +3133,8 @@ async fn run_worker(
                     }
                     Some(WorkerCommand::Disconnect) => {
                         persistence::log_line("disconnect requested");
+                        // First: no retry may use the bearer of this account.
+                        stop_read_cursor_sync(&state);
                         cancel_video_shrinks(&mut state);
                         // A manual disconnect is how the user switches
                         // accounts: don't sign back in at the next launch.
@@ -3698,6 +3696,8 @@ async fn finish_connect(
     match result {
         Ok(outcome) => {
             persistence::log_line(&format!("connect succeeded: server={server_url}"));
+            // Before any state of an earlier account is replaced.
+            stop_read_cursor_sync(state);
             let mut connection_states =
                 network_connection_states_from_entries(&outcome.boot.networks);
             match client.fetch_networks(&outcome.token).await {
@@ -3765,9 +3765,6 @@ async fn finish_connect(
             // and account-wide badge; replace prior identity state before
             // opening the new Phoenix session.
             state.windows.read_cursors = read_cursors_from_me(&outcome.me.read_cursors);
-            if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
-                sync.clear();
-            }
             state.windows.badge_count = normalize_badge_count(Some(&outcome.me.badge_count));
             state.transcript.members.clear();
             state.transcript.presence_log.clear();
@@ -5974,6 +5971,67 @@ thread_local! {
     /// The file the upload confirmation is showing (UI thread only).
     static PENDING_UPLOAD: RefCell<Option<reviewed_file::ReviewedFile>> =
         const { RefCell::new(None) };
+    /// The background work of the open confirmation (UI thread only).
+    static ATTACH_REQUEST: RefCell<AttachRequest> = RefCell::new(AttachRequest::default());
+    /// The upload limits of the server, for the check before a copy. They
+    /// count only while `server-upload-limits-known` is set.
+    static UI_UPLOAD_LIMITS: RefCell<Option<UploadLimits>> = const { RefCell::new(None) };
+}
+
+/// Runs the file checks, the private copies and the previews of the
+/// attachments.
+static COPY_QUEUE: reviewed_file::CopyQueue = reviewed_file::CopyQueue::new();
+
+#[derive(Default)]
+struct AttachRequest {
+    /// Stops the file check, the copy and the preview.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The file whose copy is not ready yet.
+    copying: Option<std::path::PathBuf>,
+}
+
+/// Stops the background work of the confirmation that ends. A generated file
+/// whose copy is not ready is removed: nothing reads it any more.
+fn cancel_attach_request() {
+    let request = ATTACH_REQUEST.with(|request| std::mem::take(&mut *request.borrow_mut()));
+    request
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(path) = request.copying {
+        temp_files::discard_generated(&path);
+    }
+}
+
+/// The status key that says why a file cannot go up, `None` when it can have
+/// its private copy. A video that can be shrunk may be over the cap: the
+/// size of the result is checked at upload time.
+fn attach_refusal(
+    category: Option<UploadCategory>,
+    len: u64,
+    cap: Option<u64>,
+    shrink_available: bool,
+    queue_full: bool,
+) -> Option<&'static str> {
+    let Some(category) = category else {
+        return Some("attach-unsupported-type");
+    };
+    if queue_full {
+        return Some("attach-failed");
+    }
+    let can_shrink = category == UploadCategory::Video && shrink_available;
+    if !can_shrink && cap.is_some_and(|cap| len > cap) {
+        return Some("attach-too-large");
+    }
+    None
+}
+
+/// The size of the file to attach, `None` when it is not a regular file that
+/// can be read. A network mount can make it slow: run it on a worker thread.
+fn attach_file_len(path: &std::path::Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len())
 }
 
 /// Largest image the confirmation decodes for its thumbnail.
@@ -6073,7 +6131,11 @@ fn start_preview(
     prepare: PreparePreview,
 ) {
     let weak = ui.as_weak();
-    std::thread::spawn(move || {
+    let cancel = ATTACH_REQUEST.with(|request| Arc::clone(&request.borrow().cancel));
+    COPY_QUEUE.submit(move || {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let pixels = prepare(&path);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
@@ -6106,6 +6168,19 @@ fn start_preview(
     });
 }
 
+/// Refuses a file for the locked window of a channel, which takes text only.
+/// Call it before a dialog, a copy or a request. True when refused: the
+/// status bar then gives the reason.
+fn refuse_text_only_upload(ui: &AppWindow) -> bool {
+    let refused = ui.get_current_query()
+        && ui.get_current_query_locked()
+        && cordiale_core::slash::is_channel(&ui.get_current_query_peer_nick());
+    if refused {
+        ui.set_status_kind("e2e-file-text-only".into());
+    }
+    refused
+}
+
 /// Asks for the upload when Settings says so, then hands `path` to the
 /// worker with the chosen lifetime: the paperclip, a dropped file and a
 /// paste all end here, as in Cicchetto. With the question on, the popup
@@ -6117,12 +6192,27 @@ fn confirm_and_attach(
     tx: &mpsc::UnboundedSender<WorkerCommand>,
     path: std::path::PathBuf,
 ) {
+    if refuse_text_only_upload(ui) {
+        temp_files::discard_generated(&path);
+        return;
+    }
     if ui.get_pref_upload_confirm() {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let category = mime_for_filename(&name).map(|(_, category)| category);
+        // This is the UI thread: refuse here only what needs no read of the
+        // file (without a cap, the size does not count). A file refused here
+        // leaves an open confirmation as it is.
+        let queue_full = UPLOAD_QUEUE.available_permits() == 0;
+        if let Some(kind) = attach_refusal(category, 0, None, false, queue_full) {
+            ui.set_status_attach_name(name.into());
+            ui.set_status_kind(kind.into());
+            temp_files::discard_generated(&path);
+            return;
+        }
+        cancel_attach_request();
         let generation = next_preview_generation();
         // A new file replaces the one still waiting: remove that one.
         let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
@@ -6130,7 +6220,7 @@ fn confirm_and_attach(
             temp_files::discard_generated(replaced.path());
         }
         // The popup opens at once. Send stays off until the private copy of
-        // the file is ready, so the UI thread never waits for a large file.
+        // the file is ready, so the UI thread never waits for the file.
         ui.set_upload_confirm_has_preview(false);
         ui.set_upload_confirm_preview(slint::Image::default());
         ui.set_upload_confirm_loading(true);
@@ -6150,13 +6240,20 @@ fn confirm_and_attach(
         // The locked flag keeps its value after the user leaves a query.
         ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
         ui.set_upload_confirm_open(true);
-        // Capture the file before anything reads it: the preview and the
-        // upload must describe the same version.
+        // Look at the file on a background thread, before any copy of it.
         let weak = ui.as_weak();
-        std::thread::spawn(move || {
-            let captured = reviewed_file::ReviewedFile::capture(path.clone());
+        let cancel = ATTACH_REQUEST.with(|request| {
+            let mut request = request.borrow_mut();
+            request.copying = Some(path.clone());
+            Arc::clone(&request.cancel)
+        });
+        COPY_QUEUE.submit(move || {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let len = attach_file_len(&path);
             let _ = slint::invoke_from_event_loop(move || match weak.upgrade() {
-                Some(ui) => finish_capture(&ui, path, generation, captured),
+                Some(ui) => finish_preflight(&ui, path, generation, len),
                 None => temp_files::discard_generated(&path),
             });
         });
@@ -6165,6 +6262,79 @@ fn confirm_and_attach(
     let options = upload_options(ui.get_pref_upload_ttl_index(), ui.get_pref_shrink_videos());
     let file = reviewed_file::ReviewedFile::unreviewed(path);
     let _ = tx.send(WorkerCommand::AttachFile(file, options));
+}
+
+/// Takes the size of the file for the open confirmation (read on a background
+/// thread), then refuses the file or starts its private copy. The size of an
+/// older confirmation, or of one that is closed, is dropped. Run it on the UI
+/// thread.
+fn finish_preflight(ui: &AppWindow, path: std::path::PathBuf, generation: u64, len: Option<u64>) {
+    if generation != PREVIEW_GENERATION.with(std::cell::Cell::get) {
+        temp_files::discard_generated(&path);
+        return;
+    }
+    let Some(len) = len else {
+        close_confirmation(ui, &path, "attach-read-failed");
+        return;
+    };
+    let category = path
+        .file_name()
+        .and_then(|name| mime_for_filename(&name.to_string_lossy()))
+        .map(|(_, category)| category);
+    let cap = UI_UPLOAD_LIMITS.with(|limits| {
+        limits
+            .borrow()
+            .as_ref()
+            .filter(|_| ui.get_server_upload_limits_known())
+            .zip(category)
+            .map(|(limits, category)| upload_cap(limits, category))
+    });
+    let shrink_available = ui.get_video_shrink_available();
+    let queue_full = UPLOAD_QUEUE.available_permits() == 0;
+    if let Some(kind) = attach_refusal(category, len, cap, shrink_available, queue_full) {
+        close_confirmation(ui, &path, kind);
+        return;
+    }
+    ui.set_upload_confirm_size(format_file_size(len).into());
+    // The popup says why this file cannot go up: make no copy of it.
+    if upload_confirm_blocked(
+        &ui.get_upload_confirm_kind(),
+        ui.get_upload_confirm_e2e(),
+        shrink_available,
+    ) {
+        ui.set_upload_confirm_loading(false);
+        cancel_attach_request();
+        return;
+    }
+    // Capture the file before anything reads its content: the preview and
+    // the upload must describe the same version.
+    let weak = ui.as_weak();
+    let cancel = ATTACH_REQUEST.with(|request| Arc::clone(&request.borrow().cancel));
+    COPY_QUEUE.submit(move || {
+        let captured = reviewed_file::ReviewedFile::capture_unless_cancelled(path.clone(), &cancel);
+        let _ = slint::invoke_from_event_loop(move || match weak.upgrade() {
+            Some(ui) => finish_capture(&ui, path, generation, captured),
+            None => temp_files::discard_generated(&path),
+        });
+    });
+}
+
+/// Closes the confirmation of a file that cannot go up, and says why in the
+/// status bar.
+fn close_confirmation(ui: &AppWindow, path: &std::path::Path, status: &str) {
+    cancel_attach_request();
+    next_preview_generation();
+    ui.set_upload_confirm_open(false);
+    ui.set_upload_confirm_loading(false);
+    ui.set_upload_confirm_ready(false);
+    ui.set_status_attach_name(
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_status_kind(status.into());
+    temp_files::discard_generated(path);
 }
 
 /// Takes the private copy of the file for the open confirmation (made on a
@@ -6181,22 +6351,12 @@ fn finish_capture(
         temp_files::discard_generated(&path);
         return;
     }
+    ATTACH_REQUEST.with(|request| request.borrow_mut().copying = None);
     let reviewed = match captured {
         Ok(reviewed) => reviewed,
         Err(err) => {
             persistence::log_line(&format!("attachment read failed: {err}"));
-            next_preview_generation();
-            ui.set_upload_confirm_open(false);
-            ui.set_upload_confirm_loading(false);
-            ui.set_upload_confirm_ready(false);
-            ui.set_status_attach_name(
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-                    .into(),
-            );
-            ui.set_status_kind("attach-read-failed".into());
-            temp_files::discard_generated(&path);
+            close_confirmation(ui, &path, "attach-read-failed");
             return;
         }
     };
@@ -6223,8 +6383,9 @@ fn finish_capture(
 }
 
 /// Forgets the file that waits for the confirmation and removes it when the
-/// app generated it. A copy that is still running is dropped when it ends.
+/// app generated it. A copy that is still running stops.
 fn discard_pending_upload() {
+    cancel_attach_request();
     next_preview_generation();
     let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
     if let Some(file) = file {
@@ -6251,6 +6412,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
         ui.get_upload_confirm_ttl_index(),
         ui.get_upload_confirm_shrink(),
     );
+    cancel_attach_request();
     next_preview_generation();
     ui.set_upload_confirm_open(false);
     ui.set_upload_confirm_loading(false);
@@ -6318,6 +6480,9 @@ const PASTE_UPLOAD_LINES: usize = 2;
 fn clipboard_upload(ui: &AppWindow) -> Option<std::path::PathBuf> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     if let Ok(image) = clipboard.get_image() {
+        if refuse_text_only_upload(ui) {
+            return None;
+        }
         let width = u32::try_from(image.width).ok()?;
         let height = u32::try_from(image.height).ok()?;
         let pixels = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())?;
@@ -6330,7 +6495,8 @@ fn clipboard_upload(ui: &AppWindow) -> Option<std::path::PathBuf> {
         return Some(path);
     }
     let text = clipboard.get_text().ok()?;
-    if text.lines().count() < PASTE_UPLOAD_LINES {
+    // A refused text is pasted as usual: only the .txt upload is off.
+    if text.lines().count() < PASTE_UPLOAD_LINES || refuse_text_only_upload(ui) {
         return None;
     }
     let answer = rfd::MessageDialog::new()
@@ -6812,9 +6978,19 @@ struct TunedRadio {
     upload: bool,
 }
 
+impl TunedRadio {
+    /// The playback is over: it failed, or the stream or file ended.
+    fn is_over(&self) -> bool {
+        matches!(self.status, "failed" | "ended" | "finished")
+    }
+}
+
 #[derive(Default)]
 struct RadioState {
+    /// Names the tune that player events belong to.
     generation: u64,
+    /// Names the feed poll that track replies belong to.
+    feed_generation: u64,
     tuned: Option<TunedRadio>,
     poll: Option<tokio::task::JoinHandle<()>>,
 }
@@ -6823,9 +6999,77 @@ impl RadioState {
     fn stop(&mut self) {
         self.generation += 1;
         self.tuned = None;
+        self.end_feed();
+    }
+
+    /// Stops the feed poll. A reply that is already on its way is dropped.
+    fn end_feed(&mut self) {
+        self.feed_generation += 1;
         if let Some(poll) = self.poll.take() {
             poll.abort();
         }
+    }
+
+    /// Applies a player event to the station on air. `false` when nothing
+    /// changes: an old tune, or a station whose playback is over.
+    fn apply_event(&mut self, generation: u64, event: player::PlayerEvent) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(tuned) = self.tuned.as_mut() else {
+            return false;
+        };
+        // A playback that is over takes no more events, so the first
+        // failure reason stays.
+        if tuned.is_over() {
+            return false;
+        }
+        match event {
+            player::PlayerEvent::Playing => tuned.status = "playing",
+            player::PlayerEvent::Title(title) => tuned.stream_title = Some(title),
+            player::PlayerEvent::Failed(error) => mark_radio_failed(tuned, error),
+            player::PlayerEvent::Ended => {
+                tuned.status = if tuned.upload { "finished" } else { "ended" };
+            }
+            player::PlayerEvent::OutputNotMoved(_) => return false,
+        }
+        if tuned.is_over() {
+            tuned.track = None;
+            tuned.stream_title = None;
+            self.end_feed();
+        }
+        true
+    }
+
+    /// Applies a feed reply. `false` for a reply of a stopped poll.
+    fn apply_track(
+        &mut self,
+        feed_generation: u64,
+        track: Option<cordiale_core::radio::Track>,
+    ) -> bool {
+        if self.feed_generation != feed_generation {
+            return false;
+        }
+        let Some(tuned) = self.tuned.as_mut() else {
+            return false;
+        };
+        if let Some(track) = track {
+            tuned.track = Some((track, std::time::Instant::now()));
+        }
+        true
+    }
+
+    /// What `/np` reads: nothing for an audio link or a playback that is over.
+    fn now_playing(&self) -> Option<RadioNowPlaying> {
+        self.tuned
+            .as_ref()
+            .filter(|tuned| !tuned.upload && !tuned.is_over())
+            .map(|tuned| RadioNowPlaying {
+                station: Some(tuned.title.clone()),
+                has_feed: tuned.source.is_some(),
+                track: tuned.track.clone(),
+                stream_title: tuned.stream_title.clone(),
+            })
     }
 }
 
@@ -6861,6 +7105,7 @@ fn tune_radio(
     radio.play(&station.url, false, station.hint, generation);
     if let Some(source) = station.source {
         let tx = worker_self.clone();
+        let generation = radio_state.feed_generation;
         radio_state.poll = Some(tokio::spawn(async move {
             loop {
                 let track = cordiale_core::radio::fetch_now_playing(source).await;
@@ -6896,30 +7141,25 @@ fn handle_radio_event(
     generation: u64,
     event: player::PlayerEvent,
 ) {
-    if radio_state.generation != generation {
+    if radio_state.generation != generation || radio_state.tuned.is_none() {
         return;
     }
-    let Some(tuned) = radio_state.tuned.as_mut() else {
-        return;
-    };
-    match event {
-        player::PlayerEvent::Playing => tuned.status = "playing",
-        player::PlayerEvent::Title(title) => tuned.stream_title = Some(title),
+    match &event {
         player::PlayerEvent::Failed(error) => {
             persistence::log_line(&format!("radio stream failed: {error}"));
-            mark_radio_failed(tuned, error);
         }
-        player::PlayerEvent::Ended => {
-            tuned.status = if tuned.upload { "finished" } else { "ended" };
-        }
+        // About the output, not the station: it counts after the end too.
         player::PlayerEvent::OutputNotMoved(error) => {
             persistence::log_line(&format!("radio stays on the old audio output: {error}"));
             let _ = ui.upgrade_in_event_loop(|ui| {
                 ui.set_audio_output_status(audio_output::NOT_MOVED_KEY.into());
             });
         }
+        _ => {}
     }
-    push_radio_now(ui, radio_state);
+    if radio_state.apply_event(generation, event) {
+        push_radio_now(ui, radio_state);
+    }
 }
 
 /// Keeps the reason a stream or playlist failed, for the player bar. The
@@ -6931,16 +7171,7 @@ fn mark_radio_failed(tuned: &mut TunedRadio, error: String) {
 
 /// Mirrors the station on air into the player bar and `/np`.
 fn push_radio_now(ui: &slint::Weak<AppWindow>, radio_state: &RadioState) {
-    let now = radio_state
-        .tuned
-        .as_ref()
-        .filter(|tuned| !tuned.upload)
-        .map(|tuned| RadioNowPlaying {
-            station: Some(tuned.title.clone()),
-            has_feed: tuned.source.is_some(),
-            track: tuned.track.clone(),
-            stream_title: tuned.stream_title.clone(),
-        });
+    let now = radio_state.now_playing();
     let upload = radio_state.tuned.as_ref().is_some_and(|tuned| tuned.upload);
     let label = now
         .as_ref()
@@ -9170,7 +9401,7 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
         let sync = Arc::clone(&state.windows.read_cursor_sync);
         let client = client.clone();
         let token = token.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut failures = 0u32;
             while let Some(send) = sync
                 .lock()
@@ -9182,33 +9413,49 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                     .await
                 {
                     Ok(stored) => {
-                        failures = 0;
-                        if let Ok(mut sync) = sync.lock() {
-                            sync.sent_ok(&key, send.message_id, stored);
+                        let confirmed = sync.lock().is_ok_and(|mut sync| {
+                            sync.sent_ok(&key, ticket, send.message_id, stored)
+                        });
+                        if confirmed {
+                            failures = 0;
+                            continue;
                         }
+                        persistence::log_line("read cursor write-back not confirmed");
                     }
                     Err(err) if read_cursor_sync::is_closed_query_error(&err) => {
                         // The query is gone: no retry, and only the matching
                         // update ends.
                         persistence::log_line("read cursor refused: no query window");
                         if let Ok(mut sync) = sync.lock() {
-                            sync.reject(&key, send.message_id);
+                            sync.reject(&key, ticket, send.message_id);
                         }
+                        continue;
                     }
                     Err(err) => {
                         persistence::log_line(&format!("read cursor write-back failed: {err:?}"));
-                        failures += 1;
-                        if failures >= read_cursor_sync::MAX_SEND_ATTEMPTS {
-                            if let Ok(mut sync) = sync.lock() {
-                                sync.release(&key, ticket);
-                            }
-                            break;
-                        }
-                        tokio::time::sleep(read_cursor_sync::retry_delay(failures)).await;
                     }
                 }
+                let delay = sync
+                    .lock()
+                    .ok()
+                    .and_then(|mut sync| sync.send_failed(&key, ticket, &mut failures));
+                let Some(delay) = delay else {
+                    break;
+                };
+                tokio::time::sleep(delay).await;
             }
         });
+        if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
+            sync.track(task.abort_handle());
+        }
+    }
+}
+
+/// Stops the send tasks of the session and drops its unconfirmed cursors.
+/// Call it before the state of an account is removed or replaced.
+fn stop_read_cursor_sync(state: &WorkerState) {
+    if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
+        sync.clear();
     }
 }
 
@@ -10186,27 +10433,62 @@ fn normalize_server_url(url: &str) -> String {
     }
 }
 
-/// What the user typed, trimmed, with a scheme and without trailing slashes.
+/// Splits an explicit scheme from what follows its `:`. A `:` without a `/`
+/// after it starts a port, as in `localhost:4000`, not a scheme.
+fn split_scheme(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once(':')?;
+    let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    (is_scheme && rest.starts_with('/')).then_some((scheme, rest))
+}
+
+/// What the user typed, trimmed, without trailing slashes, with its scheme in
+/// lower case. An address without a scheme gets `https://`. A scheme without
+/// `//` stays as typed, so `server_url_problem` refuses it.
 fn typed_server_url(url: &str) -> String {
-    let trimmed = url.trim().trim_end_matches('/');
-    let with_scheme = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed.to_string()
+    let trimmed = url.trim();
+    match split_scheme(trimmed) {
+        Some((scheme, rest)) => match rest.strip_prefix("//") {
+            Some(rest) => format!(
+                "{}://{}",
+                scheme.to_ascii_lowercase(),
+                rest.trim_end_matches('/')
+            ),
+            None => trimmed.trim_end_matches('/').to_string(),
+        },
+        None => format!("https://{}", trimmed.trim_end_matches('/')),
+    }
+}
+
+/// The status kind that says why a sign-in can't use a typed address, or
+/// `None` when it can. The address needs one scheme, `http://` or `https://`.
+fn server_url_problem(typed: &str) -> Option<&'static str> {
+    let supported = typed
+        .strip_prefix("https://")
+        .or_else(|| typed.strip_prefix("http://"))
+        .is_some_and(|rest| split_scheme(rest).is_none());
+    if !supported {
+        Some("server-url-scheme")
+    } else if !server_url_is_safe(typed) {
+        Some("server-url-unsafe")
     } else {
-        format!("https://{trimmed}")
-    };
-    with_scheme.trim_end_matches('/').to_string()
+        None
+    }
 }
 
 /// The normalized server URL a sign-in may use. An address that does not
-/// parse, or that holds user information, a query or a fragment, is
-/// refused: the status line says why and nothing is saved, logged or sent.
+/// parse, that has an unsupported scheme, or that holds user information, a
+/// query or a fragment, is refused: the status line says why and nothing is
+/// saved, logged or sent.
 fn checked_server_url(ui: &slint::Weak<AppWindow>, url: &str) -> Option<String> {
-    if server_url_is_safe(&typed_server_url(url)) {
+    let Some(problem) = server_url_problem(&typed_server_url(url)) else {
         return Some(normalize_server_url(url));
-    }
+    };
     if let Some(ui) = ui.upgrade() {
         ui.set_connecting(false);
-        ui.set_status_kind("server-url-unsafe".into());
+        ui.set_status_kind(problem.into());
         ui.set_status_message("".into());
     }
     None
@@ -12283,8 +12565,6 @@ fn open_in_browser(href: &str) {
         let mut command = std::process::Command::new("rundll32");
         command.arg("url.dll,FileProtocolHandler");
         command
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
     } else {
         std::process::Command::new("xdg-open")
     };
@@ -12302,8 +12582,6 @@ fn open_folder(dir: &std::path::Path) -> bool {
     }
     let mut command = if cfg!(target_os = "windows") {
         std::process::Command::new("explorer")
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
     } else {
         std::process::Command::new("xdg-open")
     };
@@ -12320,11 +12598,7 @@ fn link_refused(ui: &slint::Weak<AppWindow>, refusal: cordiale_core::media::Link
     persistence::log_line(&format!("link not opened: {refusal}"));
     let reason = refusal.to_string();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        media_player::end();
-        media_save::forget();
-        ui.set_media_saveable(false);
-        ui.set_media_url("".into());
-        ui.set_media_title("".into());
+        release_media_viewer(&ui);
         ui.set_media_error(reason.into());
         ui.set_media_kind("failed".into());
         ui.set_media_audio_note("".into());
@@ -12425,18 +12699,16 @@ async fn show_media(
         if !media_player::link_allowed(link, ui.get_screen().as_str()) {
             return;
         }
-        media_player::end();
+        release_media_viewer(&ui);
         opened.store(
             media_player::current(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        media_save::forget();
         ui.set_media_url(url.into());
         ui.set_media_title(title.into());
         ui.set_media_kind("loading".into());
         ui.set_media_audio_note("".into());
         ui.set_media_audio_note_detail("".into());
-        ui.set_media_saveable(false);
         ui.set_media_playing(false);
         ui.set_media_zoom(false);
         ui.set_media_open(true);
@@ -14298,6 +14570,7 @@ fn end_revoked_session(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, flo
         }
     }
     state.conn.token = None;
+    stop_read_cursor_sync(state);
     let status = if flood {
         "session-severed-flood"
     } else {
@@ -15350,9 +15623,17 @@ fn load_remembered_server_url() -> String {
 /// Remembers the last server URL the user tried, regardless of whether the
 /// connection attempt succeeds — so it's pre-filled again next launch.
 fn remember_server_url(server_url: &str) {
-    let mut file = persistence::load_servers_file().unwrap_or_default();
-    file.selected_server_base_url = Some(normalize_server_url(server_url));
-    let _ = persistence::save_servers_file(&file);
+    log_servers_update(persistence::update_servers_file(|file| {
+        file.selected_server_base_url = Some(normalize_server_url(server_url));
+    }));
+}
+
+/// Logs a failed `servers.json` update, without the error: it could quote
+/// the file's content.
+fn log_servers_update(result: Result<(), persistence::PersistenceError>) {
+    if result.is_err() {
+        persistence::log_line("servers.json was not updated");
+    }
 }
 
 /// Shows the passkey origin saved for `server_url` in the origin field.
@@ -15381,36 +15662,29 @@ fn remember_profile(server_url: &str, identifier: &str, bearer: &str) {
         let _ = store.set_secret(server_url, identifier, bearer);
     }
 
-    let mut file = persistence::load_servers_file().unwrap_or_default();
+    log_servers_update(persistence::update_servers_file(|file| {
+        file.remember_profile(server_url, identifier);
+    }));
+}
 
-    if !file
-        .servers
-        .iter()
-        .any(|server| server.base_url == server_url)
-    {
-        file.servers.push(cordiale_core::domain::Server {
-            base_url: server_url.to_string(),
-            label: server_url.to_string(),
-        });
-    }
-
-    let profile = file
-        .profiles
-        .iter_mut()
-        .find(|profile| profile.server_base_url == server_url && profile.identifier == identifier);
-    if let Some(profile) = profile {
-        profile.auth_method = AuthMethod::BearerToken;
-        profile.remembered = true;
-    } else {
-        file.profiles.push(Profile {
-            server_base_url: server_url.to_string(),
-            identifier: identifier.to_string(),
-            auth_method: AuthMethod::BearerToken,
-            remembered: true,
-        });
-    }
-    file.selected_profile_identifier = Some(identifier.to_string());
-    let _ = persistence::save_servers_file(&file);
+/// The saved profile for `server_url`, shared by the form prefill and the
+/// automatic sign-in. It is the remembered profile that
+/// `selected_profile_identifier` names. Fallback: when this server has no
+/// such profile, it is the first remembered profile of the server.
+fn select_saved_profile<'a>(
+    file: &'a persistence::ServersFile,
+    server_url: &str,
+) -> Option<&'a Profile> {
+    let remembered = || {
+        file.profiles
+            .iter()
+            .filter(|profile| profile.server_base_url == server_url && profile.remembered)
+    };
+    remembered()
+        .find(|profile| {
+            file.selected_profile_identifier.as_deref() == Some(profile.identifier.as_str())
+        })
+        .or_else(|| remembered().next())
 }
 
 /// Anonymous visitor bearers are kept apart from account profiles. This
@@ -15467,19 +15741,17 @@ fn known_servers_model() -> slint::ModelRc<slint::SharedString> {
     Rc::new(slint::VecModel::from(urls)).into()
 }
 
-/// Pre-fills the identifier for the last remembered profile on `server_url`,
-/// and the password field from the login password kept in the OS keyring.
+/// Pre-fills the identifier of the saved profile for `server_url` (see
+/// `select_saved_profile`), and the password field from the login password
+/// kept in the OS keyring.
 /// The stored bearer is never shown; it is used by the saved-profile
 /// sign-in and by the automatic sign-in at launch.
 fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
+    clear_password_field(ui);
     ui.set_saved_profile_identifier("".into());
     ui.set_saved_profile_server_url("".into());
     let file = persistence::load_servers_file().unwrap_or_default();
-    let Some(profile) = file
-        .profiles
-        .iter()
-        .find(|profile| profile.server_base_url == server_url && profile.remembered)
-    else {
+    let Some(profile) = select_saved_profile(&file, server_url) else {
         return;
     };
 
@@ -15487,7 +15759,7 @@ fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
     // The kept login password fills the (masked) field, so Connect works
     // without typing it again; a blank field would mean guest sign-in.
     if let Some(password) = remembered_login_password(server_url, &profile.identifier) {
-        ui.set_password(password.into());
+        fill_saved_password(ui, server_url, &profile.identifier, &password);
     }
     if matches!(
         remembered_profile_credential(server_url, &profile.identifier),
@@ -15496,6 +15768,28 @@ fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
         ui.set_saved_profile_identifier(profile.identifier.clone().into());
         ui.set_saved_profile_server_url(server_url.into());
     }
+}
+
+/// Puts a saved login password in the connect form, bound to its profile.
+fn fill_saved_password(ui: &AppWindow, server_url: &str, identifier: &str, password: &str) {
+    ui.set_password(password.into());
+    ui.set_saved_password_server_url(server_url.into());
+    ui.set_saved_password_identifier(identifier.into());
+}
+
+fn clear_password_field(ui: &AppWindow) {
+    ui.set_password("".into());
+    ui.set_saved_password_server_url("".into());
+    ui.set_saved_password_identifier("".into());
+}
+
+/// False when the form holds a saved password of another server or account.
+/// `server_url` is normalized. A typed password has no saved owner.
+fn password_belongs_to(ui: &AppWindow, server_url: &str, identifier: &str) -> bool {
+    let saved_server_url = ui.get_saved_password_server_url();
+    saved_server_url.is_empty()
+        || (normalize_server_url(&saved_server_url) == server_url
+            && ui.get_saved_password_identifier() == identifier)
 }
 
 enum RememberedProfileCredential {
@@ -15617,15 +15911,12 @@ fn forget_login_password(server_url: &str, identifier: &str) {
     let _ = KeyringCredentialStore.delete_secret(&login_password_service(server_url), identifier);
 }
 
-/// The remembered profile to sign in with at launch on `server_url`: one
-/// with a stored bearer or a kept login password.
+/// The identifier to sign in with at launch on `server_url`: the one of the
+/// saved profile (see `select_saved_profile`), if it has a stored bearer or a
+/// kept login password.
 fn auto_connect_identifier(server_url: &str) -> Option<String> {
     let file = persistence::load_servers_file().unwrap_or_default();
-    let profile = file.profiles.iter().find(|profile| {
-        profile.server_base_url == server_url
-            && profile.remembered
-            && file.selected_profile_identifier.as_deref() == Some(profile.identifier.as_str())
-    })?;
+    let profile = select_saved_profile(&file, server_url)?;
     let has_bearer = matches!(
         remembered_profile_credential(server_url, &profile.identifier),
         RememberedProfileCredential::Bearer(_)

@@ -25,11 +25,8 @@ usa il resto equivalente per evitare iterazioni inutilmente lunghe). I campi
 run ID completo; `BuildAttempt` identifica un eventuale rilancio della stessa
 esecuzione. Il tag resta la versione di release del progetto.
 
-Il bundle macOS mantiene il tag in `CFBundleShortVersionString`; Apple limita
-`CFBundleVersion` a tre componenti numeriche con ampiezza `4/2/2`, quindi il
-workflow vi scrive una codifica compatta valida e conserva il run ID completo
-nei campi `CordialeBuildID` e `CordialeBuildVersion`. I pacchetti Linux usano
-direttamente il run ID come quarto componente della versione.
+I pacchetti Linux usano direttamente il run ID come quarto componente della
+versione.
 
 ## Fonti upstream Grappa (`vjt/grappa-irc`, branch `main`)
 

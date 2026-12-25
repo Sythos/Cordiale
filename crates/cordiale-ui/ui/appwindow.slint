@@ -1703,6 +1703,16 @@ export component AppWindow inherits Window {
     property <bool> cleartext-blocked: cleartext-current != "" && cleartext-current != cleartext-confirmed;
     in-out property <string> identifier: "";
     in-out property <string> password: "";
+    // The server and account of a password that came from a saved profile.
+    // Both are empty when the user typed the password.
+    in-out property <string> saved-password-server-url: "";
+    in-out property <string> saved-password-identifier: "";
+    // A password stays with the server and account it was entered for.
+    function clear-password() {
+        password = "";
+        saved-password-server-url = "";
+        saved-password-identifier = "";
+    }
     // The code step of a two-factor sign-in (screen "totp").
     in-out property <string> totp-code: "";
     // The account's factor is a passkey and TOTP isn't armed: the step
@@ -3822,6 +3832,8 @@ export component AppWindow inherits Window {
             return @tr("Type /e2e channel in a channel window.");
         } else if status-kind == "e2e-text-only" {
             return @tr("An encrypted chat takes text and files only. Nothing was sent.");
+        } else if status-kind == "e2e-file-text-only" {
+            return @tr("An encrypted channel takes text only, so no file was uploaded.");
         } else if status-kind == "e2e-file-unsupported-server" {
             return @tr("This server cannot store encrypted files, so {} was not sent.", status-attach-name);
         } else if status-kind == "e2e-file-strip-failed" {
@@ -4115,6 +4127,8 @@ export component AppWindow inherits Window {
             return @tr("Grappa is busy right now. Try again in a moment.");
         } else if status-kind == "recovery-failed" {
             return @tr("Couldn't sign in with that recovery code. Try again.");
+        } else if status-kind == "server-url-scheme" {
+            return @tr("The server address must start with one http:// or https:// scheme, or with no scheme.");
         } else if status-kind == "server-url-unsafe" {
             return @tr("The server address is not valid. Remove any user name, password, query or fragment from it.");
         } else if status-kind == "share-invalid" {
@@ -4455,6 +4469,7 @@ export component AppWindow inherits Window {
             accessible-label: @tr("Server URL");
             text <=> server-url;
             enabled: !connecting;
+            edited => { clear-password(); }
         }
         share-field := LineEdit {
             placeholder-text: @tr("Share link or token");
@@ -4512,12 +4527,14 @@ export component AppWindow inherits Window {
             accessible-label: @tr("Server URL");
             text <=> server-url;
             enabled: !connecting;
+            edited => { clear-password(); }
         }
         LineEdit {
             placeholder-text: @tr("Username");
             accessible-label: @tr("Username");
             text <=> identifier;
             enabled: !connecting;
+            edited => { clear-password(); }
         }
         recovery-field := LineEdit {
             placeholder-text: @tr("Recovery code");
@@ -4564,12 +4581,14 @@ export component AppWindow inherits Window {
             placeholder-text: @tr("Server URL");
             accessible-label: @tr("Server URL");
             text <=> server-url;
+            edited => { clear-password(); }
         }
 
         LineEdit {
             placeholder-text: @tr("Username");
             accessible-label: @tr("Username");
             text <=> identifier;
+            edited => { clear-password(); }
         }
 
         LineEdit {
@@ -4580,6 +4599,11 @@ export component AppWindow inherits Window {
             // component also has a property named `password` (the text
             // itself), which would otherwise shadow the enum variant.
             input-type: InputType.password;
+            // A typed value is no longer the saved one.
+            edited => {
+                saved-password-server-url = "";
+                saved-password-identifier = "";
+            }
         }
 
         LineEdit {

@@ -87,21 +87,12 @@ with the packages each distro's `.deb`, `.rpm` and `.pkg.tar.zst` declare,
 lives in `packaging/check-linux-deps.sh`; CI fails when the binary links a
 library that list doesn't cover.
 
-## macOS (Apple Silicon and Intel)
+## macOS
 
-Download `Cordiale_macOS_arm64.dmg` on an Apple Silicon Mac (M1 and later)
-or `Cordiale_macOS_x64.dmg` on an Intel Mac, open it, drag `Cordiale.app` to
-`Applications`. Since the app is unsigned and not notarized, the first
-launch will be blocked by Gatekeeper. To allow it: try opening the app,
-then go to **System Settings → Privacy & Security**, scroll down, click
-**"Open Anyway"** next to the Cordiale warning, and confirm **Open** in the
-dialog that reappears. Right-click (or Control-click) the app and choose
-**Open** is the older equivalent, also still offered on most macOS
-versions.
-
-Prefer a plain binary? Grab `cordiale-macos-arm64-<version>.tar.gz` (or
-`cordiale-macos-x64-<version>.tar.gz` on Intel) instead and run
-`./cordiale-ui` from a terminal.
+**macOS support ended on 25 December 2026.** The macOS runners on the current
+GitHub Free plan are difficult to maintain. Future release packages and CI jobs
+do not support macOS. Published releases and their macOS assets stay unchanged
+on the [Releases page](https://github.com/Sythos/Cordiale/releases).
 
 ## Where Cordiale keeps its files
 
@@ -112,7 +103,6 @@ Cordiale uses each platform's standard folders (on Linux they follow
 |-|-|-|-|
 | Linux | `~/.config/cordiale` | `~/.local/share/cordiale` | `~/.local/state/cordiale` |
 | Windows | `%APPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` |
-| macOS | `~/Library/Application Support/Cordiale` | `~/Library/Application Support/Cordiale` | `~/Library/Logs/Cordiale` |
 
 The files are `settings.json` and `servers.json`, `credentials.json`, and
 `cordiale.log` plus `cordiale.log.1` (the log is capped at about 1 MiB and
@@ -140,7 +130,7 @@ Linux, the same system packages listed in `.github/workflows/ci.yml`
 `libxcb-render0-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`,
 `libxkbcommon-dev`, `libxkbcommon-x11-dev` — names as they appear in Debian
 Trixie/Ubuntu Resolute's `apt`; adjust for your distro's package manager).
-Windows and macOS need nothing beyond the Rust toolchain itself. This is
+Windows needs nothing beyond the Rust toolchain itself. This is
 also just `git clone` plus the same two commands if you'd rather build
 straight from `main` instead of a tagged release.
 

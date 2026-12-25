@@ -156,8 +156,12 @@ impl Drop for Owned {
 /// Removes the private folder and everything in it. Call it when the app quits.
 pub fn cleanup_all() {
     if let Some(Some(dir)) = PRIVATE_DIR.get() {
-        let _ = std::fs::remove_dir_all(dir);
+        remove_tree(dir);
     }
+}
+
+fn remove_tree(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]
@@ -240,8 +244,11 @@ mod tests {
         drop(owner);
         assert!(!pasted.exists());
         assert!(!folder.exists());
-        let kept = write_private("test", ".bin", b"data").unwrap();
-        cleanup_all();
+        // The quit cleanup removes a whole tree. Use a scratch one: other
+        // tests use the private folder of the process at the same time.
+        let root = scratch();
+        let kept = write_in(&root, "test", ".bin", b"data").unwrap();
+        remove_tree(&root);
         assert!(!kept.exists());
     }
 

@@ -51,7 +51,7 @@ unicode-width = "0.2.3"
 # name, readable by the owner only, deleted when dropped.
 tempfile = "3"
 # The radio player: MP3, Ogg Vorbis and FLAC streams, decoded the same way
-# on every platform (ALSA on Linux, WASAPI on Windows, CoreAudio on macOS).
+# on every platform (ALSA on Linux, WASAPI on Windows).
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "flac"] }
 
 # The in-app media player, all pure Rust and the same on every platform:
@@ -93,22 +93,19 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Passkeys on USB security keys (CTAP2 over HID) on Linux and macOS. Off by
-# default: it builds hidapi's C code (libudev headers on Linux), which only
-# the release builds would have to provide.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Passkeys on USB security keys (CTAP2 over HID) on Linux. Off by default:
+# it builds hidapi's C code (libudev headers), which only the release builds
+# would have to provide.
+[target.'cfg(target_os = "linux")'.dependencies]
 ctap-hid-fido2 = { version = "3.6", optional = true }
 
 [features]
 ctap-hid = ["dep:ctap-hid-fido2"]
-# Hardware video decoding in the media player (VA-API, VDPAU, D3D11VA, DXVA2,
-# VideoToolbox) through FFmpeg. Off by default, like `video-shrink`: it links
-# FFmpeg. Without the feature, or when the host has no suitable decoder, the
-# player decodes in software.
+# Hardware video decoding in the media player (VA-API, VDPAU, D3D11VA, DXVA2)
+# through FFmpeg. Off by default, like `video-shrink`: it links FFmpeg.
+# Without the feature, or when the host has no suitable decoder, the player
+# decodes in software.
 hw-decode = ["dep:ffmpeg-next"]
-# Same, with FFmpeg linked statically through pkg-config (macOS release
-# packages). The executable then needs no FFmpeg library on the host.
-hw-decode-static = ["hw-decode", "ffmpeg-next/static"]
 # Shrinking videos before an upload: links FFmpeg through the core crate.
 video-shrink = ["cordiale-core/video-shrink"]
 

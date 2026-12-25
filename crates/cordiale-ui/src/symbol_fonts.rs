@@ -1,6 +1,6 @@
 //! Symbol fonts for chat text.
 //!
-//! A theme font (Consolas, Menlo, DejaVu Sans Mono, JetBrains Mono...) often
+//! A theme font (Consolas, DejaVu Sans Mono, JetBrains Mono...) often
 //! has no glyph for symbols such as crosses (U+2020, U+271D, U+2626...), and
 //! the fallback font of the system may not have it either. The renderer then
 //! draws a square box. The system fonts that have the glyphs are added at the
@@ -30,11 +30,6 @@ fn symbol_font_candidates(windows_dir: Option<&str>) -> Vec<PathBuf> {
             paths.push(fonts.join("seguisym.ttf"));
             paths.push(fonts.join("segoeui.ttf"));
         }
-    } else if cfg!(target_os = "macos") {
-        paths.push(PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"));
-        paths.push(PathBuf::from(
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        ));
     } else {
         for path in [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -180,7 +175,7 @@ mod tests {
     #[test]
     fn the_emoji_font_is_in_every_fallback_list_without_system_fonts() {
         // A clean collection has no system font: this is the worst case, and
-        // it is the same on Windows, macOS and Linux.
+        // it is the same on Windows and Linux.
         let mut collection = fontique::Collection::new(fontique::CollectionOptions {
             shared: false,
             system_fonts: false,
