@@ -1234,6 +1234,9 @@ pub(crate) fn register_attach_callbacks(
         // The native file picker and the confirmation are modal and must run
         // on the UI thread (a requirement on macOS); the upload itself
         // happens in the worker.
+        if refuse_text_only_upload(&ui) {
+            return;
+        }
         let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
