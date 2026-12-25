@@ -3198,7 +3198,8 @@ fn collapse_if_parked(state: &mut WorkerState, network: &str) -> bool {
 /// channel message, or a DM line that sorts last (`insert_live_message`);
 /// a DM line that has to be put back in order goes through
 /// `show_chat_lines` instead.
-fn append_chat_line(ui: &AppWindow, line: ChatLine) {
+fn append_chat_line(ui: &AppWindow, mut line: ChatLine) {
+    dcc_result::localize(ui, &mut line);
     with_chat_lines_model(ui, |model| model.push(line));
 }
 

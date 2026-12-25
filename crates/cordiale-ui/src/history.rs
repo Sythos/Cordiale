@@ -686,6 +686,7 @@ pub(crate) fn replace_with_history_tail(
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     };
     messages.retain(|message| message.message_id.is_some_and(|id| id > newest));
     merge_rendered_messages(messages, tail.into_iter().chain(std::iter::once(note)));

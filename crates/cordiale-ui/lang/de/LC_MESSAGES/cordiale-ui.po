@@ -13,6 +13,74 @@ msgid "Choose your language"
 msgstr "Wähle deine Sprache"
 
 msgctxt "AppWindow"
+msgid "unnamed file"
+msgstr "unbenannte Datei"
+
+msgctxt "AppWindow"
+msgid "DCC from {0}, {1}: the offer expired."
+msgstr "DCC von {0}, {1}: Das Angebot ist abgelaufen."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}, {1}: the connection was refused."
+msgstr "DCC von {0}, {1}: Die Verbindung wurde abgelehnt."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}, {1}: the connection timed out."
+msgstr "DCC von {0}, {1}: Zeitüberschreitung bei der Verbindung."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}, {1}: the transfer stopped receiving data."
+msgstr "DCC von {0}, {1}: Die Übertragung empfängt keine Daten mehr."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}, {1}: the transfer ended early, {2} of {3} bytes received."
+msgstr "DCC von {0}, {1}: Die Übertragung endete vorzeitig, {2} von {3} Bytes empfangen."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}, {1}: the transfer was too slow, {2} of {3} bytes received in {4} s."
+msgstr "DCC von {0}, {1}: Die Übertragung war zu langsam, {2} von {3} Bytes in {4} s empfangen."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}, {1}: network error ({2})."
+msgstr "DCC von {0}, {1}: Netzwerkfehler ({2})."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}, {1}: file system error ({2})."
+msgstr "DCC von {0}, {1}: Dateisystemfehler ({2})."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}: passive transfers are not supported."
+msgstr "DCC von {0}: Passive Übertragungen werden nicht unterstützt."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}: the request is not valid."
+msgstr "DCC von {0}: Die Anfrage ist ungültig."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}: the sender address is not allowed."
+msgstr "DCC von {0}: Die Absenderadresse ist nicht erlaubt."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}: the server cannot store the file."
+msgstr "DCC von {0}: Der Server kann die Datei nicht speichern."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}: there are too many transfers."
+msgstr "DCC von {0}: Es gibt zu viele Übertragungen."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}: the command {1} is not supported."
+msgstr "DCC von {0}: Der Befehl {1} wird nicht unterstützt."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}: the file is larger than the limit of {1} MB."
+msgstr "DCC von {0}: Die Datei überschreitet das Limit von {1} MB."
+
+msgctxt "AppWindow"
+msgid "DCC from {0}: you reached the daily limit of transfers ({1})."
+msgstr "DCC von {0}: Du hast das Tageslimit für Übertragungen erreicht ({1})."
+
+msgctxt "AppWindow"
 msgid "Server URL"
 msgstr "Server-URL"
 

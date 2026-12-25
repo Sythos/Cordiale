@@ -993,6 +993,7 @@ pub(crate) fn locked_row_with_drop(
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: true,
+        dcc_result: None,
     }
 }
 
@@ -1012,6 +1013,7 @@ pub(crate) fn incoming_progress_row(nick: &str) -> RenderedMessage {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     }
 }
 
@@ -6333,6 +6335,7 @@ mod tests {
             event_nick: None,
             nick_spans: Vec::new(),
             encrypted,
+            dcc_result: None,
         };
         state
             .transcript

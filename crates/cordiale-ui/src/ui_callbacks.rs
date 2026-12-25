@@ -180,6 +180,7 @@ pub(crate) fn register_connect_callbacks(
         }
         if let Some(ui) = weak_for_language.upgrade() {
             push_date_format_examples(&ui);
+            dcc_result::relocalize(&ui);
             if language_choice_opens_connect(&ui.get_screen()) {
                 ui.set_screen("connect".into());
             }
