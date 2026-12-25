@@ -3365,6 +3365,14 @@ msgid "Couldn't save the profile."
 msgstr "Impossibile salvare il profilo."
 
 msgctxt "AppWindow"
+msgid "Couldn't load the profile. Select the network again to retry."
+msgstr "Impossibile caricare il profilo. Seleziona di nuovo la rete per riprovare."
+
+msgctxt "AppWindow"
+msgid "Loading the profile…"
+msgstr "Caricamento del profilo…"
+
+msgctxt "AppWindow"
 msgid "Avatar updated."
 msgstr "Avatar aggiornato."
 

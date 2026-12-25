@@ -22785,3 +22785,197 @@ fn connect_does_not_send_the_saved_password_of_another_profile() {
     };
     assert_eq!(sent, placeholder_password());
 }
+
+/// Answers the network list with `get_status` and each write with a
+/// credential.
+fn profile_server(get_status: u16) -> (String, Arc<RequestLog>) {
+    recording_server_with(move |line| {
+        if line.starts_with("GET /networks ") {
+            (
+                get_status,
+                r#"[{"slug":"alpha","location":"Turin"},{"slug":"beta"}]"#,
+            )
+        } else {
+            (200, r#"{"location":"Rome"}"#)
+        }
+    })
+}
+
+fn profile_state(base_url: &str, selected: &str) -> WorkerState {
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(base_url));
+    state.conn.token = Some("test-token".to_string());
+    state.conn.identifier = Some("alice".to_string());
+    state.prefs.settings_network = Some(selected.to_string());
+    state
+}
+
+fn source_of(session: &str, network: &str) -> ProfileSource {
+    ProfileSource {
+        session: session.to_string(),
+        network: network.to_string(),
+    }
+}
+
+fn located(location: &str) -> ProfileFields {
+    ProfileFields {
+        location: location.to_string(),
+        ..ProfileFields::default()
+    }
+}
+
+/// A window that shows the loaded profile of `alpha`.
+fn alpha_profile_window() -> (
+    AppWindow,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+) {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui.set_admin_e2e_session("account".into());
+    ui.set_settings_network("alpha".into());
+    apply_profile(&ui, &source_of("account", "alpha"), located("Turin"), true);
+    (ui, worker_rx)
+}
+
+#[test]
+fn selecting_another_network_clears_the_profile_and_blocks_requests() {
+    let (ui, mut worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    ui.invoke_profile_save_requested();
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::ProfileSave(source, fields))
+            if source == alpha && fields == located("Turin")
+    ));
+    ui.invoke_avatar_remove_requested();
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::AvatarRemove(source)) if source == alpha
+    ));
+
+    // The load of `beta` is slow: nothing of `alpha` stays.
+    ui.invoke_settings_network_selected("beta".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SettingsNetworkSelected { .. })
+    ));
+    assert!(ui.get_profile_location().is_empty());
+    assert!(!ui.get_profile_has_avatar());
+    ui.invoke_profile_save_requested();
+    ui.invoke_avatar_pick_requested();
+    ui.invoke_avatar_remove_requested();
+    assert!(worker_rx.try_recv().is_err());
+}
+
+#[test]
+fn a_late_profile_answer_does_not_replace_the_selected_network() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    let beta = source_of("account", "beta");
+    ui.invoke_settings_network_selected("beta".into());
+    apply_profile(&ui, &alpha, located("Turin"), true);
+    assert!(ui.get_profile_network().is_empty());
+    assert!(ui.get_profile_location().is_empty());
+
+    // A rapid switch back to `alpha`: the answer of `beta` is late.
+    ui.invoke_settings_network_selected("alpha".into());
+    apply_profile(&ui, &beta, located("Rome"), true);
+    assert!(ui.get_profile_location().is_empty());
+    apply_profile(&ui, &alpha, located("Turin"), false);
+    apply_profile_avatar(&ui, &beta, true);
+    assert_eq!(ui.get_profile_location().as_str(), "Turin");
+    assert!(!ui.get_profile_has_avatar());
+
+    // An answer of an earlier session changes nothing.
+    ui.set_admin_e2e_session("other".into());
+    apply_profile(&ui, &alpha, located("Milan"), false);
+    assert_eq!(ui.get_profile_location().as_str(), "Turin");
+}
+
+#[test]
+fn a_failed_profile_load_shows_an_error_until_the_next_selection() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    // A failed reload keeps the loaded form.
+    apply_profile_load_failure(&ui, &alpha);
+    assert!(!ui.get_profile_load_failed());
+    ui.invoke_settings_network_selected("beta".into());
+    apply_profile_load_failure(&ui, &alpha);
+    assert!(!ui.get_profile_load_failed());
+    apply_profile_load_failure(&ui, &source_of("account", "beta"));
+    assert!(ui.get_profile_load_failed());
+    ui.invoke_settings_network_selected("beta".into());
+    assert!(!ui.get_profile_load_failed());
+}
+
+#[test]
+fn a_failed_get_gives_no_profile_baseline() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = profile_server(500);
+    let mut state = profile_state(&url, "beta");
+    let beta = source_of(&current_identity_session(&state), "beta");
+    network_test_runtime().block_on(async {
+        load_identity_settings(&mut state, &ui, "beta").await;
+        handle_profile_save(&mut state, &ui, beta, located("Turin")).await;
+    });
+    assert!(state.prefs.profile_baselines.is_empty());
+    let seen = seen.lock().expect("log");
+    assert!(seen.iter().all(|(line, _)| line.starts_with("GET ")));
+}
+
+#[test]
+fn a_profile_save_goes_only_to_its_source_network() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = profile_server(200);
+    let mut state = profile_state(&url, "alpha");
+    let alpha = source_of(&current_identity_session(&state), "alpha");
+    network_test_runtime().block_on(async {
+        load_identity_settings(&mut state, &ui, "alpha").await;
+        // The worker moved to `beta`: the values of `alpha` go nowhere.
+        state.prefs.settings_network = Some("beta".to_string());
+        load_identity_settings(&mut state, &ui, "beta").await;
+        handle_profile_save(&mut state, &ui, alpha.clone(), located("Milan")).await;
+        // An empty field on the loaded network clears it.
+        state.prefs.settings_network = Some("alpha".to_string());
+        handle_profile_save(&mut state, &ui, alpha, located("")).await;
+    });
+    let seen = seen.lock().expect("log");
+    let writes: Vec<_> = seen
+        .iter()
+        .filter(|(line, _)| !line.starts_with("GET "))
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].0.starts_with("PATCH /networks/alpha/profile "));
+    assert_eq!(
+        serde_json::from_str::<Value>(&writes[0].1).expect("json"),
+        serde_json::json!({"location": ""})
+    );
+}
+
+#[test]
+fn an_avatar_request_goes_only_to_its_source_network() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = profile_server(200);
+    let state = profile_state(&url, "beta");
+    let session = current_identity_session(&state);
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("avatar.png");
+    std::fs::write(&path, [0u8; 8]).expect("write");
+    network_test_runtime().block_on(async {
+        // Another network and an earlier session send nothing.
+        for source in [source_of(&session, "alpha"), source_of("earlier", "beta")] {
+            handle_avatar_upload(&state, &ui, source.clone(), path.clone()).await;
+            handle_avatar_remove(&state, &ui, source).await;
+        }
+        let beta = source_of(&session, "beta");
+        handle_avatar_upload(&state, &ui, beta.clone(), path.clone()).await;
+        handle_avatar_remove(&state, &ui, beta).await;
+    });
+    let seen = seen.lock().expect("log");
+    let lines: Vec<&str> = seen.iter().map(|(line, _)| line.as_str()).collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("PUT /networks/beta/avatar "));
+    assert!(lines[1].starts_with("DELETE /networks/beta/avatar "));
+}

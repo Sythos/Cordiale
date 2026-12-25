@@ -2287,6 +2287,11 @@ pub(crate) fn register_settings_callbacks(
             if ui.get_settings_network() != network {
                 ui.set_settings_network(network.clone());
             }
+            // The profile of another network goes away before its own
+            // loads. A click on a failed load starts a new attempt.
+            if ui.get_profile_network() != network {
+                clear_profile_form(&ui);
+            }
             let shown = ui.get_identity_network().to_string();
             (!shown.is_empty()).then(|| {
                 (
@@ -2334,32 +2339,50 @@ pub(crate) fn register_settings_callbacks(
     let weak_for_profile = ui.as_weak();
     ui.on_profile_save_requested(move || {
         if let Some(ui) = weak_for_profile.upgrade() {
+            let Some(source) = shown_profile_source(&ui) else {
+                return;
+            };
             let index = usize::try_from(ui.get_profile_gender_index()).unwrap_or(0);
-            let _ = tx_for_profile.send(WorkerCommand::ProfileSave(ProfileFields {
+            let fields = ProfileFields {
                 age: ui.get_profile_age().trim().to_string(),
                 gender: gender_for_index(index).to_string(),
                 location: ui.get_profile_location().trim().to_string(),
                 languages: ui.get_profile_languages().trim().to_string(),
                 custom: ui.get_profile_custom().trim().to_string(),
-            }));
+            };
+            let _ = tx_for_profile.send(WorkerCommand::ProfileSave(source, fields));
         }
     });
 
     // The native file picker is modal and runs on the UI thread, like the
     // paperclip's; the upload happens in the worker.
     let tx_for_avatar_pick = worker_tx.clone();
+    let weak_for_avatar_pick = ui.as_weak();
     ui.on_avatar_pick_requested(move || {
+        // Read the source before the dialog opens.
+        let Some(source) = weak_for_avatar_pick
+            .upgrade()
+            .and_then(|ui| shown_profile_source(&ui))
+        else {
+            return;
+        };
         let picked = rfd::FileDialog::new()
             .add_filter("image", &["png", "jpg", "jpeg", "gif", "webp", "apng"])
             .pick_file();
         if let Some(path) = picked {
-            let _ = tx_for_avatar_pick.send(WorkerCommand::AvatarUpload(path));
+            let _ = tx_for_avatar_pick.send(WorkerCommand::AvatarUpload(source, path));
         }
     });
 
     let tx_for_avatar_remove = worker_tx.clone();
+    let weak_for_avatar_remove = ui.as_weak();
     ui.on_avatar_remove_requested(move || {
-        let _ = tx_for_avatar_remove.send(WorkerCommand::AvatarRemove);
+        if let Some(source) = weak_for_avatar_remove
+            .upgrade()
+            .and_then(|ui| shown_profile_source(&ui))
+        {
+            let _ = tx_for_avatar_remove.send(WorkerCommand::AvatarRemove(source));
+        }
     });
 
     let tx_for_personal = worker_tx.clone();
