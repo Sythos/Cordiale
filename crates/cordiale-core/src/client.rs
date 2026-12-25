@@ -336,6 +336,18 @@ impl TwoFactorChallenge {
 }
 
 #[derive(serde::Deserialize)]
+struct UploadTtlReply {
+    // `deserialize_with` makes the field required, although it can be `null`.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    upload_ttl_seconds: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct UploadConfirmReply {
+    upload_confirm_enabled: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct PasskeyModeReply {
     mode: PasskeyMode,
 }
@@ -4031,7 +4043,8 @@ impl GrappaClient {
     }
 
     /// `GET /me/settings/upload-ttl-seconds` — the lifetime given to new
-    /// uploads, `None` for the server's default.
+    /// uploads, `None` for the server's default. A response without the
+    /// value is an error: only an explicit `null` means the default.
     pub async fn fetch_upload_ttl(&self, token: &str) -> Result<Option<i64>, GrappaClientError> {
         let url = format!("{}/me/settings/upload-ttl-seconds", self.base_url);
         let response = self
@@ -4041,8 +4054,8 @@ impl GrappaClient {
             .send()
             .await?
             .error_for_status()?;
-        let body = response.json::<Value>().await?;
-        Ok(body.get("upload_ttl_seconds").and_then(Value::as_i64))
+        let body = response.json::<UploadTtlReply>().await?;
+        Ok(body.upload_ttl_seconds)
     }
 
     /// `PUT /me/settings/upload-ttl-seconds`; `None` restores the default.
@@ -4063,7 +4076,8 @@ impl GrappaClient {
     }
 
     /// `GET /me/settings/upload-confirm-enabled` — whether to ask before
-    /// each upload (off by default).
+    /// each upload (off by default). A response without a boolean is an
+    /// error, not "off".
     pub async fn fetch_upload_confirm(&self, token: &str) -> Result<bool, GrappaClientError> {
         let url = format!("{}/me/settings/upload-confirm-enabled", self.base_url);
         let response = self
@@ -4073,11 +4087,8 @@ impl GrappaClient {
             .send()
             .await?
             .error_for_status()?;
-        let body = response.json::<Value>().await?;
-        Ok(body
-            .get("upload_confirm_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
+        let body = response.json::<UploadConfirmReply>().await?;
+        Ok(body.upload_confirm_enabled)
     }
 
     /// `PUT /me/settings/upload-confirm-enabled`.
@@ -8730,6 +8741,23 @@ mod tests {
             .set_upload_confirm("t", false)
             .await
             .expect("set confirm");
+    }
+
+    #[tokio::test]
+    async fn upload_prefs_reject_a_response_without_a_valid_value() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "upload_ttl_seconds": "3600", "upload_confirm_enabled": null }),
+        ] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&mock_server)
+                .await;
+            let client = GrappaClient::new(mock_server.uri());
+            assert!(client.fetch_upload_ttl("t").await.is_err());
+            assert!(client.fetch_upload_confirm("t").await.is_err());
+        }
     }
 
     #[tokio::test]

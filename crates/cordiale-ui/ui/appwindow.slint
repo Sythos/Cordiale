@@ -2454,10 +2454,15 @@ export component AppWindow inherits Window {
     in-out property <bool> pref-show-bottom-bar: true;
     // Upload preferences (`/me/settings/upload-*`): the lifetime menu
     // index (see `UPLOAD_TTL_CHOICES`) and the ask-before-upload switch.
-    in property <bool> upload-prefs-loaded: false;
+    // Each one is "loading", "confirmed" or "failed", and its value counts
+    // only when confirmed.
+    in property <string> upload-ttl-state: "loading";
+    in property <string> upload-confirm-state: "loading";
     in-out property <int> pref-upload-ttl-index: 0;
     in-out property <bool> pref-upload-confirm: false;
-    callback upload-prefs-changed();
+    callback upload-ttl-changed();
+    callback upload-confirm-pref-changed();
+    callback upload-prefs-retry-requested();
     // "Shrink videos before sending": the default for video uploads, kept on
     // this device (`Settings.shrink_videos`). `video-shrink-available` is
     // false in builds without the video encoder.
@@ -2587,6 +2592,9 @@ export component AppWindow inherits Window {
     // `docs/protocol-notes.md` §4ter): a deliberately small slice of
     // Grappa's actual `/admin/*` surface, not the full operator console.
     in-out property <string> admin-section: "sessions";
+    // The sign-in that owns the Admin data; zero while signed out. A reply
+    // of another sign-in is dropped.
+    in property <int> admin-session: 0;
     in property <string> admin-overview-text: "";
     in property <[AdminSessionRow]> admin-sessions: [];
     in property <[AdminUserRow]> admin-users: [];
@@ -7728,7 +7736,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if upload-prefs-loaded : SectionCard {
+                SectionCard {
                     icon: "📎";
                     title: @tr("Uploads");
 
@@ -7740,7 +7748,7 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                             wrap: word-wrap;
                         }
-                        ComboBox {
+                        if upload-ttl-state == "confirmed" : ComboBox {
                             model: [
                                 @tr("Server default"),
                                 @tr("1 hour"),
@@ -7751,13 +7759,48 @@ export component AppWindow inherits Window {
                             current-index <=> pref-upload-ttl-index;
                             horizontal-stretch: 0;
                             min-width: 140px;
-                            selected => { upload-prefs-changed(); }
+                            selected => { upload-ttl-changed(); }
+                        }
+                        if upload-ttl-state == "loading" : Text {
+                            text: @tr("Loading…");
+                            vertical-alignment: center;
+                            color: palette-muted;
                         }
                     }
-                    CheckBox {
+                    if upload-ttl-state == "failed" : Text {
+                        text: @tr("Cordiale could not read the file lifetime. New uploads use the server default.");
+                        wrap: word-wrap;
+                        color: palette-muted;
+                    }
+                    if upload-confirm-state == "confirmed" : CheckBox {
                         text: @tr("Ask before uploading");
                         checked <=> pref-upload-confirm;
-                        toggled => { upload-prefs-changed(); }
+                        toggled => { upload-confirm-pref-changed(); }
+                    }
+                    if upload-confirm-state == "loading" : HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: @tr("Ask before uploading");
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: @tr("Loading…");
+                            color: palette-muted;
+                        }
+                    }
+                    if upload-confirm-state == "failed" : Text {
+                        text: @tr("Cordiale could not read the confirmation setting. It asks before each upload.");
+                        wrap: word-wrap;
+                        color: palette-muted;
+                    }
+                    if upload-ttl-state == "failed" || upload-confirm-state == "failed" : HorizontalLayout {
+                        alignment: start;
+
+                        CompactButton {
+                            text: @tr("Retry");
+                            clicked => { upload-prefs-retry-requested(); }
+                        }
                     }
                     CheckBox {
                         text: @tr("Shrink videos before sending");
@@ -9388,7 +9431,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if settings-section == "admin" : SectionCard {
+            if settings-section == "admin" && is-admin : SectionCard {
                 icon: "🛡";
                 title: @tr("Admin");
                 fill: true;
@@ -10571,7 +10614,7 @@ export component AppWindow inherits Window {
             }
 
             // Keeps short panels at the top; list panels fill instead.
-            if settings-section != "themes" && settings-section != "admin" : Rectangle {
+            if settings-section != "themes" && (settings-section != "admin" || !is-admin) : Rectangle {
                 vertical-stretch: 1;
             }
         }

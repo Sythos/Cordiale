@@ -213,10 +213,97 @@ fn a_text_only_channel_refuses_a_file_before_the_copy() {
     }
     // An encrypted private query takes the file.
     ui.set_pref_upload_confirm(false);
+    ui.set_upload_confirm_state("confirmed".into());
     ui.set_current_query_peer_nick("bob".into());
     assert!(!refuse_text_only_upload(&ui));
     attach_to(&ui, &tx, path.clone(), test_target("bob", true));
     assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
+}
+
+fn upload_read_error() -> cordiale_core::client::GrappaClientError {
+    cordiale_core::client::GrappaClientError::InvalidUrl("test".to_string())
+}
+
+/// Attaches `path` and says whether the confirmation opened. An upload that
+/// starts at once must carry `lifetime`.
+fn attach_asks_first(ui: &AppWindow, path: &std::path::Path, lifetime: Option<i64>) -> bool {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    attach_to(ui, &tx, path.to_path_buf(), test_target("#chan", false));
+    let asked = ui.get_upload_confirm_open();
+    match rx.try_recv() {
+        Ok(WorkerCommand::AttachFile(_, options, _)) => {
+            assert!(!asked);
+            assert_eq!(options.expire, lifetime);
+        }
+        _ => assert!(asked),
+    }
+    finish_upload_confirm(ui, &tx, false);
+    asked
+}
+
+#[test]
+fn an_upload_asks_until_the_question_is_confirmed_off() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    // Startup delay: no answer yet.
+    upload_prefs::reset(&ui);
+    assert!(attach_asks_first(&ui, &path, None));
+    // The lifetime read fails alone: the confirmed "off" counts.
+    upload_prefs::apply_ttl(&ui, 1, 1, &Err(upload_read_error()));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Ok(false));
+    assert_eq!(ui.get_upload_ttl_state(), "failed");
+    assert!(!attach_asks_first(&ui, &path, None));
+    // The question read fails alone: the lifetime counts.
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 1, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Err(upload_read_error()));
+    assert_eq!(ui.get_upload_ttl_state(), "confirmed");
+    assert_eq!(ui.get_upload_confirm_state(), "failed");
+    assert!(attach_asks_first(&ui, &path, None));
+    assert_eq!(ui.get_upload_confirm_ttl_index(), 1);
+    // Both reads fail.
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 1, &Err(upload_read_error()));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Err(upload_read_error()));
+    assert!(attach_asks_first(&ui, &path, None));
+    // A retry reads the failed ones again, and the upload still asks.
+    assert_eq!(upload_prefs::start_retry(&ui), (true, true));
+    assert_eq!(ui.get_upload_ttl_state(), "loading");
+    assert!(attach_asks_first(&ui, &path, None));
+    assert_eq!(upload_prefs::start_retry(&ui), (false, false));
+    // A confirmed "off" sends at once with the confirmed lifetime.
+    upload_prefs::apply_ttl(&ui, 1, 1, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Ok(false));
+    assert!(!attach_asks_first(&ui, &path, Some(3600)));
+}
+
+#[test]
+fn upload_preferences_never_cross_accounts() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    // Account A: a short lifetime and no question.
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 1, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Ok(false));
+    // Logout while a request of A still runs: its answers change nothing.
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 2, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 2, &Ok(false));
+    assert_eq!(ui.get_upload_ttl_state(), "loading");
+    assert_eq!(ui.get_upload_confirm_state(), "loading");
+    assert_eq!(ui.get_pref_upload_ttl_index(), 0);
+    assert!(upload_prefs::needs_confirmation(&ui));
+    // Account B has the opposite settings; a late failure of A is dropped.
+    upload_prefs::apply_ttl(&ui, 3, 3, &Ok(None));
+    upload_prefs::apply_confirm(&ui, 3, 3, &Ok(true));
+    upload_prefs::apply_confirm(&ui, 1, 3, &Err(upload_read_error()));
+    upload_prefs::apply_confirm(&ui, 1, 3, &Ok(false));
+    assert_eq!(ui.get_upload_confirm_state(), "confirmed");
+    assert_eq!(upload_prefs::saved_ttl_index(&ui), 0);
+    assert!(upload_prefs::needs_confirmation(&ui));
 }
 
 /// Gives `path` to the upload of the locked window of `name` on `libera`.
@@ -19729,6 +19816,7 @@ fn radio_and_admin_settings_keep_controls_at_the_top_in_tall_windows() {
     ui.set_theme("dark".into());
     ui.set_screen("settings".into());
     ui.show().unwrap();
+    ui.set_is_admin(true);
     for (section, admin_section) in [("radio", "sessions"), ("admin", "e2e-identity")] {
         ui.set_settings_section(section.into());
         ui.set_admin_section(admin_section.into());
@@ -22866,6 +22954,130 @@ fn a_stale_destination_closes_the_confirmation_and_removes_the_file() {
     }
 }
 
+/// Puts the data of an administrator on every part of Settings > Admin.
+fn fill_admin_view(ui: &AppWindow, session: i32) {
+    let text: slint::SharedString = "first-account".into();
+    let lines = || slint::ModelRc::from(Rc::new(slint::VecModel::from(vec![text.clone()])));
+    ui.set_is_admin(true);
+    ui.set_admin_session(session);
+    ui.set_settings_section("admin".into());
+    ui.set_admin_section("users".into());
+    ui.set_admin_loading(true);
+    ui.set_admin_refresh_error(text.clone());
+    ui.set_admin_overview_text(text.clone());
+    ui.set_admin_events(lines());
+    ui.set_admin_session_log(lines());
+    ui.set_admin_users(
+        Rc::new(slint::VecModel::from(vec![AdminUserRow {
+            label: text.clone(),
+            is_admin: true,
+            user_id: "1".into(),
+        }]))
+        .into(),
+    );
+    ui.set_admin_user_names(lines());
+    ui.set_admin_network_names(lines());
+    ui.set_admin_vhost_names(lines());
+    ui.set_admin_setting_sizes(lines());
+    ui.set_admin_settings_loaded(true);
+    ui.set_admin_setting_prefix(text.clone());
+    ui.set_admin_uploads_loaded(true);
+    ui.set_admin_session_confirm_id(text.clone());
+    ui.set_admin_network_confirm_id(text.clone());
+    ui.set_admin_upload_confirm_id(text.clone());
+    ui.set_admin_new_user_name(text.clone());
+    ui.set_admin_new_user_password(placeholder_password().into());
+    ui.set_admin_cred_password(placeholder_password().into());
+    ui.set_admin_edit_cred_user_id(text.clone());
+    ui.set_admin_edit_cred_password(placeholder_password().into());
+    ui.set_admin_edit_network(text.clone());
+    ui.set_admin_edit_server_id(text.clone());
+    ui.set_admin_subject_query(text);
+    ui.set_admin_cred_user_index(1);
+}
+
+fn assert_admin_view_is_empty(ui: &AppWindow) {
+    use slint::Model as _;
+    assert!(!ui.get_is_admin());
+    assert_eq!(ui.get_settings_section(), "general");
+    assert_eq!(ui.get_admin_section(), "sessions");
+    assert!(!ui.get_admin_loading());
+    assert!(!ui.get_admin_settings_loaded());
+    assert!(!ui.get_admin_uploads_loaded());
+    assert_eq!(ui.get_admin_events().row_count(), 0);
+    assert_eq!(ui.get_admin_session_log().row_count(), 0);
+    assert_eq!(ui.get_admin_users().row_count(), 0);
+    assert_eq!(ui.get_admin_user_names().row_count(), 0);
+    assert_eq!(ui.get_admin_network_names().row_count(), 0);
+    assert_eq!(ui.get_admin_vhost_names().row_count(), 0);
+    assert_eq!(ui.get_admin_setting_sizes().row_count(), 0);
+    assert_eq!(ui.get_admin_cred_user_index(), 0);
+    for value in [
+        ui.get_admin_refresh_error(),
+        ui.get_admin_overview_text(),
+        ui.get_admin_setting_prefix(),
+        ui.get_admin_session_confirm_id(),
+        ui.get_admin_network_confirm_id(),
+        ui.get_admin_upload_confirm_id(),
+        ui.get_admin_new_user_name(),
+        ui.get_admin_new_user_password(),
+        ui.get_admin_cred_password(),
+        ui.get_admin_edit_cred_user_id(),
+        ui.get_admin_edit_cred_password(),
+        ui.get_admin_edit_network(),
+        ui.get_admin_edit_server_id(),
+        ui.get_admin_subject_query(),
+    ] {
+        assert_eq!(value, "");
+    }
+}
+
+/// Runs `end` on a window that shows Admin data, after the callbacks of the
+/// sign-out are in place.
+fn end_admin_session(end: impl FnOnce(&AppWindow)) {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    let session = next_security_session();
+    fill_admin_view(&ui, session);
+
+    end(&ui);
+
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::Disconnect)
+    ));
+    assert_admin_view_is_empty(&ui);
+    // A reply that was still queued does not fill the view again.
+    apply_admin_reply(&ui, session, |ui| fill_admin_view(ui, session));
+    assert_admin_view_is_empty(&ui);
+}
+
+#[test]
+fn signing_out_empties_the_admin_view() {
+    end_admin_session(|ui| ui.invoke_disconnect_requested());
+}
+
+#[test]
+fn a_revoked_session_empties_the_admin_view() {
+    end_admin_session(|ui| show_revoked_session(ui, "reauthentication-required"));
+}
+
+/// Answers the users request and refuses all the other Admin requests.
+fn admin_users_route(request: &str) -> (u16, &'static str) {
+    if request.contains("/admin/users") {
+        (200, r#"{"users":[{"id":"1","name":"first-account"}]}"#)
+    } else {
+        (503, "{}")
+    }
+}
+
 #[test]
 fn a_confirmed_upload_keeps_its_destination_and_lifetime() {
     set_headless_software_platform();
@@ -22965,4 +23177,56 @@ fn the_worker_refuses_a_file_for_a_stale_destination() {
     let log = seen.lock().expect("log");
     assert_eq!(log.len(), 1);
     assert!(log[0].0.starts_with("POST /api/uploads "));
+}
+
+#[test]
+fn a_delayed_admin_reply_never_reaches_a_new_session() {
+    use slint::Model as _;
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (url, _log) = recording_server_with(admin_users_route);
+    let client = GrappaClient::new(url);
+    let runtime = network_test_runtime();
+    let first = next_security_session();
+    let second = next_security_session();
+    let late = runtime.block_on(admin_refresh_reply(&client, "test-token"));
+
+    // Another account signs in before the answer of the first one arrives.
+    reset_admin_view(&ui);
+    ui.set_is_admin(true);
+    ui.set_admin_session(second);
+    apply_admin_reply(&ui, first, late);
+
+    assert_eq!(ui.get_admin_users().row_count(), 0);
+    assert_eq!(ui.get_admin_refresh_error(), "");
+}
+
+#[test]
+fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
+    use slint::Model as _;
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let runtime = network_test_runtime();
+    let (good_url, _good_log) = recording_server_with(admin_users_route);
+    let (bad_url, _bad_log) = recording_server_with(|_| (503, "{}"));
+    let refresh = |url: &str, session: i32| {
+        let client = GrappaClient::new(url.to_string());
+        let reply = runtime.block_on(admin_refresh_reply(&client, "test-token"));
+        apply_admin_reply(&ui, session, reply);
+    };
+
+    let first = next_security_session();
+    ui.set_admin_session(first);
+    refresh(&good_url, first);
+    assert_eq!(ui.get_admin_users().row_count(), 1);
+    refresh(&bad_url, first);
+    assert_eq!(ui.get_admin_users().row_count(), 1);
+    assert!(ui.get_admin_refresh_error().contains("users"));
+
+    let second = next_security_session();
+    reset_admin_view(&ui);
+    ui.set_admin_session(second);
+    refresh(&bad_url, second);
+    assert_eq!(ui.get_admin_users().row_count(), 0);
+    assert!(ui.get_admin_refresh_error().contains("users"));
 }
