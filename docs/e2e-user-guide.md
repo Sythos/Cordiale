@@ -365,7 +365,7 @@ If the message matters, ask the peer if they got it.
 ## 7. Encrypted channels
 
 A channel can have an encrypted window next to its plain window.
-The server must use protocol 62 or later.
+The server must use protocol 63 or later.
 
 1. Open the plain channel window.
 2. Type `/e2e channel`.
