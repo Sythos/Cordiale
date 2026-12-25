@@ -260,8 +260,8 @@ mod tests {
 
     #[test]
     fn obfuscated_store_round_trips_through_a_file() {
-        let path = std::env::temp_dir().join("cordiale-test-credentials-round-trip.json");
-        let _ = fs::remove_file(&path);
+        let dir = tempfile::tempdir().expect("test folder");
+        let path = dir.path().join("credentials.json");
         let store = ObfuscatedCredentialStore::with_file_path(path.clone());
 
         assert_eq!(
@@ -282,14 +282,12 @@ mod tests {
             store.get_secret("https://irc.sindro.me", "vjt").unwrap(),
             None
         );
-
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn obfuscated_store_keeps_service_and_username_distinct() {
-        let path = std::env::temp_dir().join("cordiale-test-credentials-distinct-keys.json");
-        let _ = fs::remove_file(&path);
+        let dir = tempfile::tempdir().expect("test folder");
+        let path = dir.path().join("credentials.json");
         let store = ObfuscatedCredentialStore::with_file_path(path.clone());
 
         store.set_secret("server-a", "alice", "one").unwrap();
@@ -303,17 +301,12 @@ mod tests {
             store.get_secret("server-b", "alice").unwrap(),
             Some("two".to_string())
         );
-
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn obfuscated_store_reads_the_old_folder_until_it_saves_to_the_new_one() {
-        let dir = std::env::temp_dir().join(format!(
-            "cordiale-test-credentials-fallback-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
+        let root = tempfile::tempdir().expect("test folder");
+        let dir = root.path();
         let old = dir.join("old").join("credentials.json");
         let new = dir.join("new").join("credentials.json");
         let seed = ObfuscatedCredentialStore::with_file_path(old.clone());
@@ -338,8 +331,6 @@ mod tests {
             store.get_secret("server-b", "alice").unwrap(),
             Some("two".to_string())
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -347,11 +338,8 @@ mod tests {
     fn obfuscated_store_file_is_private_and_leaves_no_temp_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "cordiale-test-credentials-private-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
+        let root = tempfile::tempdir().expect("test folder");
+        let dir = root.path();
         let path = dir.join("nested").join("credentials.json");
         let store = ObfuscatedCredentialStore::with_file_path(path.clone());
 
@@ -362,7 +350,5 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
