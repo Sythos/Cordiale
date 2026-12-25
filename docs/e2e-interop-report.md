@@ -15,7 +15,8 @@ dell'ombrello 416). Il contratto finale è in `docs/e2e-contract.md`.
   usa il vecchio pin v1 come prova v2.
 - Protocolli 46-50: il testo completo di Grappa (`CLIENT_PROTOCOL.md`, sezioni
   1-9) è riletto nel secondo passaggio della fetta 37. I testi firmati e i
-  messaggi di accoppiamento non sono più candidati. `CLIENT_PROTOCOL_VERSION` è 50.
+  messaggi di accoppiamento non sono più candidati. `CLIENT_PROTOCOL_VERSION` era 50 a quella rilettura.
+  The section "Version status" of `protocol-notes.md` gives the current value.
 
 ## Controlli eseguiti (test senza server)
 

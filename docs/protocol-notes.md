@@ -12,31 +12,32 @@ Fonti:
 - **Riferimento funzionale (solo funzionalità, non architettura):**
   <https://github.com/vjt/grappa-irc/tree/main/cicchetto>.
 
-**Version status (checked on 2026-12-17):**
+**Version status (checked on 2026-12-25):**
 
 | Version | Protocol | Minimum | Source |
 | --- | --- | --- | --- |
-| Cordiale `main` | 68 | 1 | `crates/cordiale-core/src/protocol.rs` (commit `461728f`) |
+| Cordiale `main` | 70 | 1 | `crates/cordiale-core/src/protocol.rs` |
+| Cordiale release `v1.0.31` | 68 | 1 | The same file at the release merge commit `aa275f6` |
 | Cordiale release `v1.0.30` | 68 | 1 | The same file at the release tag (commit `332f8a2`) |
 | Cordiale release `v1.0.29` | 68 | 1 | The same file at the release tag (commit `216cd77`) |
 | Cordiale release `v1.0.28` | 68 | 1 | The same file at the release tag (commit `9498089`) |
 | Cordiale release `v1.0.27` | 67 | 1 | The same file at the release merge commit `8064aeb` |
-| Grappa `main` | 68 | 1 | `lib/grappa/protocol.ex` on `main` |
+| Grappa `main` | 70 | 1 | `lib/grappa/protocol.ex` on `main` |
 | Grappa release `v1.7.0` | 68 | 1 | `lib/grappa/protocol.ex` at the tag |
 
 - Cordiale declares `CLIENT_PROTOCOL_VERSION` as `client_proto`. The minimum is `MIN_SUPPORTED_PROTOCOL_VERSION`.
 - The check reads the source files only. It does not read a live server.
-- On 2026-12-17 the files `lib/grappa/protocol.ex` (Grappa `main` and `v1.7.0`) and `protocol.rs` (Cordiale
-  `main` and `v1.0.30`) give protocol 68 and minimum 1. No constant changed.
+- On 2026-12-25 the file `lib/grappa/protocol.ex` on Grappa `main` gives protocol 70 and minimum 1.
+- The value for Grappa `v1.7.0` comes from the check on 2026-12-17.
 - The example values for `/api/config` in the Grappa `CLIENT_PROTOCOL.md` are illustrative. Read the real values
   from the source or from the endpoint.
-- The `meta.member_modes` gate starts at protocol 66. See the section "Protocol 68" for the latest change.
+- The `meta.member_modes` gate starts at protocol 66. See the section "Protocols 69 and 70" for the latest change.
 
 **Simulated checks (no real server):**
 
-- `a_client_at_protocol_68_is_accepted_by_servers_at_protocol_66_to_68` in `e2e_live_server.rs` checks only the
-  version logic for 66, 67 and 68.
-- `fetch_config_accepts_servers_at_protocol_66_to_68` in `client.rs` runs the config parser against a simulated
+- `a_client_at_protocol_70_is_accepted_by_servers_at_protocol_66_to_70` in `e2e_live_server.rs` checks only the
+  version logic for 66 to 70.
+- `fetch_config_accepts_servers_at_protocol_66_to_70` in `client.rs` runs the config parser against a simulated
   server.
 - These checks do not prove live interoperability.
 
@@ -47,11 +48,13 @@ Fonti:
 | 66 | Not tested |
 | 67 | Not tested |
 | 68 | Not tested |
+| 69 | Not tested |
+| 70 | Not tested |
 
 - No completed live check is on record. No controlled Grappa server was available.
 - The opt-in tests in `e2e_live_server.rs` are `#[ignore]`. They compare the server minimum with the client
   declaration. The server protocol can be lower than the client protocol.
-- Set `CORDIALE_LIVE_EXPECTED_PROTOCOL` to 66, 67 or 68. The test fails if the server reports a different protocol.
+- Set `CORDIALE_LIVE_EXPECTED_PROTOCOL` to a value from 66 to 70. The test fails if the server reports a different protocol.
 - Run the tests with `--nocapture`. Record a result only after the line `live check result: accepted, ...` from a
   real server.
 
@@ -359,7 +362,7 @@ il resto della sezione Sicurezza resta in Cicchetto:
   - Nessun limite superiore: non esiste (né esisterà) un
     `max_protocol_version`.
   - Il controllo versione avviene **prima** dell'autenticazione.
-  - **Cordiale** dichiara `client_proto=50` (intero semplice, la revisione
+  - **Cordiale** dichiara `client_proto=70` (intero semplice, la revisione
     del protocollo contro cui è stato verificato leggendo il sorgente del
     server: `CLIENT_PROTOCOL_VERSION` in `protocol.rs`, da alzare solo dopo
     aver riverificato il contratto). Su un `426` la sessione si ferma senza
@@ -2313,3 +2316,18 @@ Refusals of `POST /session/networks` and the message of the invite and of the Ho
   without details stops a new one for 30 seconds.
 - **Errors:** a `rail` request shows no status message. The side column shows that no details are available.
 - **Not verified:** no live Grappa server was available.
+
+## Protocols 69 and 70 (issue 1099)
+
+- **Checked source (2026-12-25, Grappa branch `main`):** `lib/grappa/protocol.ex` and `docs/CLIENT_PROTOCOL.md`,
+  sections 4b, 4o, 4p and 8a.
+- **Protocol 69:** `display_prefs.language` stores the account language. See section 1.
+- **Connection status (70):** network rows carry `connection_state_code` and `connection_state_detail`. Cordiale
+  translates the codes that it knows. For an unknown code, Cordiale shows the reason of the server.
+- **DCC results (70):** a result row carries `meta.event`. Cordiale translates the codes that it knows. For an
+  unknown code or shape, Cordiale shows the body of the row.
+- **Not read:** the code in the `link_failure` of a `$server` row. The row shows the text of the server.
+- **Not used:** `event` and `args` of a Web Push payload. Cordiale does not receive Web Push.
+- **Why Cordiale declares 70:** it reads the account language, the connection status and the DCC results. The
+  minimum stays 1, because an older server only omits these fields.
+- **Not verified:** no live Grappa 70 server was available.
