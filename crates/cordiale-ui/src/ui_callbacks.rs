@@ -1205,6 +1205,8 @@ pub(crate) fn register_link_callbacks(
     let weak_for_media_close = ui.as_weak();
     ui.on_media_closed(move || {
         media_player::invalidate_links();
+        // A pending encrypted file must not open the viewer again.
+        crate::e2e_files::invalidate_pending_files();
         if let Some(ui) = weak_for_media_close.upgrade() {
             release_media_viewer(&ui);
         }

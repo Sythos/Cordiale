@@ -3859,6 +3859,10 @@ export component AppWindow inherits Window {
             return @tr("The encrypted file {} has expired.", status-attach-name);
         } else if status-kind == "e2e-file-open-failed" {
             return @tr("The encrypted file {} could not be downloaded or opened.", status-attach-name);
+        } else if status-kind == "e2e-file-too-large" {
+            return @tr("The encrypted file {} is too large to download.", status-attach-name);
+        } else if status-kind == "e2e-file-busy" {
+            return @tr("Other downloads are in progress. Open {} again later.", status-attach-name);
         } else if status-kind == "e2e-sas-verified" {
             return @tr("The SAS codes match. This contact is verified.");
         } else if status-kind == "e2e-sas-rejected" {

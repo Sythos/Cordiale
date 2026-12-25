@@ -13,6 +13,10 @@
 //! A click on the link of a file row decrypts the file here. The descriptor
 //! comes from the sealed history of a locked entry, and it is checked against
 //! the configured server before the download starts.
+//!
+//! The downloads share a fixed memory budget, and one file downloads only
+//! once at a time. The end of the session or the close of the media viewer
+//! stops them.
 
 use super::*;
 
@@ -417,7 +421,105 @@ fn open_for_size(mime: &str, len: usize) -> OpenWith {
 fn open_error_status(error: e2e_file::FileError) -> &'static str {
     match error {
         e2e_file::FileError::Expired => "e2e-file-expired",
+        e2e_file::FileError::TooLarge => "e2e-file-too-large",
         _ => "e2e-file-invalid",
+    }
+}
+
+/// Limits of the downloads that are in progress.
+#[derive(Debug, Clone, Copy)]
+struct DownloadLimits {
+    /// Most downloads at once.
+    active: usize,
+    /// Most bytes that all downloads hold together.
+    memory: u64,
+}
+
+/// The memory budget is enough for one file of the largest size.
+const DOWNLOAD_LIMITS: DownloadLimits = DownloadLimits {
+    active: 4,
+    memory: download_memory(e2e_file::MAX_DOWNLOAD_BYTES),
+};
+
+/// The memory that one download holds: the ciphertext and the plain file.
+const fn download_memory(size: u64) -> u64 {
+    size.saturating_add(16).saturating_mul(2)
+}
+
+/// Why a download did not start.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The same file is already in progress.
+    Duplicate,
+    /// There is no free slot or not enough free memory in the budget.
+    Busy,
+}
+
+/// The downloads in progress: the URL and the memory of each one.
+struct Downloads {
+    limits: DownloadLimits,
+    active: std::sync::Mutex<Vec<(String, u64)>>,
+}
+
+static DOWNLOADS: Downloads = Downloads::new(DOWNLOAD_LIMITS);
+
+impl Downloads {
+    const fn new(limits: DownloadLimits) -> Self {
+        Downloads {
+            limits,
+            active: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn active(&self) -> std::sync::MutexGuard<'_, Vec<(String, u64)>> {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes a place for a file of `size` plain bytes, before any buffer.
+    fn reserve(&'static self, url: &str, size: u64) -> Result<DownloadSlot, Refusal> {
+        let memory = download_memory(size);
+        let mut active = self.active();
+        if active.iter().any(|(held, _)| held == url) {
+            return Err(Refusal::Duplicate);
+        }
+        let used: u64 = active.iter().map(|(_, held)| held).sum();
+        if active.len() >= self.limits.active || memory > self.limits.memory.saturating_sub(used) {
+            return Err(Refusal::Busy);
+        }
+        active.push((url.to_string(), memory));
+        Ok(DownloadSlot {
+            downloads: self,
+            url: url.to_string(),
+        })
+    }
+}
+
+/// The place of one download. It is free again when this drops, so it lives
+/// as long as the bytes of the file.
+struct DownloadSlot {
+    downloads: &'static Downloads,
+    url: String,
+}
+
+impl Drop for DownloadSlot {
+    fn drop(&mut self) {
+        self.downloads.active().retain(|(url, _)| *url != self.url);
+    }
+}
+
+/// Downloads the ciphertext. `None` when the request became stale: the read
+/// stops and its buffer is freed.
+async fn fetch_unless_stale(
+    client: &cordiale_core::client::GrappaClient,
+    file: &e2e_file::ValidFile,
+    session: &FileRequest,
+) -> Option<Result<Vec<u8>, cordiale_core::client::GrappaClientError>> {
+    tokio::select! {
+        biased;
+        () = session.stale() => None,
+        result = client.fetch_encrypted_file(file) => Some(result),
     }
 }
 
@@ -441,17 +543,27 @@ pub(crate) fn open_e2e_file(
             return;
         }
     };
+    let slot = match DOWNLOADS.reserve(valid.url.as_str(), valid.size) {
+        Ok(slot) => slot,
+        // The first click is still at work.
+        Err(Refusal::Duplicate) => return,
+        Err(Refusal::Busy) => {
+            set_attach_status(ui, "e2e-file-busy", valid.name);
+            return;
+        }
+    };
     let ui = ui.clone();
     // The flag of this session: a disconnect or a new sign-in cancels it, and
-    // the result of this request is then dropped.
+    // the request stops.
     // A logout also bumps the epoch at once, before the worker sees the
-    // disconnect, so a late result of the old account is dropped.
+    // disconnect, so the request of the old account stops too.
     let session = Arc::new(FileRequest::new(Arc::clone(&state.conn.shrink_cancel)));
     tokio::spawn(async move {
         let name = valid.name.clone();
-        let ciphertext = match client.fetch_encrypted_file(&valid).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
+        let ciphertext = match fetch_unless_stale(&client, &valid, &session).await {
+            None => return,
+            Some(Ok(bytes)) => bytes,
+            Some(Err(err)) => {
                 persistence::log_line(&format!(
                     "encrypted file download failed: status={:?}",
                     err.status()
@@ -466,6 +578,9 @@ pub(crate) fn open_e2e_file(
                 return;
             }
         };
+        if session.is_cancelled() {
+            return;
+        }
         let plain = match valid.open(&ciphertext) {
             Ok(plain) => plain,
             Err(error) => {
@@ -476,7 +591,8 @@ pub(crate) fn open_e2e_file(
                 return;
             }
         };
-        show_decrypted(&ui, &valid, plain, session);
+        drop(ciphertext);
+        show_decrypted(&ui, &valid, plain, session, slot);
     });
 }
 
@@ -484,10 +600,15 @@ pub(crate) fn open_e2e_file(
 /// start of a logout, so it does not wait for the serial worker.
 static SESSION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Makes every pending request for an encrypted file stale. Call it before
-/// the screen changes at a logout or an account switch.
+/// Wakes the pending requests after a change of the epoch.
+static EPOCH_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Makes every pending request for an encrypted file stale and stops it. Call
+/// it before the screen changes at a logout or an account switch, and when the
+/// user closes the media viewer.
 pub(crate) fn invalidate_pending_files() {
     SESSION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    EPOCH_CHANGED.notify_waiters();
 }
 
 /// A request for an encrypted file: the flag of its session and the epoch at
@@ -515,6 +636,22 @@ impl FileRequest {
         self.flag.is_cancelled()
             || self.epoch != self.counter.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Ends when the request becomes stale.
+    async fn stale(&self) {
+        loop {
+            let mut changed = std::pin::pin!(EPOCH_CHANGED.notified());
+            // Listen first, then look: a change in between is seen.
+            changed.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            tokio::select! {
+                () = self.flag.cancelled() => return,
+                () = changed => {}
+            }
+        }
+    }
 }
 
 /// True when the session that started the request has ended. The result is
@@ -530,12 +667,14 @@ fn drop_if_stale(session: &FileRequest, temp: Option<&std::path::Path>) -> bool 
 }
 
 /// Shows a decrypted file by its type. A result of an ended session is
-/// dropped.
+/// dropped. `slot` stays taken while the plain bytes wait for the screen or
+/// for the save dialog.
 fn show_decrypted(
     ui: &slint::Weak<AppWindow>,
     file: &e2e_file::ValidFile,
     plain: Vec<u8>,
     session: Arc<FileRequest>,
+    slot: DownloadSlot,
 ) {
     if drop_if_stale(&session, None) {
         return;
@@ -545,6 +684,7 @@ fn show_decrypted(
         OpenWith::Image(extension) => {
             let written = temp_files::write_private("e2e-media", &format!(".{extension}"), &plain);
             let _ = ui.upgrade_in_event_loop(move |ui| {
+                let _slot = slot;
                 if drop_if_stale(&session, written.as_deref().ok()) {
                     return;
                 }
@@ -578,6 +718,7 @@ fn show_decrypted(
             // to the save dialog, so the whole file stays reachable.
             let shown = String::from_utf8_lossy(&plain).into_owned();
             let _ = ui.upgrade_in_event_loop(move |ui| {
+                let _slot = slot;
                 if drop_if_stale(&session, None) {
                     return;
                 }
@@ -594,6 +735,7 @@ fn show_decrypted(
         OpenWith::Save => {
             // The dialog runs on the UI thread, as the Download button does.
             let _ = ui.upgrade_in_event_loop(move |ui| {
+                let _slot = slot;
                 if drop_if_stale(&session, None) {
                     return;
                 }
@@ -942,6 +1084,7 @@ mod tests {
     #[test]
     fn an_expired_descriptor_gets_the_expired_text() {
         assert_eq!(open_error_status(FileError::Expired), "e2e-file-expired");
+        assert_eq!(open_error_status(FileError::TooLarge), "e2e-file-too-large");
         for error in [
             FileError::BadUrl,
             FileError::BadKey,
@@ -953,6 +1096,147 @@ mod tests {
         ] {
             assert_eq!(open_error_status(error), "e2e-file-invalid");
         }
+    }
+
+    /// Own limits for each test: the global ones are shared by parallel tests.
+    fn downloads(active: usize, memory: u64) -> &'static Downloads {
+        Box::leak(Box::new(Downloads::new(DownloadLimits { active, memory })))
+    }
+
+    #[test]
+    fn a_file_in_progress_does_not_start_again() {
+        let downloads = downloads(4, 1_000);
+        let slot = downloads.reserve("a", 10).expect("first click");
+        assert_eq!(downloads.reserve("a", 10).err(), Some(Refusal::Duplicate));
+        drop(slot);
+        assert!(downloads.reserve("a", 10).is_ok());
+    }
+
+    #[test]
+    fn many_files_stay_inside_the_slots_and_the_memory_budget() {
+        // Two files of 10 bytes fill the memory.
+        let memory = downloads(4, 2 * download_memory(10));
+        let _first = memory.reserve("a", 10).expect("first");
+        let second = memory.reserve("b", 10).expect("second");
+        assert_eq!(memory.reserve("c", 0).err(), Some(Refusal::Busy));
+        drop(second);
+        assert_eq!(memory.reserve("c", 11).err(), Some(Refusal::Busy));
+        assert!(memory.reserve("c", 10).is_ok());
+
+        let slots = downloads(1, u64::MAX);
+        let _only = slots.reserve("a", 1).expect("first");
+        assert_eq!(slots.reserve("b", 1).err(), Some(Refusal::Busy));
+    }
+
+    #[test]
+    fn the_largest_file_fits_in_the_budget() {
+        assert!(download_memory(e2e_file::MAX_DOWNLOAD_BYTES) <= DOWNLOAD_LIMITS.memory);
+    }
+
+    /// A server that answers each download with `body` after `delay`, and a
+    /// checked descriptor of a file of `plain` on it.
+    async fn mock_download(
+        plain: &[u8],
+        body: Option<Vec<u8>>,
+        delay: std::time::Duration,
+    ) -> (
+        wiremock::MockServer,
+        cordiale_core::client::GrappaClient,
+        e2e_file::ValidFile,
+    ) {
+        let server = wiremock::MockServer::start().await;
+        let sealed = e2e_file::seal(plain).expect("seal");
+        let body = body.unwrap_or_else(|| sealed.ciphertext.clone());
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_bytes(body)
+                    .set_delay(delay),
+            )
+            .mount(&server)
+            .await;
+        let valid = FileDescriptor::for_sealed(
+            &sealed,
+            &format!("{}/uploads/abc", server.uri()),
+            "2099-01-01T00:00:00Z",
+            ("a.txt", "text/plain", UploadCategory::Document),
+        )
+        .validate(&server.uri(), 1_000)
+        .expect("valid");
+        let client = cordiale_core::client::GrappaClient::new(server.uri());
+        (server, client, valid)
+    }
+
+    /// Longer than each test is allowed to wait.
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(60);
+    const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn a_cancelled_session_stops_a_slow_download_and_frees_its_slot() {
+        let (_server, client, valid) = mock_download(b"slow", None, SLOW).await;
+        let downloads = downloads(1, 1_000);
+        let slot = downloads
+            .reserve(valid.url.as_str(), valid.size)
+            .expect("slot");
+        let flag = Arc::new(CancelFlag::default());
+        let session = FileRequest::new(Arc::clone(&flag));
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            fetch_unless_stale(&client, &valid, &session)
+                .await
+                .is_none()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        flag.cancel();
+        let stopped = tokio::time::timeout(SOON, task).await.expect("in time");
+        assert!(stopped.expect("task"));
+        assert!(downloads.active().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_logout_or_a_closed_viewer_stops_a_slow_download() {
+        let (_server, client, valid) = mock_download(b"slow", None, SLOW).await;
+        // The epoch of the other tests must not change: own counter.
+        let counter: &'static std::sync::atomic::AtomicU64 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        let session = FileRequest::with_counter(Arc::default(), counter);
+        let task = tokio::spawn(async move {
+            fetch_unless_stale(&client, &valid, &session)
+                .await
+                .is_none()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // What `invalidate_pending_files` does, on the own counter.
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        EPOCH_CHANGED.notify_waiters();
+        let stopped = tokio::time::timeout(SOON, task).await.expect("in time");
+        assert!(stopped.expect("task"));
+    }
+
+    #[tokio::test]
+    async fn a_slow_download_of_the_active_session_completes() {
+        let delay = std::time::Duration::from_millis(100);
+        let (_server, client, valid) = mock_download(b"hello", None, delay).await;
+        let session = FileRequest::with_counter(Arc::default(), Box::leak(Box::default()));
+        let bytes = fetch_unless_stale(&client, &valid, &session)
+            .await
+            .expect("not stale")
+            .expect("download");
+        assert_eq!(valid.open(&bytes).expect("open"), b"hello");
+    }
+
+    #[tokio::test]
+    async fn a_response_larger_than_declared_is_refused() {
+        let delay = std::time::Duration::from_millis(100);
+        let (_server, client, valid) = mock_download(b"hello", Some(vec![0; 500]), delay).await;
+        let session = FileRequest::with_counter(Arc::default(), Box::leak(Box::default()));
+        let result = fetch_unless_stale(&client, &valid, &session)
+            .await
+            .expect("not stale");
+        assert!(matches!(
+            result,
+            Err(cordiale_core::client::GrappaClientError::TooLarge { .. })
+        ));
     }
 
     #[test]

@@ -369,6 +369,14 @@ msgid "The encrypted file {} could not be downloaded or opened."
 msgstr "No se pudo descargar o abrir el archivo cifrado {}."
 
 msgctxt "AppWindow"
+msgid "The encrypted file {} is too large to download."
+msgstr "El archivo cifrado {} es demasiado grande para descargarlo."
+
+msgctxt "AppWindow"
+msgid "Other downloads are in progress. Open {} again later."
+msgstr "Hay otras descargas en curso. Vuelve a abrir {} más tarde."
+
+msgctxt "AppWindow"
 msgid "The SAS codes match. This contact is verified."
 msgstr "Los códigos SAS coinciden. Este contacto está verificado."
 
