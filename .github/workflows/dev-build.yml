@@ -1,7 +1,7 @@
 name: Dev Build
 
 # Manually-triggered: a quick installer (Windows x64) and tester builds
-# with hardware video decoding (Linux, Windows, macOS), for field testing between real
+# with hardware video decoding (Linux, Windows), for field testing between real
 # releases, not a substitute for the tagged
 # `packages.yml` pipeline (which still builds every platform and
 # publishes a GitHub Release on a `v*` tag). Never runs on a push/tag —
@@ -228,59 +228,4 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: cordiale-windows-x64-hw-dev-${{ github.run_id }}-attempt-${{ github.run_attempt }}
-          path: dist/*
-
-  # Field-test build for the media player checks on macOS (ARM64 and x64).
-  # It turns on the `hw-decode` feature, which links the FFmpeg shared
-  # libraries of Homebrew. Hardware decoding uses VideoToolbox. The tarball is
-  # NOT a release package: the tester installs the same FFmpeg with Homebrew.
-  macos-hw-dev:
-    name: macos-hw-dev (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-latest
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x64
-
-    steps:
-      - name: Checkout client
-        uses: actions/checkout@v7
-
-      - name: Install stable Rust
-        shell: bash
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - name: Install FFmpeg with Homebrew
-        shell: bash
-        run: |
-          # The runner image already has pkgconf, so install only ffmpeg.
-          brew list --versions pkgconf > /dev/null || brew install pkgconf
-          brew install ffmpeg
-
-      - name: Build release binary with hardware decoding
-        shell: bash
-        env:
-          # Baked into the Grappa User-Agent by cordiale-core's build.rs.
-          BUILD_ID: ${{ github.run_id }}
-        run: cargo build --release --package cordiale-ui --features hw-decode
-
-      - name: Package tarball and checksum
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          name="cordiale-macos-${{ matrix.arch }}-hw-dev-${GITHUB_RUN_ID}"
-          tar -czf "dist/${name}.tar.gz" -C target/release cordiale-ui
-          (cd dist && shasum -a 256 "${name}.tar.gz" > "SHA256SUMS-macos-${{ matrix.arch }}-hw-dev")
-
-      - name: Upload tester build
-        uses: actions/upload-artifact@v7
-        with:
-          name: cordiale-macos-${{ matrix.arch }}-hw-dev-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: dist/*

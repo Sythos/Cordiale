@@ -8210,7 +8210,6 @@ fn chat_row_keyboard_and_mouse_selection_copy_only_the_selected_text() {
             ui.window()
                 .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
         }
-        // Slint reports the Command key on macOS as Control.
         let shortcut = Key::Control;
         let clipboard = Rc::new(RefCell::new(String::new()));
         slint::platform::set_platform(Box::new(Headless(clipboard.clone()))).unwrap();
@@ -15338,6 +15337,78 @@ fn only_a_clean_typed_address_passes_the_server_url_check() {
     assert!(!server_url_is_safe(&typed_server_url(
         "https://irc.sythos.dev#frag"
     )));
+}
+
+#[test]
+fn server_url_schemes_ignore_case() {
+    for (typed, expected) in [
+        ("HTTPS://irc.sythos.dev", "https://irc.sythos.dev"),
+        ("HtTpS://irc.sythos.dev/", "https://irc.sythos.dev"),
+        ("HTTP://irc.sythos.dev:6680", "http://irc.sythos.dev:6680"),
+        (
+            " Http://irc.sythos.dev:6680/grappa// ",
+            "http://irc.sythos.dev:6680/grappa",
+        ),
+    ] {
+        assert_eq!(server_url_problem(&typed_server_url(typed)), None);
+        assert_eq!(normalize_server_url(typed), expected, "{typed}");
+    }
+}
+
+#[test]
+fn server_url_without_a_scheme_gets_https_and_keeps_port_and_path() {
+    for (typed, expected) in [
+        ("localhost:4000", "https://localhost:4000"),
+        ("[::1]:4000", "https://[::1]:4000"),
+        (
+            "irc.sythos.dev:8443/grappa/",
+            "https://irc.sythos.dev:8443/grappa",
+        ),
+    ] {
+        assert_eq!(server_url_problem(&typed_server_url(typed)), None);
+        assert_eq!(normalize_server_url(typed), expected, "{typed}");
+    }
+}
+
+#[test]
+fn unsupported_server_url_schemes_are_refused() {
+    for typed in [
+        "ftp://irc.sythos.dev",
+        "WSS://irc.sythos.dev",
+        "file:///etc/hosts",
+        "http:/irc.sythos.dev",
+        "HTTPS:/irc.sythos.dev",
+        "https://HTTP://irc.sythos.dev",
+    ] {
+        assert_eq!(
+            server_url_problem(&typed_server_url(typed)),
+            Some("server-url-scheme"),
+            "{typed}"
+        );
+    }
+}
+
+#[test]
+fn rest_and_websocket_use_the_same_host_and_port() {
+    for (typed, rest, socket) in [
+        (
+            "HTTPS://irc.sythos.dev:8443/grappa",
+            "https://irc.sythos.dev:8443/grappa",
+            "wss://irc.sythos.dev:8443/grappa",
+        ),
+        (
+            "Http://localhost:4000/",
+            "http://localhost:4000",
+            "ws://localhost:4000",
+        ),
+    ] {
+        let base = normalize_server_url(typed);
+        assert_eq!(base, rest);
+        assert_eq!(
+            to_ws_url(&base),
+            format!("{socket}/socket/websocket?vsn=2.0.0&client_proto={CLIENT_PROTOCOL_VERSION}")
+        );
+    }
 }
 
 #[test]
