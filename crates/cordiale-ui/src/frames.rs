@@ -3726,6 +3726,9 @@ pub(crate) fn parse_connection_state_changed_event(
         }
     }
 
+    // Protocol 70 puts the code and the detail on the network row only.
+    let row_text = |key: &str| network.get(key).and_then(Value::as_str).map(str::to_string);
+
     Some(NetworkConnectionTransition {
         network_id,
         network_slug: network_slug.to_string(),
@@ -3733,6 +3736,8 @@ pub(crate) fn parse_connection_state_changed_event(
         snapshot: NetworkConnectionSnapshot {
             status,
             reason,
+            code: row_text("connection_state_code"),
+            detail: row_text("connection_state_detail"),
             changed_at,
         },
     })

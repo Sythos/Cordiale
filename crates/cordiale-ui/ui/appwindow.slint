@@ -214,6 +214,8 @@ struct HomeNetworkRow {
     state: string,
     connected: bool,
     reason: string,
+    reason-code: string,
+    reason-detail: string,
     error: string,
     reconnecting: bool,
     can-remove: bool,
@@ -3173,6 +3175,54 @@ export component AppWindow inherits Window {
     // that live in a `.slint` file.
     // Sidebar connection labels arrive from Rust as English keys
     // ("connecting", "reconnecting", "paused", "connection failed").
+    // A known `connection_state_code` as a translated message. `home.rs`
+    // sends an empty code for any other, and the row shows the reason.
+    function home-reason-message(code: string) -> string {
+        if code == "k_line" {
+            return @tr("The IRC server banned you (K-line)");
+        } else if code == "sasl" {
+            return @tr("SASL authentication failed");
+        } else if code == "killed" {
+            return @tr("The IRC server disconnected you (KILL)");
+        } else if code == "static_mapping_no_source" {
+            return @tr("The static address mapping has no source address");
+        } else if code == "static_mapping_no_prefix" {
+            return @tr("The static address mapping has no prefix");
+        } else if code == "static_mapping_disarmed" {
+            return @tr("The static address mapping is not active");
+        } else if code == "disconnected_by_admin" {
+            return @tr("An administrator disconnected this network");
+        } else if code == "user_disconnect" {
+            return @tr("You disconnected this network");
+        } else if code == "link_refused" {
+            return @tr("The IRC server refused the connection");
+        } else if code == "link_timeout" {
+            return @tr("The connection timed out");
+        } else if code == "link_host_unreachable" {
+            return @tr("The IRC server is unreachable");
+        } else if code == "link_network_unreachable" {
+            return @tr("The network is unreachable");
+        } else if code == "link_reset" {
+            return @tr("The connection was reset");
+        } else if code == "link_dns" {
+            return @tr("The IRC server name was not found");
+        } else if code == "link_closed" {
+            return @tr("The connection was closed");
+        } else {
+            return "";
+        }
+    }
+
+    function home-reason-text(reason: string, code: string, detail: string) -> string {
+        if code == "" {
+            return reason;
+        } else if detail == "" {
+            return home-reason-message(code);
+        } else {
+            return @tr("{}: {}", home-reason-message(code), detail);
+        }
+    }
+
     function home-state-text(state: string) -> string {
         if state == "connected" {
             return @tr("connected");
@@ -5546,8 +5596,8 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if row.reason != "" : Text {
-                                text: row.reason;
+                            if row.reason != "" || row.reason-code != "" : Text {
+                                text: home-reason-text(row.reason, row.reason-code, row.reason-detail);
                                 wrap: word-wrap;
                                 color: palette-muted;
                                 accessible-role: AccessibleRole.text;

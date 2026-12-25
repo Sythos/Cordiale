@@ -1382,6 +1382,9 @@ struct WhoReply {
 struct NetworkConnectionSnapshot {
     status: NetworkConnectionStatus,
     reason: Option<String>,
+    /// `connection_state_code` and `connection_state_detail` (protocol 70).
+    code: Option<String>,
+    detail: Option<String>,
     changed_at: Option<String>,
 }
 
@@ -10572,6 +10575,8 @@ fn home_row_inputs(state: &WorkerState) -> Vec<home::HomeRowInput> {
                 nick: state.networks.own_nicks.get(network).cloned(),
                 state: snapshot.map_or("connected", |snapshot| snapshot.status.wire_name()),
                 reason: snapshot.and_then(|snapshot| snapshot.reason.clone()),
+                code: snapshot.and_then(|snapshot| snapshot.code.clone()),
+                detail: snapshot.and_then(|snapshot| snapshot.detail.clone()),
                 identified: state
                     .networks
                     .session_identities
@@ -10630,6 +10635,8 @@ fn push_home(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
                     state: row.state.into(),
                     connected: row.connected,
                     reason: row.reason.into(),
+                    reason_code: row.reason_code.into(),
+                    reason_detail: row.reason_detail.into(),
                     error: row.error.into(),
                     reconnecting: row.reconnecting,
                     can_remove: row.can_remove,
@@ -14027,6 +14034,14 @@ fn network_connection_states_from_entries(
                 .get("connection_state_reason")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let code = value
+                .get("connection_state_code")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let detail = value
+                .get("connection_state_detail")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let changed_at = value
                 .get("connection_state_changed_at")
                 .and_then(Value::as_str)
@@ -14036,6 +14051,8 @@ fn network_connection_states_from_entries(
                 NetworkConnectionSnapshot {
                     status,
                     reason,
+                    code,
+                    detail,
                     changed_at,
                 },
             ))
