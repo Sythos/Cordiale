@@ -15468,6 +15468,7 @@ fn known_servers_model() -> slint::ModelRc<slint::SharedString> {
 /// The stored bearer is never shown; it is used by the saved-profile
 /// sign-in and by the automatic sign-in at launch.
 fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
+    clear_password_field(ui);
     ui.set_saved_profile_identifier("".into());
     ui.set_saved_profile_server_url("".into());
     let file = persistence::load_servers_file().unwrap_or_default();
@@ -15483,7 +15484,7 @@ fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
     // The kept login password fills the (masked) field, so Connect works
     // without typing it again; a blank field would mean guest sign-in.
     if let Some(password) = remembered_login_password(server_url, &profile.identifier) {
-        ui.set_password(password.into());
+        fill_saved_password(ui, server_url, &profile.identifier, &password);
     }
     if matches!(
         remembered_profile_credential(server_url, &profile.identifier),
@@ -15492,6 +15493,28 @@ fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
         ui.set_saved_profile_identifier(profile.identifier.clone().into());
         ui.set_saved_profile_server_url(server_url.into());
     }
+}
+
+/// Puts a saved login password in the connect form, bound to its profile.
+fn fill_saved_password(ui: &AppWindow, server_url: &str, identifier: &str, password: &str) {
+    ui.set_password(password.into());
+    ui.set_saved_password_server_url(server_url.into());
+    ui.set_saved_password_identifier(identifier.into());
+}
+
+fn clear_password_field(ui: &AppWindow) {
+    ui.set_password("".into());
+    ui.set_saved_password_server_url("".into());
+    ui.set_saved_password_identifier("".into());
+}
+
+/// False when the form holds a saved password of another server or account.
+/// `server_url` is normalized. A typed password has no saved owner.
+fn password_belongs_to(ui: &AppWindow, server_url: &str, identifier: &str) -> bool {
+    let saved_server_url = ui.get_saved_password_server_url();
+    saved_server_url.is_empty()
+        || (normalize_server_url(&saved_server_url) == server_url
+            && ui.get_saved_password_identifier() == identifier)
 }
 
 enum RememberedProfileCredential {
