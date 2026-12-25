@@ -166,8 +166,13 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
             assert!(ui.get_upload_confirm_open());
             assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
             assert!(!ui.get_upload_confirm_ready());
-            // No event loop runs here: hand over the private copy directly.
+            // No event loop runs here: hand over the size and the private
+            // copy directly.
             let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+            finish_preflight(&ui, path.clone(), generation, attach_file_len(&path));
+            // An encrypted video without the encoder gets no copy.
+            let copying = ATTACH_REQUEST.with(|request| request.borrow().copying.is_some());
+            assert_eq!(copying, !encrypted || encoder);
             let captured = reviewed_file::ReviewedFile::capture(path.clone());
             finish_capture(&ui, path.clone(), generation, captured);
             assert!(ui.get_upload_confirm_ready());
@@ -18429,6 +18434,127 @@ fn media_save_writes_the_open_image_and_reports_outcomes() {
     media_save::forget();
 }
 
+/// Writes two bytes, then fails like a full disk.
+fn write_two_bytes_then_fail(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    file.write_all(&bytes[..2])?;
+    Err(std::io::Error::other("disk full"))
+}
+
+/// The names of all entries in `dir`, sorted.
+fn entry_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("folder")
+        .map(|entry| {
+            let name = entry.expect("entry").file_name();
+            name.to_string_lossy().into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn media_save_leaves_no_partial_file_after_a_failed_write() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path();
+    media_save::remember("png", vec![1, 2, 3, 4]);
+
+    assert_eq!(
+        media_save::save_to_dir_with(dir, "photo.png", write_two_bytes_then_fail),
+        media_save::Outcome::Failed
+    );
+    assert!(entry_names(dir).is_empty());
+    assert!(media_save::saved_dir().is_none());
+
+    // The retry gets the original name.
+    assert_eq!(
+        media_save::save_to_dir(dir, "photo.png"),
+        media_save::Outcome::Done
+    );
+    assert_eq!(entry_names(dir), ["photo.png"]);
+
+    // A failed second save keeps the complete file.
+    media_save::remember("png", vec![5, 6, 7]);
+    assert_eq!(
+        media_save::save_to_dir_with(dir, "photo.png", write_two_bytes_then_fail),
+        media_save::Outcome::Failed
+    );
+    assert_eq!(entry_names(dir), ["photo.png"]);
+    assert_eq!(
+        std::fs::read(dir.join("photo.png")).expect("first file"),
+        vec![1, 2, 3, 4]
+    );
+    media_save::forget();
+}
+
+#[test]
+fn media_direct_write_removes_only_the_file_that_it_created() {
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path();
+    let target = dir.join("photo.png");
+
+    let failed = media_save::create_and_write(&target, &[1, 2, 3], write_two_bytes_then_fail);
+    assert_eq!(
+        failed.map_err(|err| err.kind()),
+        Err(std::io::ErrorKind::Other)
+    );
+    assert!(entry_names(dir).is_empty());
+
+    std::fs::write(&target, [9]).expect("earlier file");
+    let taken = media_save::create_and_write(&target, &[1, 2, 3], write_two_bytes_then_fail);
+    assert_eq!(
+        taken.map_err(|err| err.kind()),
+        Err(std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(&target).expect("earlier file"), vec![9]);
+}
+
+#[test]
+fn closing_the_media_viewer_releases_the_media_data() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+    register_link_callbacks(&ui, &worker_tx);
+    let folder = tempfile::tempdir().expect("test folder");
+
+    let bytes: Arc<[u8]> = Arc::from(vec![1u8, 2, 3]);
+    let held = Arc::downgrade(&bytes);
+    media_save::remember("png", bytes);
+    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(2, 2);
+    ui.set_media_image(slint::Image::from_rgba8(pixels));
+    ui.set_media_text("text of the earlier item".into());
+    ui.set_media_url("https://example.org/a.png".into());
+    ui.set_media_title("a.png".into());
+    ui.set_media_saveable(true);
+    assert_eq!(
+        media_save::save_to_dir(folder.path(), "a.png"),
+        media_save::Outcome::Done
+    );
+    assert!(held.upgrade().is_some());
+
+    ui.invoke_media_closed();
+
+    assert!(held.upgrade().is_none());
+    assert_eq!(ui.get_media_image().size().width, 0);
+    assert_eq!(ui.get_media_text().as_str(), "");
+    assert_eq!(ui.get_media_url().as_str(), "");
+    assert_eq!(ui.get_media_title().as_str(), "");
+    assert!(!ui.get_media_saveable());
+    assert!(media_save::saved_dir().is_none());
+    // The finished save stays complete.
+    assert_eq!(
+        std::fs::read(folder.path().join("a.png")).expect("saved file"),
+        vec![1, 2, 3]
+    );
+}
+
 #[test]
 fn media_open_download_folder_uses_the_saved_folder_only() {
     let _guard = MEDIA_SAVE_TEST_LOCK
@@ -21708,6 +21834,119 @@ fn the_lifetime_picked_during_the_copy_stays() {
     let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
     finish_capture(&ui, path.to_path_buf(), generation, captured);
     assert_eq!(ui.get_upload_confirm_ttl_index(), 2);
+}
+
+/// A file of `len` bytes, without the cost of writing them.
+fn sized_file(dir: &std::path::Path, name: &str, len: u64) -> std::path::PathBuf {
+    let path = dir.join(name);
+    let file = std::fs::File::create(&path).expect("create");
+    file.set_len(len).expect("size");
+    path
+}
+
+fn attach_cancel_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    ATTACH_REQUEST.with(|request| std::sync::Arc::clone(&request.borrow().cancel))
+}
+
+#[test]
+fn replace_and_cancel_stop_the_copy_that_nobody_waits_for() {
+    use std::sync::atomic::Ordering;
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    let mut flags = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let path = sized_file(dir.path(), name, 8 * 1024 * 1024);
+        confirm_and_attach(&ui, &tx, path);
+        flags.push(attach_cancel_flag());
+    }
+    assert!(flags[0].load(Ordering::Relaxed));
+    assert!(flags[1].load(Ordering::Relaxed));
+    assert!(!flags[2].load(Ordering::Relaxed));
+    finish_upload_confirm(&ui, &tx, false);
+    assert!(flags[2].load(Ordering::Relaxed));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_refused_file_gets_no_copy() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    UI_UPLOAD_LIMITS.with(|limits| {
+        *limits.borrow_mut() = Some(UploadLimits {
+            host: "embedded".into(),
+            image_bytes: 10,
+            video_bytes: 10,
+            video_seconds: None,
+            document_bytes: 10,
+            audio_bytes: 10,
+        });
+    });
+    ui.set_server_upload_limits_known(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    // The type needs no read of the file: no popup opens.
+    let path = sized_file(dir.path(), "large.exe", 8 * 1024 * 1024);
+    confirm_and_attach(&ui, &tx, path);
+    assert_eq!(ui.get_status_kind(), "attach-unsupported-type");
+    assert!(!ui.get_upload_confirm_open());
+    assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
+    let large = sized_file(dir.path(), "large.txt", 8 * 1024 * 1024);
+    let missing = dir.path().join("missing.txt");
+    for (path, kind) in [(large, "attach-too-large"), (missing, "attach-read-failed")] {
+        confirm_and_attach(&ui, &tx, path.clone());
+        // The popup opens before anything reads the file.
+        assert!(ui.get_upload_confirm_open());
+        // No event loop runs here: hand over the size directly.
+        let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+        let len = attach_file_len(&path);
+        finish_preflight(&ui, path, generation, len);
+        assert_eq!(ui.get_status_kind(), kind);
+        assert!(!ui.get_upload_confirm_open());
+        assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_size_that_arrives_after_cancel_starts_no_copy() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = sized_file(dir.path(), "a.txt", 8 * 1024 * 1024);
+    confirm_and_attach(&ui, &tx, path.clone());
+    let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+    finish_upload_confirm(&ui, &tx, false);
+    let len = attach_file_len(&path);
+    finish_preflight(&ui, path, generation, len);
+    assert!(!ui.get_upload_confirm_open());
+    assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn the_check_before_a_copy_keeps_the_shrink_path() {
+    let video = Some(UploadCategory::Video);
+    assert_eq!(attach_refusal(video, 11, Some(10), true, false), None);
+    assert_eq!(
+        attach_refusal(video, 11, Some(10), false, false),
+        Some("attach-too-large")
+    );
+    assert_eq!(attach_refusal(video, 10, Some(10), false, false), None);
+    assert_eq!(attach_refusal(video, 11, None, false, false), None);
+    assert_eq!(
+        attach_refusal(video, 1, None, true, true),
+        Some("attach-failed")
+    );
+    assert_eq!(
+        attach_refusal(None, 1, None, true, false),
+        Some("attach-unsupported-type")
+    );
 }
 
 /// A history row of a failed DCC transfer with `event` as `meta.event`.
