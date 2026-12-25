@@ -177,7 +177,7 @@ Il controllo "sessione già vista" segue il motore di irc-olm (OLM-4,
 
 ## Versione del protocollo
 
-`CLIENT_PROTOCOL_VERSION` is 68. The minimum supported version is 1. The client supports the per-device E2E
+`CLIENT_PROTOCOL_VERSION` is 70. The minimum supported version is 1. The client supports the per-device E2E
 format from protocol 49, inbox row flags from 50, explicit consent from 53,
 `no_such_nick` from 54, the pairing offer from 55, the `e2e_incoming` events
 from 59, the channel send door from 62, and the `channel` field of inbox rows
@@ -196,7 +196,9 @@ Grappa refuses an action that writes an IRC line, for example an E2E send. REST
 answers `503 {"error": "not_registered"}`. Phoenix replies with
 `{"error": "not_registered"}`. Cordiale treats the refusal as a failed send.
 A queued encrypted text is never sent as clear text. The user can try again.
-The section "Protocol 68" of `docs/protocol-notes.md` has the details. The
+The section "Protocol 68" of `docs/protocol-notes.md` has the details.
+Protocols 69 and 70 do not change the E2E wire contract. The section
+"Protocols 69 and 70" of `docs/protocol-notes.md` has the details. The
 client sends this integer in the WebSocket URL. A server below 49 does not speak the per-device format, so Cordiale does
 not use E2E with that server. Consent routes and the v52/v54 events use their
 own protocol gates.
