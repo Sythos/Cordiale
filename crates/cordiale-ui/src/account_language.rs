@@ -76,6 +76,34 @@ pub(crate) fn language_choice(
     LanguageChoice { show, remember }
 }
 
+/// Changes the interface language and translates the text that is already on
+/// screen. A manual pick and an account reply both use it.
+pub(crate) fn apply_language(ui: &AppWindow, language: Language) {
+    let _ = slint::select_bundled_translation(language_code(language));
+    dates::set_language(Some(language));
+    push_date_format_examples(ui);
+    dcc_result::relocalize(ui);
+}
+
+/// Shows the language of an account reply and returns the language that this
+/// device must keep. A reply of an old session, or one that is older than a
+/// pick of the user, changes nothing.
+pub(crate) fn apply_account_language(
+    ui: &AppWindow,
+    account: AccountLanguage,
+    saved: Option<Language>,
+    session: u64,
+    choices: u64,
+) -> Option<Language> {
+    if !prefs_session_matches(session) || local_choices() != choices {
+        return None;
+    }
+    let choice = language_choice(account, saved, sys_locale::get_locale().as_deref());
+    let language = choice.show?;
+    apply_language(ui, language);
+    choice.remember.then_some(language)
+}
+
 /// Shows the account language after a sign-in. `choices` is the value of
 /// [`local_choices`] when the sign-in started.
 pub(crate) async fn load_account_language(
@@ -89,22 +117,12 @@ pub(crate) async fn load_account_language(
         return;
     };
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        if !prefs_session_matches(session) || local_choices() != choices {
-            return;
-        }
         let saved = persistence::load_settings()
             .ok()
             .and_then(|settings| settings.language);
-        let choice = language_choice(account, saved, sys_locale::get_locale().as_deref());
-        let Some(language) = choice.show else {
-            return;
-        };
-        if choice.remember {
+        if let Some(language) = apply_account_language(&ui, account, saved, session, choices) {
             let _ = persistence::update_settings(|settings| settings.language = Some(language));
         }
-        let _ = slint::select_bundled_translation(language_code(language));
-        dates::set_language(Some(language));
-        push_date_format_examples(&ui);
     });
 }
 
