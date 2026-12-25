@@ -213,10 +213,97 @@ fn a_text_only_channel_refuses_a_file_before_the_copy() {
     }
     // An encrypted private query takes the file.
     ui.set_pref_upload_confirm(false);
+    ui.set_upload_confirm_state("confirmed".into());
     ui.set_current_query_peer_nick("bob".into());
     assert!(!refuse_text_only_upload(&ui));
     confirm_and_attach(&ui, &tx, path.clone());
     assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
+}
+
+fn upload_read_error() -> cordiale_core::client::GrappaClientError {
+    cordiale_core::client::GrappaClientError::InvalidUrl("test".to_string())
+}
+
+/// Attaches `path` and says whether the confirmation opened. An upload that
+/// starts at once must carry `lifetime`.
+fn attach_asks_first(ui: &AppWindow, path: &std::path::Path, lifetime: Option<i64>) -> bool {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    confirm_and_attach(ui, &tx, path.to_path_buf());
+    let asked = ui.get_upload_confirm_open();
+    match rx.try_recv() {
+        Ok(WorkerCommand::AttachFile(_, options)) => {
+            assert!(!asked);
+            assert_eq!(options.expire, lifetime);
+        }
+        _ => assert!(asked),
+    }
+    finish_upload_confirm(ui, &tx, false);
+    asked
+}
+
+#[test]
+fn an_upload_asks_until_the_question_is_confirmed_off() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    // Startup delay: no answer yet.
+    upload_prefs::reset(&ui);
+    assert!(attach_asks_first(&ui, &path, None));
+    // The lifetime read fails alone: the confirmed "off" counts.
+    upload_prefs::apply_ttl(&ui, 1, 1, &Err(upload_read_error()));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Ok(false));
+    assert_eq!(ui.get_upload_ttl_state(), "failed");
+    assert!(!attach_asks_first(&ui, &path, None));
+    // The question read fails alone: the lifetime counts.
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 1, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Err(upload_read_error()));
+    assert_eq!(ui.get_upload_ttl_state(), "confirmed");
+    assert_eq!(ui.get_upload_confirm_state(), "failed");
+    assert!(attach_asks_first(&ui, &path, None));
+    assert_eq!(ui.get_upload_confirm_ttl_index(), 1);
+    // Both reads fail.
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 1, &Err(upload_read_error()));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Err(upload_read_error()));
+    assert!(attach_asks_first(&ui, &path, None));
+    // A retry reads the failed ones again, and the upload still asks.
+    assert_eq!(upload_prefs::start_retry(&ui), (true, true));
+    assert_eq!(ui.get_upload_ttl_state(), "loading");
+    assert!(attach_asks_first(&ui, &path, None));
+    assert_eq!(upload_prefs::start_retry(&ui), (false, false));
+    // A confirmed "off" sends at once with the confirmed lifetime.
+    upload_prefs::apply_ttl(&ui, 1, 1, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Ok(false));
+    assert!(!attach_asks_first(&ui, &path, Some(3600)));
+}
+
+#[test]
+fn upload_preferences_never_cross_accounts() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    // Account A: a short lifetime and no question.
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 1, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Ok(false));
+    // Logout while a request of A still runs: its answers change nothing.
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 2, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 2, &Ok(false));
+    assert_eq!(ui.get_upload_ttl_state(), "loading");
+    assert_eq!(ui.get_upload_confirm_state(), "loading");
+    assert_eq!(ui.get_pref_upload_ttl_index(), 0);
+    assert!(upload_prefs::needs_confirmation(&ui));
+    // Account B has the opposite settings; a late failure of A is dropped.
+    upload_prefs::apply_ttl(&ui, 3, 3, &Ok(None));
+    upload_prefs::apply_confirm(&ui, 3, 3, &Ok(true));
+    upload_prefs::apply_confirm(&ui, 1, 3, &Err(upload_read_error()));
+    upload_prefs::apply_confirm(&ui, 1, 3, &Ok(false));
+    assert_eq!(ui.get_upload_confirm_state(), "confirmed");
+    assert_eq!(upload_prefs::saved_ttl_index(&ui), 0);
+    assert!(upload_prefs::needs_confirmation(&ui));
 }
 
 /// Gives `path` to the upload of the locked window of `name` on `libera`.
