@@ -21696,6 +21696,78 @@ fn every_dcc_result_shape_shows_its_sentence_with_the_event_values() {
     );
 }
 
+/// A `$server` row of a failed connection with `failure` as
+/// `meta.link_failure`.
+fn link_failure_row(failure: Value) -> Value {
+    serde_json::json!({
+        "id": 8,
+        "kind": "server_event",
+        "sender": "grappa",
+        "body": "Server body",
+        "meta": {"link_failure": failure}
+    })
+}
+
+#[test]
+fn every_link_failure_code_shows_its_message_with_the_server_reason() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let cases = [
+        ("link_refused", "The IRC server refused the connection"),
+        ("link_timeout", "The connection timed out"),
+        ("link_host_unreachable", "The IRC server is unreachable"),
+        ("link_network_unreachable", "The network is unreachable"),
+        ("link_reset", "The connection was reset"),
+        ("link_dns", "The IRC server name was not found"),
+        ("link_closed", "The connection was closed"),
+    ];
+    assert_eq!(cases.map(|(code, _)| code), link_failure::CODES);
+    for (code, message) in cases {
+        let row = link_failure_row(serde_json::json!({"code": code, "reason": "a *b* [c]"}));
+        let expected = format!("{message}: a *b* [c]");
+        let line = shown_dcc_row(&ui, &row);
+        assert_eq!(line.selectable_body, expected.as_str());
+        assert!(chat_row_text(&line).ends_with(&expected));
+        assert_eq!(line.reply_body, "Server body");
+        // The live path reads the same row with an event name.
+        let live = render_message(&row, Some("message"));
+        let history = history::render_history_entry(&row);
+        assert_eq!(live.dcc_result, history.dcc_result);
+    }
+    let empty = link_failure_row(serde_json::json!({"code": "link_dns", "reason": ""}));
+    assert_eq!(
+        shown_dcc_row(&ui, &empty).selectable_body,
+        "The IRC server name was not found"
+    );
+}
+
+#[test]
+fn a_row_without_a_known_link_failure_keeps_the_server_body() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let old_row = serde_json::json!({
+        "id": 8, "kind": "server_event", "sender": "grappa", "body": "Server body"
+    });
+    let shapes = [
+        serde_json::json!(null),
+        serde_json::json!("link_refused"),
+        serde_json::json!({}),
+        serde_json::json!({"reason": "connection refused"}),
+        serde_json::json!({"code": 7, "reason": "connection refused"}),
+        serde_json::json!({"code": "link_future", "reason": "connection refused"}),
+        // A code of the connection status that is not a link code.
+        serde_json::json!({"code": "k_line", "reason": "You are banned"}),
+        serde_json::json!({"code": "link_refused"}),
+        serde_json::json!({"code": "link_refused", "reason": null}),
+    ];
+    for row in std::iter::once(old_row).chain(shapes.into_iter().map(link_failure_row)) {
+        let line = shown_dcc_row(&ui, &row);
+        assert!(line.dcc_result.code.is_empty(), "{row}");
+        assert_eq!(line.selectable_body, "Server body", "{row}");
+        assert!(chat_row_text(&line).ends_with("Server body"), "{row}");
+    }
+}
+
 #[test]
 fn a_row_without_a_known_dcc_event_keeps_the_server_body() {
     set_headless_software_platform();

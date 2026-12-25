@@ -80,10 +80,10 @@ pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 1;
 /// client shows that the network is still connecting. Protocol 69 adds the
 /// account language (`display_prefs.language`). Protocol 70 adds
 /// `connection_state_code` and `connection_state_detail` on network rows, and
-/// `meta.event` on DCC result rows. It also adds a code to the `link_failure`
-/// of a `$server` row and to Web Push payloads, which this client does not
-/// read. This client uses the highest Grappa protocol version it implements
-/// and tests.
+/// `meta.event` on DCC result rows and a code in `meta.link_failure` of a
+/// `$server` row. It also adds a code to Web Push payloads, which this client
+/// does not read. This client uses the highest Grappa protocol version it
+/// implements and tests.
 pub const CLIENT_PROTOCOL_VERSION: u32 = 70;
 
 /// The first Grappa `protocol_version` that sends `meta.member_modes` on a

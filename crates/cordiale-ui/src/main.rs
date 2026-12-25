@@ -51,6 +51,7 @@ mod invite_link;
 #[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
 mod key_prompt;
 mod layout_trace;
+mod link_failure;
 mod link_hover;
 mod media_audio_error;
 mod media_audio_v05;
@@ -9466,8 +9467,9 @@ struct RenderedMessage {
     /// validated and decrypted it, or sent it encrypted, sets this; parsed
     /// wire rows start as `false`, so an unknown state shows no lock.
     encrypted: bool,
-    /// The `meta.event` of a failed DCC transfer. The row shows its
-    /// translated sentence; `text` keeps the server body.
+    /// The `meta.event` of a failed DCC transfer or the `meta.link_failure`
+    /// of a failed connection. The row shows its translated sentence; `text`
+    /// keeps the server body.
     dcc_result: Option<DccResult>,
 }
 
@@ -9776,7 +9778,9 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
     let italic = matches!(kind, Some("notice") | Some("server_event"));
     let dcc_result = (kind == Some("server_event"))
         .then(|| dcc_result::parse(payload))
-        .flatten();
+        .flatten()
+        // Only the server writes `meta`, so the row kind does not matter.
+        .or_else(|| link_failure::parse(payload));
 
     match (nick, body) {
         (Some(nick), Some(body)) => RenderedMessage {
