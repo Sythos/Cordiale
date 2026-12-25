@@ -26,6 +26,10 @@
 //! CTAP2 on Linux and macOS with the `ctap-hid` cargo feature, issue #161);
 //! elsewhere they answer `Unsupported`.
 //!
+//! `ctap-hid` is optional and the release packages don't enable it, so only
+//! the Windows packages run a ceremony. No test with a real authenticator is
+//! on record (see `docs/passkey-spike.md`).
+//!
 //! Everything that doesn't touch an authenticator lives here as plain
 //! functions, the same on every platform: the `clientDataJSON` Cordiale
 //! builds itself (as a browser would), Grappa's options decoded to bytes,

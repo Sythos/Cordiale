@@ -143,21 +143,25 @@ Cordiale also covers:
 - **Account security:** password sign-in can finish Grappa's TOTP challenge
   with an authenticator code or one-time recovery code. Full-session users
   can enable or disable TOTP in Settings > Security and see new recovery
-  codes once. On Windows, Cordiale runs the passkey ceremony itself through
-  `webauthn.dll` (Windows Hello, security keys, a phone): passkey as second
-  factor, passwordless sign-in from the connect screen, and in Settings >
-  Security adding a passkey, changing the passkey mode and turning on
-  passwordless. Testers confirmed adding and changing a passkey on Windows
-  and macOS. Client token management and account deletion stay in Cicchetto,
+  codes once. Client token management and account deletion stay in Cicchetto,
   and a scoped client token cannot use Grappa's account-security endpoints.
-  Builds made with the optional `ctap-hid` cargo feature do the same on
-  Linux and macOS with a USB security key and its PIN (CI builds and lints
-  it on Linux and macOS; the release packages leave it off). Elsewhere, passkey-only sign-in still
-  needs a share link or client token from Cicchetto; an account whose
-  passkey is backed by recovery codes can sign
-  in with one of those, and a passwordless account can sign in from the
-  connect screen with a one-time recovery code. Settings > Security also lists the account's passkeys and
-  deletes them with the password.
+- **Passkeys:** with a passkey ceremony, Cordiale can use a passkey as a
+  second factor or for passwordless sign-in. In Settings > Security, it can
+  also add a passkey, change the passkey mode and turn on passwordless.
+  - **Source code:** Windows uses `webauthn.dll` (Windows Hello, security
+    keys, a phone). Linux and macOS use a USB security key and its PIN.
+  - **Build feature:** the Linux and macOS code needs the optional `ctap-hid`
+    cargo feature. CI runs Clippy and the tests with this feature.
+  - **Release packages:** only the Windows packages include the passkey
+    ceremony. The Linux and macOS packages do not enable `ctap-hid`.
+  - **Hardware tests:** not verified. The repository has no record of a test
+    with a real authenticator on any platform.
+
+  Without the ceremony, a passkey-only account needs a share link or a client
+  token from Cicchetto. An account with recovery codes can use one of them. A
+  passwordless account can use a recovery code on the connect screen.
+  Settings > Security also lists the passkeys and deletes them with the
+  password.
 - **Cleartext warning:** an `http://` server address that isn't this device
   (anything but `localhost`, `*.localhost`, `127.0.0.0/8` and `::1`) shows a
   warning on the connect, share-token and recovery-code screens and keeps the

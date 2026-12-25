@@ -118,7 +118,8 @@ Molti endpoint sono citati per nome/scopo senza schema JSON integrale.
     `totp_available: false` il `challenge_token` accetta solo recovery code,
     e il passo codice lo dice (issue #147). Su Windows `passkey_options`
     apre la ceremonia (issue #160), e così su Linux e macOS nei build con
-    la feature `ctap-hid` (chiavette USB, issue #161); la risposta va a
+    la feature opzionale `ctap-hid` (chiavette USB, issue #161; non
+    abilitata nei pacchetti di rilascio); la risposta va a
     `POST /auth/passkeys/second-factor`, anche senza `challenge_token`;
     altrove non è usato (vedi [`passkey-spike.md`](./passkey-spike.md)).
 - **`POST /auth/totp/verify`** — `{challenge_token, code}` → `200 {token,
@@ -297,14 +298,17 @@ richiedono un autenticatore:
 - Registrazione, cambio modo, attivazione passwordless e le porte di login
   passkey richiedono una ceremonia WebAuthn: su Windows Cordiale le fa via
   `webauthn.dll` (issue #160), su Linux e macOS con una chiavetta USB nei
-  build con la feature `ctap-hid` (issue #161), nessuno dei due provato con
-  un autenticatore; altrove restano in Cicchetto; non esiste un endpoint di rinomina. Dettagli, controllo esatto
+  build con la feature opzionale `ctap-hid` (issue #161). Nei pacchetti di
+  rilascio la cerimonia c'è solo su Windows. Nessuna piattaforma è verificata
+  con un autenticatore reale. Senza cerimonia queste operazioni restano in
+  Cicchetto; non esiste un endpoint di rinomina. Dettagli, controllo esatto
   dell'origine e fattibilità per piattaforma in
   [`passkey-spike.md`](./passkey-spike.md).
 
 **Nota per Grappa (2026-09-24, aggiornata 2026-09-30) — cosa resta fuori da
-Cordiale.** TOTP ed elenco/eliminazione delle passkey sono gestiti (sopra);
-il resto della sezione Sicurezza resta in Cicchetto:
+Cordiale.** TOTP ed elenco/eliminazione delle passkey sono gestiti (sopra), e
+le ceremonie passkey nei build che le includono; il resto della sezione
+Sicurezza resta in Cicchetto:
 
 - Con un token per-client (il login consigliato per un client nativo) ogni
   route di sicurezza risponde `403 client_token_scope`: TOTP, passkey,
@@ -315,7 +319,8 @@ il resto della sezione Sicurezza resta in Cicchetto:
   l'URL pubblico) e l'hash dell'RP ID. Un client nativo può presentare
   quella stessa origine solo tramite un'API che gli lasci costruire il
   `clientDataJSON` (su Windows `webauthn.dll`; su Linux e macOS parlando
-  CTAP2 direttamente con una chiavetta), ma le opzioni non la includono e
+  CTAP2 direttamente con una chiavetta, con la feature opzionale
+  `ctap-hid`), ma le opzioni non la includono e
   va ricostruita.
 - Gestione dei token per-client e cancellazione account restano in
   Cicchetto: con una sessione password piena sarebbero raggiungibili, ma
@@ -1271,9 +1276,10 @@ letto in una spec:
    codes, upload) non sono (o non erano) nel contratto client documentato e
    sono lette dal sorgente server e da Cicchetto. Il perimetro è andato oltre
    la Fase 1: TOTP con recovery code (issue #118), upload e admin sono
-   implementati (§1, §4ter). Delle passkey ci sono elenco ed eliminazione,
-   non la ceremonia WebAuthn: fattibilità per piattaforma in
-   [`passkey-spike.md`](./passkey-spike.md), issue #147 ancora aperta.
+   implementati (§1, §4ter). Delle passkey ci sono elenco, eliminazione e la
+   ceremonia WebAuthn (Windows; Linux e macOS con la feature opzionale
+   `ctap-hid`, non abilitata nei pacchetti di rilascio), non verificata con un
+   autenticatore reale: vedi [`passkey-spike.md`](./passkey-spike.md).
 
 ---
 
@@ -1289,10 +1295,12 @@ letto in una spec:
     account-only (TOTP, passkey, gestione dei token, eliminazione account)
     **non possono essere svolte da Cordiale con un token per-client**. Con
     una sessione password Cordiale offre TOTP, elenco/eliminazione delle
-    passkey e la condivisione di sessione (Settings → Security); registrare
-    una passkey, cambiarne il modo, accedere con una passkey, gestire i
-    token per-client ed eliminare l'account restano da Cicchetto e vanno
-    segnalati come "vai sul browser".
+    passkey e la condivisione di sessione (Settings → Security). Nei build con
+    una ceremonia WebAuthn (vedi [`passkey-spike.md`](./passkey-spike.md))
+    offre anche l'accesso con passkey, la registrazione e il cambio modo;
+    negli altri queste operazioni restano da Cicchetto. La gestione dei token
+    per-client e l'eliminazione dell'account restano sempre da Cicchetto e
+    vanno segnalate come "vai sul browser".
 - Il bootstrap REST va sequenziato come: `GET /api/config` (verifica
   versione) → `POST /auth/login` (o bearer diretto se token già noto) →
   `GET /boot` + `GET /me` in parallelo → join topic utente WS (che conferma
