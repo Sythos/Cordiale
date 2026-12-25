@@ -24,6 +24,7 @@
 
 slint::include_modules!();
 
+mod account_language;
 mod admin_handlers;
 mod admin_uploads;
 mod audio_output;
@@ -134,6 +135,7 @@ use cordiale_core::upload::{
 use cordiale_core::video_processing::{self, ShrinkError};
 use cordiale_core::wire_event::ClientEventKind;
 
+use account_language::*;
 use admin_handlers::*;
 use channels::*;
 use command_replies::*;
@@ -416,6 +418,7 @@ enum WorkerCommand {
     /// The app is quitting: tells Grappa, then signals `done`.
     Quit(std::sync::mpsc::Sender<()>),
     SaveDisplayPrefs(DisplayPrefs),
+    SaveAccountLanguage(persistence::Language),
     LoadNotificationPrefs,
     EditNotificationPrefs(NotificationEdit),
     MuteCurrentWindow(i32),
@@ -2753,6 +2756,9 @@ async fn run_worker(
                             push_members_update(&state, &ui, &key);
                         }
                     }
+                    Some(WorkerCommand::SaveAccountLanguage(language)) => {
+                        handle_save_account_language(&state, &ui, language).await;
+                    }
                     Some(WorkerCommand::AdminRefresh) => {
                         run_admin_refresh(&mut state, &ui).await;
                     }
@@ -3892,7 +3898,16 @@ async fn finish_connect(
             let prefs_token = token.clone();
             let ui_for_prefs = ui.clone();
             let prefs_session = begin_prefs_session();
+            let language_choices = local_choices();
             tokio::spawn(async move {
+                load_account_language(
+                    &prefs_client,
+                    &prefs_token,
+                    &ui_for_prefs,
+                    prefs_session,
+                    language_choices,
+                )
+                .await;
                 if let Ok(prefs) = prefs_client.fetch_display_prefs(&prefs_token).await {
                     let _ = ui_for_prefs.upgrade_in_event_loop(move |ui| {
                         if prefs_session_matches(prefs_session) {
