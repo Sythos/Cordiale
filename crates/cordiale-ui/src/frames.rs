@@ -235,7 +235,7 @@ fn handle_admin_feed(
                 serde_json::from_value::<cordiale_core::admin::AdminOverview>(frame.payload.clone())
             {
                 let text = admin_overview_text(&overview);
-                let _ = ui.upgrade_in_event_loop(move |ui| {
+                post_admin_reply(ui, state.conn.security_session, move |ui| {
                     ui.set_admin_overview_text(text.into());
                 });
             }
@@ -274,7 +274,7 @@ fn handle_admin_feed(
         .iter()
         .map(|line| line.into())
         .collect();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    post_admin_reply(ui, state.conn.security_session, move |ui| {
         ui.set_admin_events(Rc::new(slint::VecModel::from(lines)).into());
     });
 }

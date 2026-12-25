@@ -2590,6 +2590,9 @@ export component AppWindow inherits Window {
     // `docs/protocol-notes.md` §4ter): a deliberately small slice of
     // Grappa's actual `/admin/*` surface, not the full operator console.
     in-out property <string> admin-section: "sessions";
+    // The sign-in that owns the Admin data; zero while signed out. A reply
+    // of another sign-in is dropped.
+    in property <int> admin-session: 0;
     in property <string> admin-overview-text: "";
     in property <[AdminSessionRow]> admin-sessions: [];
     in property <[AdminUserRow]> admin-users: [];
@@ -9424,7 +9427,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if settings-section == "admin" : SectionCard {
+            if settings-section == "admin" && is-admin : SectionCard {
                 icon: "🛡";
                 title: @tr("Admin");
                 fill: true;
@@ -10607,7 +10610,7 @@ export component AppWindow inherits Window {
             }
 
             // Keeps short panels at the top; list panels fill instead.
-            if settings-section != "themes" && settings-section != "admin" : Rectangle {
+            if settings-section != "themes" && (settings-section != "admin" || !is-admin) : Rectangle {
                 vertical-stretch: 1;
             }
         }
