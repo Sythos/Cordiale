@@ -23049,3 +23049,169 @@ fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
     assert_eq!(ui.get_admin_users().row_count(), 0);
     assert!(ui.get_admin_refresh_error().contains("users"));
 }
+
+/// A signed-in worker state, with the channel on which the Admin reads
+/// answer.
+fn admin_load_state(
+    base_url: String,
+) -> (
+    WorkerState,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+) {
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(base_url));
+    state.conn.token = Some("test-token".to_string());
+    state.conn.security_session = next_security_session();
+    state.conn.chat_rebuild_tx = Some(worker_tx);
+    (state, worker_rx)
+}
+
+async fn next_admin_load(
+    worker_rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+) -> AdminLoadResult {
+    match worker_rx.recv().await {
+        Some(WorkerCommand::AdminLoaded(result)) => *result,
+        _ => panic!("expected the answer of an Admin read"),
+    }
+}
+
+/// Answers the uploads request with an empty list and refuses all the other
+/// requests.
+fn admin_uploads_route(request: &str) -> (u16, &'static str) {
+    if request.contains("/admin/uploads") {
+        (
+            200,
+            r#"{"uploads":[],"live_bytes_sum":0,"global_cap_bytes":1024}"#,
+        )
+    } else {
+        (503, "{}")
+    }
+}
+
+#[test]
+fn a_slow_admin_read_does_not_hold_the_worker() {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    // The users request gets no reply until the test releases it.
+    let (url, _log) = recording_server_with(move |request| {
+        if request.contains("/admin/users") {
+            let gate = gate.lock().expect("gate");
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(20));
+        }
+        admin_users_route(request)
+    });
+    let ui = slint::Weak::<AppWindow>::default();
+
+    network_test_runtime().block_on(async {
+        let (mut state, mut worker_rx) = admin_load_state(url);
+        handle_admin_refresh(&mut state, &ui, false);
+
+        // A frame of the session is handled while the read waits.
+        handle_frame(
+            &mut state,
+            &ui,
+            cordiale_core::phoenix::PhoenixMessage {
+                join_ref: None,
+                message_ref: None,
+                topic: cordiale_core::admin::ADMIN_EVENTS_TOPIC.to_string(),
+                event: "session_log_event".to_string(),
+                payload: serde_json::json!({}),
+            },
+        )
+        .await;
+        assert_eq!(state.panels.admin_events.len(), 1);
+        assert!(worker_rx.try_recv().is_err(), "the reply is still pending");
+
+        release.send(()).expect("release the reply");
+        let result = next_admin_load(&mut worker_rx).await;
+        finish_admin_load(&mut state, &ui, result);
+    });
+}
+
+#[test]
+fn repeated_admin_refreshes_share_one_task() {
+    let (url, _log) = recording_server_with(admin_uploads_route);
+    network_test_runtime().block_on(async {
+        let (mut state, mut worker_rx) = admin_load_state(url);
+        let start = |state: &mut WorkerState, restart: bool| {
+            start_admin_load(state, AdminLoadKind::Settings, "", restart, |_, _| async {
+                AdminLoadOutput::Settings(Some(serde_json::json!({})))
+            })
+        };
+        assert!(start(&mut state, false));
+        assert!(!start(&mut state, false));
+        // A refresh after a write replaces the running read.
+        assert!(start(&mut state, true));
+
+        let result = next_admin_load(&mut worker_rx).await;
+        finish_admin_load(&mut state, &slint::Weak::default(), result);
+        assert!(state.panels.admin_settings.is_some());
+        assert!(worker_rx.try_recv().is_err(), "only one task answers");
+    });
+}
+
+#[test]
+fn signing_out_cancels_a_running_admin_read() {
+    network_test_runtime().block_on(async {
+        let (mut state, _worker_rx) = admin_load_state("http://127.0.0.1:9".to_string());
+        // The read holds `alive` and never ends.
+        let (alive, cancelled) = tokio::sync::oneshot::channel::<()>();
+        start_admin_load(
+            &mut state,
+            AdminLoadKind::Panel,
+            "",
+            false,
+            |_, _| async move {
+                let _alive = alive;
+                std::future::pending::<AdminLoadOutput>().await
+            },
+        );
+
+        // Sign-out replaces the worker state.
+        drop(state);
+
+        assert!(cancelled.await.is_err());
+    });
+}
+
+#[test]
+fn an_admin_answer_of_an_earlier_sign_in_is_dropped() {
+    let (url, _log) = recording_server_with(admin_uploads_route);
+    let ui = slint::Weak::<AppWindow>::default();
+    network_test_runtime().block_on(async {
+        let (mut state, mut worker_rx) = admin_load_state(url);
+        handle_admin_uploads_refresh(&mut state, false, None);
+        let result = next_admin_load(&mut worker_rx).await;
+
+        state.conn.security_session = next_security_session();
+        finish_admin_load(&mut state, &ui, result);
+
+        assert!(state.panels.admin_uploads.is_none());
+    });
+}
+
+#[test]
+fn a_failed_uploads_read_keeps_the_last_list() {
+    let (good_url, _good_log) = recording_server_with(admin_uploads_route);
+    let (bad_url, _bad_log) = recording_server_with(|_| (503, "{}"));
+    let ui = slint::Weak::<AppWindow>::default();
+    network_test_runtime().block_on(async {
+        let (mut state, mut worker_rx) = admin_load_state(good_url);
+        handle_admin_uploads_refresh(&mut state, false, None);
+        let result = next_admin_load(&mut worker_rx).await;
+        finish_admin_load(&mut state, &ui, result);
+        // An empty list is an answer, not a failure.
+        assert!(state
+            .panels
+            .admin_uploads
+            .as_ref()
+            .is_some_and(|view| view.uploads.is_empty()));
+
+        state.conn.client = Some(GrappaClient::new(bad_url));
+        handle_admin_uploads_refresh(&mut state, false, None);
+        let result = next_admin_load(&mut worker_rx).await;
+        finish_admin_load(&mut state, &ui, result);
+        assert!(state.panels.admin_uploads.is_some());
+    });
+}

@@ -26,6 +26,7 @@ slint::include_modules!();
 
 mod account_language;
 mod admin_handlers;
+mod admin_loads;
 mod admin_uploads;
 mod audio_output;
 mod avif_image;
@@ -140,6 +141,7 @@ use cordiale_core::wire_event::ClientEventKind;
 
 use account_language::*;
 use admin_handlers::*;
+use admin_loads::*;
 use channels::*;
 use command_replies::*;
 use e2e_runtime::*;
@@ -536,6 +538,8 @@ enum WorkerCommand {
         password: String,
     },
     AdminSettingsLoad,
+    /// The answer of an Admin read that ran in its own task.
+    AdminLoaded(Box<AdminLoadResult>),
     AdminSettingsSave(AdminSettingsForm),
     AdminNetworkDelete(String),
     AdminNetworkSave {
@@ -1432,6 +1436,8 @@ struct PanelState {
     /// The network id whose scrollback count the server last answered; only
     /// that network may be deleted.
     admin_network_count_for: Option<String>,
+    /// The Admin reads that run now.
+    admin_loads: AdminLoads,
     /// `/kb` requests waiting for their `resolve_userhost` reply, by ref.
     pending_kickbans: HashMap<String, PendingKickBan>,
     /// Refs of the lookups that timed out or lost the connection: a late
@@ -1755,7 +1761,8 @@ struct SessionState {
     /// `rename_inference_applies`.
     server_protocol_version: Option<u32>,
     /// How the open chat pane's update asks the worker for a rebuild
-    /// (`WorkerCommand::RebuildChat`); `None` until the worker runs.
+    /// (`WorkerCommand::RebuildChat`), and how an Admin read sends back its
+    /// answer (`WorkerCommand::AdminLoaded`); `None` until the worker runs.
     chat_rebuild_tx: Option<mpsc::UnboundedSender<WorkerCommand>>,
     /// Own-nick listener topics become usable only after a successful
     /// Phoenix join reply. Keys are canonical topic strings.
@@ -2127,6 +2134,7 @@ impl WorkerState {
                 admin_settings: None,
                 admin_uploads: None,
                 admin_network_count_for: None,
+                admin_loads: AdminLoads::default(),
                 pending_kickbans: HashMap::new(),
                 expired_kickbans: HashSet::new(),
                 dropped_kickbans: Vec::new(),
@@ -2790,47 +2798,50 @@ async fn run_worker(
                     Some(WorkerCommand::SaveAccountLanguage(language)) => {
                         handle_save_account_language(&state, &ui, language).await;
                     }
+                    Some(WorkerCommand::AdminLoaded(result)) => {
+                        finish_admin_load(&mut state, &ui, *result);
+                    }
                     Some(WorkerCommand::AdminRefresh) => {
-                        run_admin_refresh(&mut state, &ui).await;
+                        run_admin_refresh(&mut state, &ui);
                     }
                     Some(WorkerCommand::AdminE2eIdentity(network, session)) => {
                         show_e2e_identity(&mut state, &ui, network, session);
                     }
                     Some(WorkerCommand::AdminUploadsRefresh) => {
-                        handle_admin_uploads_refresh(&mut state, &ui, None).await;
+                        handle_admin_uploads_refresh(&mut state, false, None);
                     }
                     Some(WorkerCommand::AdminUploadDelete(upload_id)) => {
-                        handle_admin_upload_delete(&mut state, &ui, upload_id).await;
+                        handle_admin_upload_delete(&mut state, upload_id).await;
                     }
                     Some(WorkerCommand::AdminDisconnectSession(session_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::DisconnectSession(session_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::DisconnectSession(session_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminReconnectSession(session_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::ReconnectSession(session_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::ReconnectSession(session_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminTerminateSession(session_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::TerminateSession(session_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::TerminateSession(session_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminUserToggleAdmin(user_id, is_admin)) => {
                         handle_admin_write(
-                            &state,
+                            &mut state,
                             &ui,
                             AdminWrite::SetUserIsAdmin { user_id, is_admin },
                         )
                         .await;
                     }
                     Some(WorkerCommand::AdminUserDelete(user_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::DeleteUser(user_id)).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::DeleteUser(user_id)).await;
                     }
                     Some(WorkerCommand::AdminVisitorDelete(visitor_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::DeleteVisitor(visitor_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::DeleteVisitor(visitor_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminNetworkResetCircuit(network_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::ResetCircuit(network_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::ResetCircuit(network_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminUserCreate {
@@ -2838,15 +2849,15 @@ async fn run_worker(
                         password,
                         is_admin,
                     }) => {
-                        handle_admin_write(&state, &ui, AdminWrite::CreateUser { name, password, is_admin })
+                        handle_admin_write(&mut state, &ui, AdminWrite::CreateUser { name, password, is_admin })
                             .await;
                     }
                     Some(WorkerCommand::AdminUserSetPassword { user_id, password }) => {
-                        handle_admin_write(&state, &ui, AdminWrite::SetPassword { user_id, password })
+                        handle_admin_write(&mut state, &ui, AdminWrite::SetPassword { user_id, password })
                             .await;
                     }
                     Some(WorkerCommand::AdminNetworkCreate(slug)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::CreateNetwork(slug)).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::CreateNetwork(slug)).await;
                     }
                     Some(WorkerCommand::AdminCredentialBind {
                         user_id,
@@ -2873,7 +2884,7 @@ async fn run_worker(
                         run_admin_credential_unbind(&mut state, &ui, user_id, network_id).await;
                     }
                     Some(WorkerCommand::AdminVhostAdd { address, in_pool }) => {
-                        handle_admin_write(&state, &ui, AdminWrite::AddVhost { address, in_pool })
+                        handle_admin_write(&mut state, &ui, AdminWrite::AddVhost { address, in_pool })
                             .await;
                     }
                     Some(WorkerCommand::AdminVhostSet {
@@ -2884,7 +2895,7 @@ async fn run_worker(
                         run_admin_vhost_set(&mut state, &ui, vhost_id, field, value).await;
                     }
                     Some(WorkerCommand::AdminVhostDelete(vhost_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::DeleteVhost(vhost_id)).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::DeleteVhost(vhost_id)).await;
                     }
                     Some(WorkerCommand::AdminGrantAdd {
                         vhost_id,
@@ -2904,11 +2915,10 @@ async fn run_worker(
                         handle_admin_subject_search(&state, &ui, &query).await;
                     }
                     Some(WorkerCommand::AdminGrantRevoke(grant_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::RevokeGrant(grant_id)).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::RevokeGrant(grant_id)).await;
                     }
                     Some(WorkerCommand::AdminServersLoad(network_id)) => {
-                        push_admin_servers(&state, &ui, &network_id).await;
-                        push_admin_featured(&state, &ui, &network_id).await;
+                        load_admin_network(&mut state, &network_id, false);
                     }
                     Some(WorkerCommand::AdminServerEdit {
                         network_id,
@@ -2921,7 +2931,7 @@ async fn run_worker(
                     {
                         Some(changes) => {
                             handle_admin_write(
-                                &state,
+                                &mut state,
                                 &ui,
                                 AdminWrite::EditServer {
                                     network_id: network_id.clone(),
@@ -2930,7 +2940,7 @@ async fn run_worker(
                                 },
                             )
                             .await;
-                            push_admin_servers(&state, &ui, &network_id).await;
+                            load_admin_network(&mut state, &network_id, true);
                         }
                         None => {
                             let _ = ui.upgrade_in_event_loop(|ui| {
@@ -2973,7 +2983,7 @@ async fn run_worker(
                         run_admin_featured_delete(&mut state, &ui, network_id, featured_id).await;
                     }
                     Some(WorkerCommand::AdminNetworkCount(network_id)) => {
-                        handle_admin_network_count(&mut state, &ui, network_id).await;
+                        handle_admin_network_count(&mut state, network_id);
                     }
                     Some(WorkerCommand::AdminCredentialEdit {
                         user_id,
@@ -2998,7 +3008,7 @@ async fn run_worker(
                     ) {
                         Ok(changes) => {
                             handle_admin_write(
-                                &state,
+                                &mut state,
                                 &ui,
                                 AdminWrite::EditCredential {
                                     user_id,
@@ -3037,7 +3047,7 @@ async fn run_worker(
                         run_admin_server_delete(&mut state, &ui, network_id, server_id).await;
                     }
                     Some(WorkerCommand::AdminSettingsLoad) => {
-                        handle_admin_settings_load(&mut state, &ui).await;
+                        handle_admin_settings_load(&mut state, false);
                     }
                     Some(WorkerCommand::AdminSettingsSave(form)) => {
                         run_admin_settings_save(&mut state, &ui, form).await;
@@ -3045,7 +3055,7 @@ async fn run_worker(
                     Some(WorkerCommand::AdminNetworkDelete(network_id)) => {
                         if admin_network_delete_armed(&state, &network_id) {
                             state.panels.admin_network_count_for = None;
-                            handle_admin_write(&state, &ui, AdminWrite::DeleteNetwork(network_id))
+                            handle_admin_write(&mut state, &ui, AdminWrite::DeleteNetwork(network_id))
                                 .await;
                         } else {
                             persistence::log_line("admin network delete refused: no count");
@@ -3070,7 +3080,7 @@ async fn run_worker(
                         .await;
                     }
                     Some(WorkerCommand::AdminReaperRun) => {
-                        handle_admin_write(&state, &ui, AdminWrite::RunReaper).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::RunReaper).await;
                     }
                     Some(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
                         if let Some((from, draft)) = leaving {
@@ -3804,6 +3814,11 @@ async fn finish_connect(
             state.networks.network_ids = network_ids_from_boot(&outcome);
             state.networks.network_connection_states = connection_states;
             state.networks.connecting_networks.clear();
+            // The Admin data and its reads belong to the earlier sign-in.
+            state.panels.admin_loads = AdminLoads::default();
+            state.panels.admin_settings = None;
+            state.panels.admin_uploads = None;
+            state.panels.admin_network_count_for = None;
             state.panels.recover_panel = None;
             state.panels.reply_view = None;
             state.panels.whois_card = None;

@@ -112,7 +112,7 @@ pub(crate) async fn run_theme_copy(
 }
 
 /// Body of the `WorkerCommand::AdminRefresh` arm of `run_worker`.
-pub(crate) async fn run_admin_refresh(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
+pub(crate) fn run_admin_refresh(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
     // The live feed needs a full web session, like the
     // rest of /admin; a refused join just leaves it empty.
     let topic = cordiale_core::admin::ADMIN_EVENTS_TOPIC.to_string();
@@ -121,8 +121,8 @@ pub(crate) async fn run_admin_refresh(state: &mut WorkerState, ui: &slint::Weak<
             session.join_topic(topic, false);
         }
     }
-    handle_admin_refresh(state, ui).await;
-    handle_admin_uploads_refresh(state, ui, None).await;
+    handle_admin_refresh(state, ui, false);
+    handle_admin_uploads_refresh(state, false, None);
 }
 
 /// Body of the `WorkerCommand::AdminCredentialBind` arm of `run_worker`.
@@ -232,7 +232,7 @@ pub(crate) async fn run_admin_featured_add(
             },
         )
         .await;
-        push_admin_featured(state, ui, &network_id).await;
+        load_admin_network(state, &network_id, true);
     }
 }
 
@@ -254,7 +254,7 @@ pub(crate) async fn run_admin_featured_set(
         },
     )
     .await;
-    push_admin_featured(state, ui, &network_id).await;
+    load_admin_network(state, &network_id, true);
 }
 
 /// Body of the `WorkerCommand::AdminFeaturedDelete` arm of `run_worker`.
@@ -273,7 +273,7 @@ pub(crate) async fn run_admin_featured_delete(
         },
     )
     .await;
-    push_admin_featured(state, ui, &network_id).await;
+    load_admin_network(state, &network_id, true);
 }
 
 /// Body of the `WorkerCommand::AdminServerAdd` arm of `run_worker`.
@@ -298,7 +298,7 @@ pub(crate) async fn run_admin_server_add(
                 },
             )
             .await;
-            push_admin_servers(state, ui, &network_id).await;
+            load_admin_network(state, &network_id, true);
         }
         _ => {
             let _ = ui.upgrade_in_event_loop(|ui| {
@@ -324,7 +324,7 @@ pub(crate) async fn run_admin_server_delete(
         },
     )
     .await;
-    push_admin_servers(state, ui, &network_id).await;
+    load_admin_network(state, &network_id, true);
 }
 
 /// Body of the `WorkerCommand::AdminSettingsSave` arm of `run_worker`.
@@ -336,7 +336,7 @@ pub(crate) async fn run_admin_settings_save(
     match admin_settings_body(&form, state.panels.admin_settings.as_ref()) {
         Some(settings) => {
             handle_admin_write(state, ui, AdminWrite::UpdateSettings(settings)).await;
-            handle_admin_settings_load(state, ui).await;
+            handle_admin_settings_load(state, true);
         }
         None => {
             let _ = ui.upgrade_in_event_loop(|ui| {
