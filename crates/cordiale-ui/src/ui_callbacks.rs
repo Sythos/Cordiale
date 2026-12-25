@@ -641,6 +641,7 @@ pub(crate) fn register_navigation_callbacks(
             ui.set_upload_confirm_open(false);
             ui.set_upload_confirm_loading(false);
             ui.set_upload_confirm_ready(false);
+            upload_prefs::reset(&ui);
             ui.set_screen("connect".into());
             ui.set_connection_destination("".into());
             ui.set_status_kind("".into());
@@ -1350,14 +1351,42 @@ pub(crate) fn register_composer_callbacks(
         true
     });
 
-    let tx_for_upload_prefs = worker_tx.clone();
-    let weak_for_upload_prefs = ui.as_weak();
-    ui.on_upload_prefs_changed(move || {
-        if let Some(ui) = weak_for_upload_prefs.upgrade() {
-            let _ = tx_for_upload_prefs.send(WorkerCommand::UploadPrefsChanged {
-                ttl: upload_ttl_for_index(ui.get_pref_upload_ttl_index()),
-                confirm: ui.get_pref_upload_confirm(),
+    let tx_for_upload_ttl = worker_tx.clone();
+    let weak_for_upload_ttl = ui.as_weak();
+    ui.on_upload_ttl_changed(move || {
+        if let Some(ui) = weak_for_upload_ttl.upgrade() {
+            let ttl = upload_ttl_for_index(ui.get_pref_upload_ttl_index());
+            let _ = tx_for_upload_ttl.send(WorkerCommand::UploadPrefChanged {
+                session: current_prefs_session(),
+                change: upload_prefs::UploadPrefChange::Ttl(ttl),
             });
+        }
+    });
+
+    let tx_for_upload_question = worker_tx.clone();
+    let weak_for_upload_question = ui.as_weak();
+    ui.on_upload_confirm_pref_changed(move || {
+        if let Some(ui) = weak_for_upload_question.upgrade() {
+            let confirm = ui.get_pref_upload_confirm();
+            let _ = tx_for_upload_question.send(WorkerCommand::UploadPrefChanged {
+                session: current_prefs_session(),
+                change: upload_prefs::UploadPrefChange::Confirm(confirm),
+            });
+        }
+    });
+
+    let tx_for_upload_retry = worker_tx.clone();
+    let weak_for_upload_retry = ui.as_weak();
+    ui.on_upload_prefs_retry_requested(move || {
+        if let Some(ui) = weak_for_upload_retry.upgrade() {
+            let (ttl, confirm) = upload_prefs::start_retry(&ui);
+            if ttl || confirm {
+                let _ = tx_for_upload_retry.send(WorkerCommand::ReloadUploadPrefs {
+                    session: current_prefs_session(),
+                    ttl,
+                    confirm,
+                });
+            }
         }
     });
 

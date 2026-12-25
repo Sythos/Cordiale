@@ -1413,6 +1413,18 @@ msgid "Ask before uploading"
 msgstr "Preguntar antes de subir"
 
 msgctxt "AppWindow"
+msgid "Cordiale could not read the file lifetime. New uploads use the server default."
+msgstr "Cordiale no pudo leer la duración de los archivos. Las nuevas subidas usan el valor predeterminado del servidor."
+
+msgctxt "AppWindow"
+msgid "Cordiale could not read the confirmation setting. It asks before each upload."
+msgstr "Cordiale no pudo leer el ajuste de confirmación. Pregunta antes de cada subida."
+
+msgctxt "AppWindow"
+msgid "Retry"
+msgstr "Reintentar"
+
+msgctxt "AppWindow"
 msgid "Keep at least one message notification on."
 msgstr "Deja activada al menos una notificación de mensajes."
 

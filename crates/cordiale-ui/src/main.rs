@@ -82,6 +82,7 @@ mod temp_files;
 mod totp;
 mod ui_callbacks;
 mod unread_divider;
+mod upload_prefs;
 mod watchlist;
 #[cfg(windows)]
 mod webauthn_windows;
@@ -373,8 +374,15 @@ enum WorkerCommand {
         nick: String,
         descriptor: Box<cordiale_core::e2e_file::FileDescriptor>,
     },
-    UploadPrefsChanged {
-        ttl: Option<i64>,
+    /// The user changed one upload preference in Settings.
+    UploadPrefChanged {
+        session: u64,
+        change: upload_prefs::UploadPrefChange,
+    },
+    /// Reads again the upload preferences that failed to load.
+    ReloadUploadPrefs {
+        session: u64,
+        ttl: bool,
         confirm: bool,
     },
     ComposeTextChanged(String),
@@ -2648,8 +2656,15 @@ async fn run_worker(
                         e2e_files::send_prepared(&mut state, &ui, network, nick, *descriptor)
                             .await;
                     }
-                    Some(WorkerCommand::UploadPrefsChanged { ttl, confirm }) => {
-                        run_upload_prefs_changed(&mut state, ttl, confirm).await;
+                    Some(WorkerCommand::UploadPrefChanged { session, change }) => {
+                        run_upload_pref_changed(&mut state, session, change).await;
+                    }
+                    Some(WorkerCommand::ReloadUploadPrefs {
+                        session,
+                        ttl,
+                        confirm,
+                    }) => {
+                        run_reload_upload_prefs(&state, &ui, session, ttl, confirm);
                     }
                     Some(WorkerCommand::SendMessage { body }) => {
                         handle_send_message(&mut state, &ui, body).await;
@@ -3925,6 +3940,17 @@ async fn finish_connect(
             let prefs_token = token.clone();
             let ui_for_prefs = ui.clone();
             let prefs_session = begin_prefs_session();
+            // The values of an earlier account must not stay. The two upload
+            // reads run apart, so they do not wait for the other preferences.
+            let _ = ui.upgrade_in_event_loop(|ui| upload_prefs::reset(&ui));
+            tokio::spawn(upload_prefs::load(
+                prefs_client.clone(),
+                prefs_token.clone(),
+                ui.clone(),
+                prefs_session,
+                true,
+                true,
+            ));
             tokio::spawn(async move {
                 load_account_language(
                     &prefs_client,
@@ -3945,18 +3971,6 @@ async fn finish_connect(
                     .await;
                 load_personal_prefs(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session)
                     .await;
-                let ttl = prefs_client.fetch_upload_ttl(&prefs_token).await;
-                let confirm = prefs_client.fetch_upload_confirm(&prefs_token).await;
-                if let (Ok(ttl), Ok(confirm)) = (ttl, confirm) {
-                    let _ = ui_for_prefs.upgrade_in_event_loop(move |ui| {
-                        if !prefs_session_matches(prefs_session) {
-                            return;
-                        }
-                        ui.set_pref_upload_ttl_index(upload_ttl_index(ttl));
-                        ui.set_pref_upload_confirm(confirm);
-                        ui.set_upload_prefs_loaded(true);
-                    });
-                }
             });
 
             let ui = ui.clone();
@@ -6312,10 +6326,10 @@ fn refuse_text_only_upload(ui: &AppWindow) -> bool {
 
 /// Asks for the upload when Settings says so, then hands `path` to the
 /// worker with the chosen lifetime: the paperclip, a dropped file and a
-/// paste all end here, as in Cicchetto. With the question on, the popup
-/// (preview, lifetime menu) answers through `finish_upload_confirm`; its
-/// lifetime and its "shrink videos" switch (videos only) start from the
-/// saved ones and never write them back.
+/// paste all end here, as in Cicchetto. With the question on, or not yet
+/// known, the popup (preview, lifetime menu) answers through
+/// `finish_upload_confirm`; its lifetime and its "shrink videos" switch
+/// (videos only) start from the saved ones and never write them back.
 fn confirm_and_attach(
     ui: &AppWindow,
     tx: &mpsc::UnboundedSender<WorkerCommand>,
@@ -6325,7 +6339,7 @@ fn confirm_and_attach(
         temp_files::discard_generated(&path);
         return;
     }
-    if ui.get_pref_upload_confirm() {
+    if upload_prefs::needs_confirmation(ui) {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -6364,7 +6378,7 @@ fn confirm_and_attach(
         ui.set_upload_confirm_kind(kind.into());
         ui.set_upload_confirm_name(name.into());
         ui.set_upload_confirm_size("…".into());
-        ui.set_upload_confirm_ttl_index(ui.get_pref_upload_ttl_index());
+        ui.set_upload_confirm_ttl_index(upload_prefs::saved_ttl_index(ui));
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
         // The locked flag keeps its value after the user leaves a query.
         ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
@@ -6389,7 +6403,10 @@ fn confirm_and_attach(
         });
         return;
     }
-    let options = upload_options(ui.get_pref_upload_ttl_index(), ui.get_pref_shrink_videos());
+    let options = upload_options(
+        upload_prefs::saved_ttl_index(ui),
+        ui.get_pref_shrink_videos(),
+    );
     let file = reviewed_file::ReviewedFile::unreviewed(path);
     let _ = tx.send(WorkerCommand::AttachFile(file, options));
 }
@@ -8236,9 +8253,12 @@ fn prefs_session_is_current(request: u64, current: u64) -> bool {
     request == current
 }
 
+fn current_prefs_session() -> u64 {
+    PREFS_SESSION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn prefs_session_matches(request: u64) -> bool {
-    let current = PREFS_SESSION.load(std::sync::atomic::Ordering::SeqCst);
-    prefs_session_is_current(request, current)
+    prefs_session_is_current(request, current_prefs_session())
 }
 
 /// The session whose personal preferences are on screen. Zero means none.
