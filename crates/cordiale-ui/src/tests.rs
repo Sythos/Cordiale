@@ -19088,6 +19088,99 @@ fn a_failed_playlist_keeps_its_reason_for_the_player_bar() {
     assert_eq!(tuned.error, "the playlist is too large");
 }
 
+/// A station that plays a track, with a feed poll that never ends.
+fn radio_on_air() -> (RadioState, tokio::task::AbortHandle) {
+    let poll = tokio::spawn(std::future::pending::<()>());
+    let abort = poll.abort_handle();
+    let mut radio = RadioState {
+        tuned: Some(TunedRadio {
+            key: "kohina".to_string(),
+            title: "Kohina".to_string(),
+            source: None,
+            track: None,
+            stream_title: None,
+            status: "connecting",
+            error: String::new(),
+            upload: false,
+        }),
+        poll: Some(poll),
+        ..RadioState::default()
+    };
+    assert!(radio.apply_event(0, player::PlayerEvent::Playing));
+    assert!(radio.apply_event(0, player::PlayerEvent::Title("Band - Song".to_string())));
+    assert!(radio.apply_track(0, Some(radio_track())));
+    (radio, abort)
+}
+
+fn radio_track() -> cordiale_core::radio::Track {
+    cordiale_core::radio::Track {
+        artist: None,
+        title: "Commando".to_string(),
+    }
+}
+
+/// The playback is over: no poll, no track, and late replies change nothing.
+async fn assert_radio_over(radio: &mut RadioState, poll: &tokio::task::AbortHandle) {
+    tokio::task::yield_now().await;
+    assert!(poll.is_finished());
+    assert!(radio.poll.is_none());
+
+    assert!(!radio.apply_track(0, Some(radio_track())));
+    assert!(!radio.apply_event(0, player::PlayerEvent::Playing));
+    assert!(!radio.apply_event(0, player::PlayerEvent::Title("late".to_string())));
+    let tuned = radio
+        .tuned
+        .as_ref()
+        .expect("the player bar keeps the station");
+    assert!(tuned.track.is_none());
+    assert!(tuned.stream_title.is_none());
+    assert_eq!(
+        now_playing_text(
+            &radio.now_playing().unwrap_or_default(),
+            std::time::Instant::now()
+        ),
+        Err(("np-idle", String::new()))
+    );
+}
+
+#[tokio::test]
+async fn a_playing_station_keeps_its_feed_and_track() {
+    let (radio, poll) = radio_on_air();
+    tokio::task::yield_now().await;
+    assert!(!poll.is_finished());
+    assert_eq!(
+        now_playing_text(
+            &radio.now_playing().expect("on air"),
+            std::time::Instant::now()
+        )
+        .as_deref(),
+        Ok("is now playing: Commando [Kohina]")
+    );
+}
+
+#[tokio::test]
+async fn an_ended_station_stops_the_feed_and_forgets_the_track() {
+    let (mut radio, poll) = radio_on_air();
+    assert!(radio.apply_event(0, player::PlayerEvent::Ended));
+    assert_radio_over(&mut radio, &poll).await;
+    assert_eq!(
+        radio.tuned.as_ref().map(|tuned| tuned.status),
+        Some("ended")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_station_stops_the_feed_and_keeps_the_first_reason() {
+    let (mut radio, poll) = radio_on_air();
+    assert!(radio.apply_event(0, player::PlayerEvent::Failed("HTTP 404".to_string())));
+    assert_radio_over(&mut radio, &poll).await;
+    assert!(!radio.apply_event(0, player::PlayerEvent::Failed("no format".to_string())));
+    assert!(!radio.apply_event(0, player::PlayerEvent::Ended));
+    let tuned = radio.tuned.as_ref().expect("station");
+    assert_eq!(tuned.status, "failed");
+    assert_eq!(tuned.error, "HTTP 404");
+}
+
 #[test]
 fn the_identity_panel_shows_the_key_with_its_network_and_account() {
     let panel = identity_panel("libera", "alice", Some("PublicKeyOne".to_string()));
