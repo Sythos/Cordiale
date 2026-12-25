@@ -21,13 +21,28 @@ Legenda usata in tutto il documento:
 Nessuna ceremonia è stata eseguita contro un Grappa reale: non c'era un
 autenticatore a disposizione. Le verifiche sono tutte sul codice.
 
+## Stato per piattaforma
+
+Le prime tre colonne sono fatti letti nel sorgente e nei workflow. L'ultima è
+il risultato delle prove: nel repository non c'è traccia di una prova con un
+autenticatore reale, quindi il comportamento su hardware è **non verificato**.
+
+| Piattaforma | Codice sorgente | Feature di build | Pacchetti di rilascio (`packages.yml`) | Prova su hardware |
+|---|---|---|---|---|
+| Windows | `webauthn.dll` | nessuna | cerimonia inclusa | non verificato |
+| Linux | chiavetta USB (CTAP2 su HID) con PIN | `ctap-hid`, opzionale | `ctap-hid` non abilitata: nessuna cerimonia | non verificato |
+
+La CI (`ci.yml`) compila e prova il codice senza autenticatori: il codice
+Windows nel job `verify`, la feature `ctap-hid` nel job `ctap-hid` (Linux).
+Un job verde non è una prova su hardware.
+
 ## Verdetti in breve
 
 | Piattaforma | Meccanismo | Verdetto |
 |---|---|---|
 | Windows 10 1903+ / 11 | API client di `webauthn.dll` (`WebAuthNAuthenticatorGetAssertion` / `MakeCredential`) | **Implementata (issue #160), non provata**: strutture del crate `windows` 0.62, DLL caricata a runtime, il chiamante fornisce il `clientDataJSON` (vedi "Windows: com'è implementata") |
 | Linux | CTAP2 su hidraw (nessuna API di sistema) | **Implementata dietro la feature cargo `ctap-hid` (issue #161), non provata**: solo chiavi fisiche USB con PIN; passkey sincronizzate e telefono (hybrid) irraggiungibili |
-| Tutte | Gestione senza autenticatore (elenco, eliminazione) e contratto tipizzato | **Fatto in questo ramo** |
+| Tutte | Gestione senza autenticatore (elenco, eliminazione) e contratto tipizzato | **Fatto** |
 
 ## a) Origine e RP ID: come li controlla Grappa
 
@@ -240,8 +255,9 @@ per Cordiale oggi è indistinguibile da una password errata.
 
 ## Cosa entra in questo ramo
 
-Solo ciò che non dipende da un autenticatore ed è verificabile con un server
-simulato:
+Questa sezione descrive solo il primo ramo (#147); lo stato attuale è in
+"Stato per piattaforma". Entrò solo ciò che non dipende da un autenticatore ed
+è verificabile con un server simulato:
 
 - `cordiale-core`: il contratto tipizzato di tutte le route passkey
   (opzioni di asserzione e di registrazione, corpi di asserzione e
@@ -355,7 +371,4 @@ il job `verify` del CI non la compila: lo fa il job `ctap-hid` (vedi sotto).
    feature su Linux con `libudev-dev`).
 3. **Origine**: regola di ricostruzione e override per server fatti (§a);
    resta da chiedere a Grappa di esporla, così l'override non servirebbe.
-4. **Login con recovery code** per gli account passwordless (non richiede
-   autenticatore; il metodo client esiste, manca l'ingresso nella schermata
-   di connessione).
-5. Rinomina: servirebbe un endpoint lato Grappa.
+4. Rinomina: servirebbe un endpoint lato Grappa.

@@ -175,6 +175,9 @@ jobs:
             throw "vcpkg install failed with exit code $LASTEXITCODE"
           }
 
+      # None of the release builds below enables the optional `ctap-hid`
+      # feature. Thus only the Windows packages include a passkey ceremony
+      # (webauthn.dll). The Linux packages do not include one.
       - name: Build release binary (native, hardware decoding, Windows)
         id: win_hw_build
         if: runner.os == 'Windows' && matrix.hw_decode == 'true' && steps.win_ffmpeg.outcome == 'success'
