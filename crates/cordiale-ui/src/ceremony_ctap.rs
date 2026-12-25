@@ -20,11 +20,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! The ceremony backend for Linux and macOS (issue #161): USB security
-//! keys spoken to directly over CTAP2/HID with `ctap-hid-fido2`, behind the
-//! `ctap-hid` cargo feature. Neither system has a WebAuthn API a program
-//! like Cordiale can use, so this reaches physical keys only: no synced
-//! passkeys, no phone.
+//! The ceremony backend for Linux (issue #161): USB security keys spoken
+//! to directly over CTAP2/HID with `ctap-hid-fido2`, behind the `ctap-hid`
+//! cargo feature. Linux has no WebAuthn API a program like Cordiale can use,
+//! so this reaches physical keys only: no synced passkeys, no phone.
 //!
 //! The crate hashes the `challenge` it's given, so it gets the seam's
 //! `clientDataJSON` bytes and the key signs their SHA-256, as for a

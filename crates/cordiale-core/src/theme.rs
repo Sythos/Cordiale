@@ -334,8 +334,6 @@ pub fn font_family_for(token: &str) -> &'static str {
 pub fn default_monospace_family() -> &'static str {
     if cfg!(target_os = "windows") {
         "Consolas"
-    } else if cfg!(target_os = "macos") {
-        "Menlo"
     } else {
         "DejaVu Sans Mono"
     }
