@@ -906,6 +906,12 @@ fn main() -> Result<(), slint::PlatformError> {
     // The Services console uses the same writer, so this covers it too.
     input_history.borrow().flush();
 
+    // No new private file from here on. Stop the attachment copies, the
+    // uploads and the video shrinks.
+    temp_files::SCRATCH.stop();
+    cancel_attach_request();
+    cancel_session_files();
+
     // Closing the window quits: tell Grappa the client is leaving, so
     // auto-away doesn't wait for the visibility report to go stale. Bounded,
     // so an unreachable server can't hold the exit up.
@@ -913,9 +919,14 @@ fn main() -> Result<(), slint::PlatformError> {
     if worker_tx.send(WorkerCommand::Quit(done_tx)).is_ok() {
         let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
     }
-    temp_files::cleanup_all();
+    if !temp_files::SCRATCH.close(FILE_TASKS_EXIT_LIMIT) {
+        persistence::log_line("private file cleanup did not finish at exit");
+    }
     result
 }
+
+/// How long the exit waits for the file tasks to stop.
+const FILE_TASKS_EXIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the window counts as being in the foreground: it has keyboard
 /// focus and is not minimized. `minimized` is `None` where the platform
@@ -2047,7 +2058,7 @@ impl WorkerState {
                 server_protocol_version: None,
                 chat_rebuild_tx: None,
                 own_listener_ready: std::collections::HashSet::new(),
-                shrink_cancel: std::sync::Arc::new(CancelFlag::default()),
+                shrink_cancel: new_session_cancel(),
                 pending_totp: None,
                 security_session: 0,
                 totp_enrollment: None,
@@ -5567,14 +5578,19 @@ fn stage_upload_file(
     let source = std::fs::File::open(path).map_err(read_failed)?;
     // A new file with a random name, readable by the owner only. It is never
     // an existing file or a link, and a failed copy deletes it.
-    let mut copy = tempfile::Builder::new()
-        .prefix("cordiale-upload-")
-        .tempfile()
+    let mut copy = temp_files::SCRATCH
+        .create(|dir| {
+            tempfile::Builder::new()
+                .prefix("cordiale-upload-")
+                .tempfile_in(dir)
+        })
         .map_err(read_failed)?;
     // The file may have grown since the check: copy one byte more than the
     // cap, which is enough for the size check after the read.
     let limit = cap.map_or(u64::MAX, |cap| cap.saturating_add(1));
-    std::io::copy(&mut source.take(limit), &mut copy).map_err(read_failed)?;
+    temp_files::SCRATCH
+        .copy(&mut source.take(limit), &mut copy)
+        .map_err(read_failed)?;
     // The file must be the reviewed one after the copy as well. The copy
     // is deleted when it drops here.
     if !reviewed.is_unchanged() {
@@ -5598,7 +5614,14 @@ async fn stage_and_upload(
     cancel: std::sync::Arc<CancelFlag>,
     queued: tokio::sync::SemaphorePermit<'static>,
 ) {
-    let staged = tokio::task::spawn_blocking(move || stage_upload_file(&reviewed, cap)).await;
+    let Some(task) = temp_files::SCRATCH.begin_task() else {
+        return;
+    };
+    let staged = tokio::task::spawn_blocking(move || {
+        let _task = task;
+        stage_upload_file(&reviewed, cap)
+    })
+    .await;
     match staged {
         Ok(Ok(file)) => upload_and_post(job, mime, category, file, cancel).await,
         Ok(Err(kind)) => set_attach_status(&job.ui, kind, job.filename),
@@ -5625,7 +5648,34 @@ struct UploadOptions {
 /// they are not uploaded under the next one. Later uploads get a fresh flag.
 fn cancel_video_shrinks(state: &mut WorkerState) {
     state.conn.shrink_cancel.cancel();
-    state.conn.shrink_cancel = std::sync::Arc::new(CancelFlag::default());
+    state.conn.shrink_cancel = new_session_cancel();
+}
+
+/// The cancel flag of the current session, for the exit.
+static SESSION_CANCEL: Mutex<Option<std::sync::Arc<CancelFlag>>> = Mutex::new(None);
+
+/// A flag for a new session. It is already set when the application closes.
+fn new_session_cancel() -> std::sync::Arc<CancelFlag> {
+    let flag = std::sync::Arc::new(CancelFlag::default());
+    let mut current = SESSION_CANCEL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if temp_files::SCRATCH.is_closing() {
+        flag.cancel();
+    }
+    *current = Some(flag.clone());
+    flag
+}
+
+/// Cancels the file work of the current session. It does not go through the
+/// worker, which can be busy. Call it after `temp_files::SCRATCH.stop()`.
+fn cancel_session_files() {
+    let current = SESSION_CANCEL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(flag) = current.as_ref() {
+        flag.cancel();
+    }
 }
 
 /// Where an upload goes and how: everything the task that sends it needs,
@@ -5948,8 +5998,14 @@ async fn shrink_and_upload(
     let progress_notice = shrink_notice.clone();
     let progress_name = original_name.clone();
     let task_cancel = cancel.clone();
-    let shrunk = tokio::task::spawn_blocking(move || {
-        video_processing::shrink(&path, &task_cancel.flag, &|percent| {
+    let Some(task) = temp_files::SCRATCH.begin_task() else {
+        return;
+    };
+    let shrunk = tokio::task::spawn_blocking(move || -> Result<_, ShrinkError> {
+        let _task = task;
+        let folder =
+            temp_files::private_subdir().map_err(|err| ShrinkError::Failed(err.to_string()))?;
+        video_processing::shrink(&path, folder, &task_cancel.flag, &|percent| {
             update_shrink_notice(
                 &progress_ui,
                 &progress_notice,
@@ -6312,7 +6368,8 @@ fn confirm_and_attach(
         // The locked flag keeps its value after the user leaves a query.
         ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
         ui.set_upload_confirm_open(true);
-        // Look at the file on a background thread, before any copy of it.
+        // Look at the file on a background thread, before any copy of it. This
+        // creates no private file, so the exit does not wait for it.
         let weak = ui.as_weak();
         let cancel = ATTACH_REQUEST.with(|request| {
             let mut request = request.borrow_mut();
@@ -6383,6 +6440,10 @@ fn finish_preflight(ui: &AppWindow, path: std::path::PathBuf, generation: u64, l
     let weak = ui.as_weak();
     let cancel = ATTACH_REQUEST.with(|request| Arc::clone(&request.borrow().cancel));
     COPY_QUEUE.submit(move || {
+        // The exit waits for this copy. No copy starts after the exit starts.
+        let Some(_task) = temp_files::SCRATCH.begin_task() else {
+            return;
+        };
         let captured = reviewed_file::ReviewedFile::capture_unless_cancelled(path.clone(), &cancel);
         let _ = slint::invoke_from_event_loop(move || match weak.upgrade() {
             Some(ui) => finish_capture(&ui, path, generation, captured),

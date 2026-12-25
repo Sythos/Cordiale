@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use crate::temp_files;
+use crate::temp_files::SCRATCH;
 
 /// How many copy jobs may run at once. More than one, so that a copy that
 /// hangs on a slow disk does not stop the next one.
@@ -87,7 +87,7 @@ impl CopyQueue {
 }
 
 /// Copies `source` to `copy` in chunks. It stops with an `Interrupted` error
-/// when it sees that `cancel` is set.
+/// when it sees that `cancel` is set or that the application closes.
 fn copy_unless_cancelled(
     source: &mut impl Read,
     copy: &mut impl Write,
@@ -95,7 +95,7 @@ fn copy_unless_cancelled(
 ) -> std::io::Result<()> {
     let mut chunk = vec![0; COPY_CHUNK];
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || SCRATCH.is_closing() {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         match source.read(&mut chunk) {
@@ -168,9 +168,7 @@ impl ReviewedFile {
             builder.suffix(suffix);
         }
         // In the private folder, so that quitting the app removes it too.
-        let folder = temp_files::private_dir()
-            .ok_or_else(|| std::io::Error::other("no private temporary folder"))?;
-        let mut copy = builder.tempfile_in(folder)?;
+        let mut copy = SCRATCH.create(|dir| builder.tempfile_in(dir))?;
         copy_unless_cancelled(&mut source, &mut copy, cancel)?;
         let copy = copy.into_temp_path();
         let fingerprint = Fingerprint::of(&copy)?;
