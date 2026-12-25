@@ -77,7 +77,7 @@ pub(crate) fn language_choice(
 }
 
 /// Shows the account language after a sign-in. `choices` is the value of
-/// [`local_choices`] at the time of the sign-in.
+/// [`local_choices`] when the sign-in started.
 pub(crate) async fn load_account_language(
     client: &GrappaClient,
     token: &str,
@@ -106,6 +106,24 @@ pub(crate) async fn load_account_language(
         dates::set_language(Some(language));
         push_date_format_examples(&ui);
     });
+}
+
+/// Saves a language that the user picked during the sign-in. The save of the
+/// pick finds no session when a second factor is still open.
+pub(crate) async fn save_choice_made_during_sign_in(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    choices: u64,
+) {
+    if local_choices() == choices {
+        return;
+    }
+    let saved = persistence::load_settings()
+        .ok()
+        .and_then(|settings| settings.language);
+    if let Some(language) = saved {
+        handle_save_account_language(state, ui, language).await;
+    }
 }
 
 /// Saves a picked language to the account. Without a session, or with an

@@ -3496,6 +3496,7 @@ async fn handle_connect(
     identifier: String,
     credential: ConnectCredential,
 ) {
+    let language_choices = local_choices();
     let server_url = normalize_server_url(&server_url);
     remember_server_url(&server_url);
 
@@ -3609,6 +3610,7 @@ async fn handle_connect(
         is_guest_attempt,
         typed_password,
         used_remembered_password,
+        language_choices,
     };
     finish_connect(state, session_events, ui, context, result).await;
 }
@@ -3622,6 +3624,8 @@ struct ConnectContext {
     is_guest_attempt: bool,
     typed_password: Option<String>,
     used_remembered_password: bool,
+    /// [`local_choices`] when the sign-in started.
+    language_choices: u64,
 }
 
 /// A password sign-in waiting for its second factor: a TOTP (or
@@ -3683,6 +3687,7 @@ async fn finish_connect(
         is_guest_attempt,
         typed_password,
         used_remembered_password,
+        language_choices,
     } = context;
 
     match result {
@@ -3893,12 +3898,12 @@ async fn finish_connect(
             // Before the first command can run, so the first Kickban uses
             // the stored form.
             load_ban_type(state, ui).await;
+            save_choice_made_during_sign_in(state, ui, language_choices).await;
 
             let prefs_client = GrappaClient::new(server_url.clone());
             let prefs_token = token.clone();
             let ui_for_prefs = ui.clone();
             let prefs_session = begin_prefs_session();
-            let language_choices = local_choices();
             tokio::spawn(async move {
                 load_account_language(
                     &prefs_client,
@@ -4652,6 +4657,7 @@ async fn handle_share_consume(
         });
         return;
     };
+    let language_choices = local_choices();
     let server_url = normalize_server_url(&server_url);
     remember_server_url(&server_url);
 
@@ -4674,6 +4680,7 @@ async fn handle_share_consume(
         is_guest_attempt,
         typed_password: None,
         used_remembered_password: false,
+        language_choices,
     };
     finish_connect(state, session_events, ui, context, result).await;
 }
@@ -4718,6 +4725,7 @@ async fn handle_recovery_sign_in(
         });
         return;
     };
+    let language_choices = local_choices();
     let server_url = normalize_server_url(&server_url);
     remember_server_url(&server_url);
 
@@ -4734,6 +4742,7 @@ async fn handle_recovery_sign_in(
         is_guest_attempt: false,
         typed_password: None,
         used_remembered_password: false,
+        language_choices,
     };
     finish_connect(state, session_events, ui, context, result).await;
 }
@@ -4891,6 +4900,7 @@ async fn handle_passkey_login(
     server_url: String,
     identifier: String,
 ) {
+    let language_choices = local_choices();
     let server_url = normalize_server_url(&server_url);
     remember_server_url(&server_url);
     let identifier = identifier.trim().to_string();
@@ -4932,6 +4942,7 @@ async fn handle_passkey_login(
         is_guest_attempt: false,
         typed_password: None,
         used_remembered_password: false,
+        language_choices,
     };
     finish_connect(state, session_events, ui, context, result).await;
 }
