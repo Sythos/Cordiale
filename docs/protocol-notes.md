@@ -1141,6 +1141,16 @@ conferma degli upload, quit/part reason, auto-away reason e debounce,
 suffisso del nick in auto-away, opt-in ai profili dei peer
 (`show-peer-profiles`) e, per rete, `dcc-auto-accept`.
 
+Le due preferenze di upload (`upload-ttl-seconds` e `upload-confirm-enabled`)
+si leggono separatamente: ognuna è in caricamento, confermata o fallita, e si
+azzera a login e logout. Una risposta senza un valore valido è un errore
+(`null` è valido solo per il TTL). Quando un valore non è noto:
+
+- conferma ignota: Cordiale chiede sempre prima di caricare;
+- TTL ignoto: Cordiale non invia `expire` e il server usa il suo default.
+
+Settings mostra «Retry» per le letture fallite.
+
 ---
 
 ## 5. Guest/visitor e ruolo admin
