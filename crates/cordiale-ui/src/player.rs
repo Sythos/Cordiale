@@ -123,9 +123,9 @@ fn audio_thread(commands: Receiver<Command>, on_event: EventSink) {
             Command::Reopen => {
                 let active = current.is_some();
                 match crate::audio_output::open_selected_sink() {
-                    Ok(sink) => {
+                    Ok((sink, output)) => {
                         stop_current(&mut current, &gate);
-                        crate::audio_output::log_opened(&sink);
+                        crate::audio_output::log_opened(&sink, &output);
                         device = Some(sink);
                         stale = false;
                     }
@@ -166,8 +166,8 @@ fn audio_thread(commands: Receiver<Command>, on_event: EventSink) {
                 tuned = Some((url.clone(), allow_local, hint, generation));
                 if device.is_none() || stale {
                     match crate::audio_output::open_selected_sink() {
-                        Ok(sink) => {
-                            crate::audio_output::log_opened(&sink);
+                        Ok((sink, output)) => {
+                            crate::audio_output::log_opened(&sink, &output);
                             device = Some(sink);
                             stale = false;
                         }
