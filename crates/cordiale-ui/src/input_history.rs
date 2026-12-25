@@ -50,23 +50,9 @@ pub(crate) struct InputHistory {
     channels: HashMap<FullKey, ChannelHistory>,
     /// Saves the lists. `None` keeps them in memory only.
     writer: Option<InputHistoryWriter>,
-}
-
-/// The saved lists of every account.
-fn load_channels(writer: &InputHistoryWriter) -> HashMap<FullKey, ChannelHistory> {
-    writer
-        .load()
-        .into_iter()
-        .map(|list| {
-            (
-                (list.account, list.network, list.channel),
-                ChannelHistory {
-                    entries: list.entries,
-                    ..ChannelHistory::default()
-                },
-            )
-        })
-        .collect()
+    /// True while the saved lists cannot be read. Nothing is saved then, so
+    /// a short list in memory does not replace a saved one.
+    unread: bool,
 }
 
 impl InputHistory {
@@ -82,10 +68,36 @@ impl InputHistory {
     /// A history that loads its lists through `writer` and saves every change
     /// through it.
     pub(crate) fn with_writer(writer: InputHistoryWriter) -> Self {
-        Self {
-            account: String::new(),
-            channels: load_channels(&writer),
+        let mut history = Self {
             writer: Some(writer),
+            ..Self::default()
+        };
+        history.restore();
+        history
+    }
+
+    /// Reads the saved lists of every account into memory. Saved entries are
+    /// older than the entries that are already in memory.
+    fn restore(&mut self) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
+        let lists = writer.load();
+        self.unread = lists.is_err();
+        match lists {
+            Ok(lists) => {
+                for list in lists {
+                    let key = (list.account, list.network, list.channel);
+                    let history = self.channels.entry(key).or_default();
+                    let mut entries = list.entries;
+                    entries.append(&mut history.entries);
+                    let extra = entries.len().saturating_sub(INPUT_HISTORY_LIMIT);
+                    entries.drain(..extra);
+                    history.entries = entries;
+                    history.cursor = None;
+                }
+            }
+            Err(error) => persistence::log_line(&format!("input history not read: {error}")),
         }
     }
 
@@ -103,7 +115,8 @@ impl InputHistory {
 
     /// Ends the session of the account: drops every cursor and unsent draft.
     /// A saved history keeps its lists, so the next account finds its own
-    /// entries without a disk read. A history in memory only drops them.
+    /// entries without a disk read. It reads again only after a failed read.
+    /// A history in memory only drops them.
     pub(crate) fn clear(&mut self) {
         self.account.clear();
         if self.writer.is_none() {
@@ -112,6 +125,9 @@ impl InputHistory {
         for history in self.channels.values_mut() {
             history.cursor = None;
             history.saved.clear();
+        }
+        if self.unread {
+            self.restore();
         }
     }
 
@@ -142,6 +158,9 @@ impl InputHistory {
         if text.trim().is_empty() || contains_secret(text) {
             return;
         }
+        if self.unread {
+            self.restore();
+        }
         let full_key = self.full_key(key);
         let history = self.channels.entry(full_key).or_default();
         history.entries.push(text.to_string());
@@ -150,7 +169,7 @@ impl InputHistory {
         }
         history.cursor = None;
         history.saved.clear();
-        if let Some(writer) = &self.writer {
+        if let Some(writer) = self.writer.as_ref().filter(|_| !self.unread) {
             writer.replace_list(&self.account, &key.0, &key.1, &history.entries);
         }
     }

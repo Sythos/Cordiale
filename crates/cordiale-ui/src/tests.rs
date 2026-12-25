@@ -8205,7 +8205,6 @@ fn chat_row_keyboard_and_mouse_selection_copy_only_the_selected_text() {
             ui.window()
                 .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
         }
-        // Slint reports the Command key on macOS as Control.
         let shortcut = Key::Control;
         let clipboard = Rc::new(RefCell::new(String::new()));
         slint::platform::set_platform(Box::new(Headless(clipboard.clone()))).unwrap();
@@ -15336,6 +15335,78 @@ fn only_a_clean_typed_address_passes_the_server_url_check() {
 }
 
 #[test]
+fn server_url_schemes_ignore_case() {
+    for (typed, expected) in [
+        ("HTTPS://irc.sythos.dev", "https://irc.sythos.dev"),
+        ("HtTpS://irc.sythos.dev/", "https://irc.sythos.dev"),
+        ("HTTP://irc.sythos.dev:6680", "http://irc.sythos.dev:6680"),
+        (
+            " Http://irc.sythos.dev:6680/grappa// ",
+            "http://irc.sythos.dev:6680/grappa",
+        ),
+    ] {
+        assert_eq!(server_url_problem(&typed_server_url(typed)), None);
+        assert_eq!(normalize_server_url(typed), expected, "{typed}");
+    }
+}
+
+#[test]
+fn server_url_without_a_scheme_gets_https_and_keeps_port_and_path() {
+    for (typed, expected) in [
+        ("localhost:4000", "https://localhost:4000"),
+        ("[::1]:4000", "https://[::1]:4000"),
+        (
+            "irc.sythos.dev:8443/grappa/",
+            "https://irc.sythos.dev:8443/grappa",
+        ),
+    ] {
+        assert_eq!(server_url_problem(&typed_server_url(typed)), None);
+        assert_eq!(normalize_server_url(typed), expected, "{typed}");
+    }
+}
+
+#[test]
+fn unsupported_server_url_schemes_are_refused() {
+    for typed in [
+        "ftp://irc.sythos.dev",
+        "WSS://irc.sythos.dev",
+        "file:///etc/hosts",
+        "http:/irc.sythos.dev",
+        "HTTPS:/irc.sythos.dev",
+        "https://HTTP://irc.sythos.dev",
+    ] {
+        assert_eq!(
+            server_url_problem(&typed_server_url(typed)),
+            Some("server-url-scheme"),
+            "{typed}"
+        );
+    }
+}
+
+#[test]
+fn rest_and_websocket_use_the_same_host_and_port() {
+    for (typed, rest, socket) in [
+        (
+            "HTTPS://irc.sythos.dev:8443/grappa",
+            "https://irc.sythos.dev:8443/grappa",
+            "wss://irc.sythos.dev:8443/grappa",
+        ),
+        (
+            "Http://localhost:4000/",
+            "http://localhost:4000",
+            "ws://localhost:4000",
+        ),
+    ] {
+        let base = normalize_server_url(typed);
+        assert_eq!(base, rest);
+        assert_eq!(
+            to_ws_url(&base),
+            format!("{socket}/socket/websocket?vsn=2.0.0&client_proto={CLIENT_PROTOCOL_VERSION}")
+        );
+    }
+}
+
+#[test]
 fn to_ws_url_upgrades_https_to_wss() {
     assert_eq!(
         to_ws_url("https://irc.sindro.me"),
@@ -19026,7 +19097,7 @@ fn saved_input_history_keeps_sixteen_entries() {
     history.flush();
     drop(history);
     let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
-    let saved = store.entries("account", "libera", "#rust");
+    let saved = store.entries("account", "libera", "#rust").unwrap();
     assert_eq!(saved.len(), 16);
     assert_eq!(saved.first().map(String::as_str), Some("entry 1"));
     assert_eq!(saved.last().map(String::as_str), Some("entry 16"));
@@ -19125,10 +19196,55 @@ fn sign_out_keeps_the_history_of_the_next_account_in_the_same_run() {
 
     let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
     assert_eq!(
-        store.entries("account-b", "libera", "#rust"),
+        store.entries("account-b", "libera", "#rust").unwrap(),
         ["one", "two", "three"]
     );
-    assert!(store.entries("account-a", "libera", "#rust").is_empty());
+    assert!(store
+        .entries("account-a", "libera", "#rust")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_failed_history_read_does_not_replace_the_saved_lists() {
+    let path = history_store_path("read-error");
+    let aside = path.with_file_name("saved.json");
+    let key = history_key("libera", "#rust");
+    let mut setup = persistent_history(&path, "account-a");
+    setup.record(&key, "one");
+    setup.bind_account("account-b");
+    setup.record(&key, "theirs");
+    setup.flush();
+    drop(setup);
+    let bytes = std::fs::read(&path).unwrap();
+
+    // A folder at the path of the file makes every read fail.
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut history = persistent_history(&path, "account-a");
+    let mut console = ServiceCommandHistory::default();
+    console.open_with(history_writer(&path), "account-a", "libera", "NickServ");
+    history.record(&key, "two");
+    history.sign_out("account-c");
+    // The writer tries the removal while the read still fails.
+    history.flush();
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    console.record("info alice");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // The next read succeeds: the saved entries stay before the new ones.
+    history.record(&key, "three");
+    history.flush();
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
+    assert_eq!(
+        store.entries("account-a", "libera", "#rust").unwrap(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(
+        store.entries("account-b", "libera", "#rust").unwrap(),
+        ["theirs"]
+    );
 }
 
 #[test]
@@ -20807,8 +20923,8 @@ fn sending_a_message_asks_for_the_focus_in_the_compose_field() {
 struct DelayedHistoryStorage(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
 
 impl cordiale_core::input_history_store::HistoryStorage for DelayedHistoryStorage {
-    fn load(&self) -> Vec<cordiale_core::input_history_store::StoredList> {
-        Vec::new()
+    fn load(&self) -> std::io::Result<Vec<cordiale_core::input_history_store::StoredList>> {
+        Ok(Vec::new())
     }
 
     fn save(
@@ -21782,4 +21898,122 @@ fn a_row_without_a_known_dcc_event_keeps_the_server_body() {
         assert_eq!(line.selectable_body, "Server body", "{row}");
         assert!(chat_row_text(&line).ends_with("Server body"), "{row}");
     }
+}
+
+const FIRST_SERVER: &str = "https://one.example.invalid";
+const SECOND_SERVER: &str = "https://two.example.invalid";
+
+/// Built at run time: no password literal in the sources.
+fn placeholder_password() -> String {
+    format!("placeholder-{}", std::process::id())
+}
+
+/// Shows the saved values of the first of two fake profiles.
+fn show_first_profile(ui: &AppWindow) {
+    ui.set_server_url(FIRST_SERVER.into());
+    ui.set_identifier("first".into());
+    fill_saved_password(ui, FIRST_SERVER, "first", &placeholder_password());
+}
+
+/// Clicks down the middle of `screen` and types one character, until the
+/// text that `read` returns changes, as a manual edit of that field does.
+fn type_in_field(ui: &AppWindow, screen: &str, read: impl Fn(&AppWindow) -> slint::SharedString) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let settle = || {
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            ui.window().take_snapshot().unwrap();
+        }
+    };
+    for y in (8..800).step_by(8) {
+        ui.set_screen(screen.into());
+        show_first_profile(ui);
+        settle();
+        let before = read(ui);
+        let position = slint::LogicalPosition::new(600., y as f32);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: "x".into() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: "x".into() });
+        settle();
+        if read(ui) != before {
+            return;
+        }
+    }
+    panic!("no field found on the {screen} screen");
+}
+
+#[test]
+fn a_manual_server_or_account_edit_clears_the_saved_password() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1200., 800.));
+    for screen in ["connect", "share", "recover"] {
+        type_in_field(&ui, screen, |ui| ui.get_server_url());
+        assert_eq!(ui.get_password(), "", "{screen}: server edit");
+        assert_eq!(ui.get_saved_password_server_url(), "");
+    }
+    for screen in ["connect", "recover"] {
+        type_in_field(&ui, screen, |ui| ui.get_identifier());
+        assert_eq!(ui.get_password(), "", "{screen}: account edit");
+        assert_eq!(ui.get_saved_password_identifier(), "");
+    }
+    // A value that the user edits is a typed value.
+    // An edit of another field empties the password, so ignore that.
+    type_in_field(&ui, "connect", |ui| {
+        let value = ui.get_password();
+        if value.is_empty() {
+            placeholder_password().into()
+        } else {
+            value
+        }
+    });
+    assert!(ui.get_password().contains('x'));
+    assert_eq!(ui.get_saved_password_server_url(), "");
+    assert_eq!(ui.get_saved_password_identifier(), "");
+}
+
+#[test]
+fn selecting_the_second_server_shows_no_password_of_the_first() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_connect_callbacks(&ui, &worker_tx);
+    show_first_profile(&ui);
+    ui.invoke_server_selected(SECOND_SERVER.into());
+    assert_eq!(ui.get_password(), "");
+    assert_eq!(ui.get_saved_password_server_url(), "");
+}
+
+#[test]
+fn connect_does_not_send_the_saved_password_of_another_profile() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    // No worker reads the channel, so nothing goes to the network.
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_connect_callbacks(&ui, &worker_tx);
+    for (server_url, identifier) in [(SECOND_SERVER, "first"), (FIRST_SERVER, "second")] {
+        show_first_profile(&ui);
+        ui.invoke_connect_requested(server_url.into(), identifier.into(), ui.get_password());
+        assert!(worker_rx.try_recv().is_err(), "{server_url} {identifier}");
+        assert_eq!(ui.get_password(), "");
+    }
+    // The owner of the value can use it, also with a trailing slash.
+    show_first_profile(&ui);
+    let typed_url = format!("{FIRST_SERVER}/");
+    ui.invoke_connect_requested(typed_url.into(), "first".into(), ui.get_password());
+    let Ok(WorkerCommand::Connect {
+        credential: ConnectCredential::FormValue(sent),
+        ..
+    }) = worker_rx.try_recv()
+    else {
+        panic!("the owner of the saved password can sign in");
+    };
+    assert_eq!(sent, placeholder_password());
 }
