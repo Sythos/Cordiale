@@ -3141,6 +3141,8 @@ async fn run_worker(
                     }
                     Some(WorkerCommand::Disconnect) => {
                         persistence::log_line("disconnect requested");
+                        // First: no retry may use the bearer of this account.
+                        stop_read_cursor_sync(&state);
                         cancel_video_shrinks(&mut state);
                         // A manual disconnect is how the user switches
                         // accounts: don't sign back in at the next launch.
@@ -3702,6 +3704,8 @@ async fn finish_connect(
     match result {
         Ok(outcome) => {
             persistence::log_line(&format!("connect succeeded: server={server_url}"));
+            // Before any state of an earlier account is replaced.
+            stop_read_cursor_sync(state);
             let mut connection_states =
                 network_connection_states_from_entries(&outcome.boot.networks);
             match client.fetch_networks(&outcome.token).await {
@@ -3769,9 +3773,6 @@ async fn finish_connect(
             // and account-wide badge; replace prior identity state before
             // opening the new Phoenix session.
             state.windows.read_cursors = read_cursors_from_me(&outcome.me.read_cursors);
-            if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
-                sync.clear();
-            }
             state.windows.badge_count = normalize_badge_count(Some(&outcome.me.badge_count));
             state.transcript.members.clear();
             state.transcript.presence_log.clear();
@@ -6175,6 +6176,19 @@ fn start_preview(
     });
 }
 
+/// Refuses a file for the locked window of a channel, which takes text only.
+/// Call it before a dialog, a copy or a request. True when refused: the
+/// status bar then gives the reason.
+fn refuse_text_only_upload(ui: &AppWindow) -> bool {
+    let refused = ui.get_current_query()
+        && ui.get_current_query_locked()
+        && cordiale_core::slash::is_channel(&ui.get_current_query_peer_nick());
+    if refused {
+        ui.set_status_kind("e2e-file-text-only".into());
+    }
+    refused
+}
+
 /// Asks for the upload when Settings says so, then hands `path` to the
 /// worker with the chosen lifetime: the paperclip, a dropped file and a
 /// paste all end here, as in Cicchetto. With the question on, the popup
@@ -6186,6 +6200,10 @@ fn confirm_and_attach(
     tx: &mpsc::UnboundedSender<WorkerCommand>,
     path: std::path::PathBuf,
 ) {
+    if refuse_text_only_upload(ui) {
+        temp_files::discard_generated(&path);
+        return;
+    }
     if ui.get_pref_upload_confirm() {
         let name = path
             .file_name()
@@ -6470,6 +6488,9 @@ const PASTE_UPLOAD_LINES: usize = 2;
 fn clipboard_upload(ui: &AppWindow) -> Option<std::path::PathBuf> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     if let Ok(image) = clipboard.get_image() {
+        if refuse_text_only_upload(ui) {
+            return None;
+        }
         let width = u32::try_from(image.width).ok()?;
         let height = u32::try_from(image.height).ok()?;
         let pixels = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())?;
@@ -6482,7 +6503,8 @@ fn clipboard_upload(ui: &AppWindow) -> Option<std::path::PathBuf> {
         return Some(path);
     }
     let text = clipboard.get_text().ok()?;
-    if text.lines().count() < PASTE_UPLOAD_LINES {
+    // A refused text is pasted as usual: only the .txt upload is off.
+    if text.lines().count() < PASTE_UPLOAD_LINES || refuse_text_only_upload(ui) {
         return None;
     }
     let answer = rfd::MessageDialog::new()
@@ -9322,7 +9344,7 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
         let sync = Arc::clone(&state.windows.read_cursor_sync);
         let client = client.clone();
         let token = token.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut failures = 0u32;
             while let Some(send) = sync
                 .lock()
@@ -9334,9 +9356,9 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                     .await
                 {
                     Ok(stored) => {
-                        let confirmed = sync
-                            .lock()
-                            .is_ok_and(|mut sync| sync.sent_ok(&key, send.message_id, stored));
+                        let confirmed = sync.lock().is_ok_and(|mut sync| {
+                            sync.sent_ok(&key, ticket, send.message_id, stored)
+                        });
                         if confirmed {
                             failures = 0;
                             continue;
@@ -9348,7 +9370,7 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                         // update ends.
                         persistence::log_line("read cursor refused: no query window");
                         if let Ok(mut sync) = sync.lock() {
-                            sync.reject(&key, send.message_id);
+                            sync.reject(&key, ticket, send.message_id);
                         }
                         continue;
                     }
@@ -9366,6 +9388,17 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                 tokio::time::sleep(delay).await;
             }
         });
+        if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
+            sync.track(task.abort_handle());
+        }
+    }
+}
+
+/// Stops the send tasks of the session and drops its unconfirmed cursors.
+/// Call it before the state of an account is removed or replaced.
+fn stop_read_cursor_sync(state: &WorkerState) {
+    if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
+        sync.clear();
     }
 }
 
@@ -14477,6 +14510,7 @@ fn end_revoked_session(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, flo
         }
     }
     state.conn.token = None;
+    stop_read_cursor_sync(state);
     let status = if flood {
         "session-severed-flood"
     } else {

@@ -191,6 +191,83 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
 }
 
 #[test]
+fn a_text_only_channel_refuses_a_file_before_the_copy() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    ui.set_current_query(true);
+    ui.set_current_query_locked(true);
+    // The paperclip and the drop zone, with and without the question.
+    for confirm in [false, true] {
+        ui.set_pref_upload_confirm(confirm);
+        ui.set_current_query_peer_nick("#chan".into());
+        ui.set_status_kind("".into());
+        assert!(refuse_text_only_upload(&ui));
+        confirm_and_attach(&ui, &tx, path.clone());
+        assert_eq!(ui.get_status_kind(), "e2e-file-text-only");
+        assert!(!ui.get_upload_confirm_open());
+        assert!(rx.try_recv().is_err());
+    }
+    // An encrypted private query takes the file.
+    ui.set_pref_upload_confirm(false);
+    ui.set_current_query_peer_nick("bob".into());
+    assert!(!refuse_text_only_upload(&ui));
+    confirm_and_attach(&ui, &tx, path.clone());
+    assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
+}
+
+/// Gives `path` to the upload of the locked window of `name` on `libera`.
+async fn attach_in_locked_window(
+    state: &mut WorkerState,
+    name: &str,
+    path: std::path::PathBuf,
+    worker: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+) {
+    state.windows.current_query = true;
+    state.windows.current_channel = Some((
+        "libera".to_string(),
+        cordiale_core::e2e_engine::locked_label(name),
+    ));
+    handle_attach_file(
+        state,
+        &slint::Weak::<AppWindow>::default(),
+        reviewed_file::ReviewedFile::unreviewed(path),
+        upload_options(0, false),
+        (worker, Arc::default()),
+    )
+    .await;
+}
+
+#[test]
+fn only_an_encrypted_private_query_posts_a_file() {
+    let (url, seen) = recording_server_with(|_| (500, ""));
+    let (mut state, dir) = key_request_state(&url);
+    state.conn.server_protocol_version = Some(e2e_files::ENCRYPTED_UPLOAD_PROTOCOL);
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    network_test_runtime().block_on(async {
+        attach_in_locked_window(&mut state, "#chan", path.clone(), &tx).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(seen.lock().expect("log").is_empty());
+
+        attach_in_locked_window(&mut state, "bob", path.clone(), &tx).await;
+        for _ in 0..500 {
+            if !seen.lock().expect("log").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    let log = seen.lock().expect("log");
+    assert_eq!(log.len(), 1);
+    assert!(log[0].0.starts_with("POST /api/uploads/encrypted "));
+}
+
+#[test]
 fn the_upload_options_follow_the_lifetime_menu_and_the_shrink_switch() {
     assert_eq!(
         upload_options(0, false),
@@ -22112,6 +22189,35 @@ fn a_row_without_a_known_dcc_event_keeps_the_server_body() {
         assert_eq!(line.selectable_body, "Server body", "{row}");
         assert!(chat_row_text(&line).ends_with("Server body"), "{row}");
     }
+}
+
+#[test]
+fn ending_the_session_stops_the_read_cursor_retry() {
+    let (url, log) = recording_server_with(|_| (503, "{}"));
+    let runtime = network_test_runtime();
+    let _guard = runtime.enter();
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(url));
+    state.conn.token = Some("test-token".to_string());
+    assert!(write_back_read_cursor_through(&mut state, "net", "#a", 10));
+    runtime.block_on(async {
+        for _ in 0..500 {
+            if !log.lock().expect("log").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    assert_eq!(log.lock().expect("log").len(), 1);
+
+    stop_read_cursor_sync(&state);
+    state = WorkerState::new();
+    // Longer than the delay before the first retry.
+    let wait = read_cursor_sync::retry_delay(1) + std::time::Duration::from_millis(500);
+    runtime.block_on(async { tokio::time::sleep(wait).await });
+
+    assert_eq!(log.lock().expect("log").len(), 1);
+    assert!(state.windows.read_cursors.is_empty());
 }
 
 const FIRST_SERVER: &str = "https://one.example.invalid";
