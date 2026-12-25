@@ -3249,6 +3249,10 @@ msgid "Please include these details when you open an issue:"
 msgstr "Inclus ces détails quand tu signales un problème :"
 
 msgctxt "AppWindow"
+msgid "The server address must start with one http:// or https:// scheme, or with no scheme."
+msgstr "L'adresse du serveur doit commencer par un seul schéma http:// ou https://, ou ne pas avoir de schéma."
+
+msgctxt "AppWindow"
 msgid "The server address is not valid. Remove any user name, password, query or fragment from it."
 msgstr "L'adresse du serveur n'est pas valide. Retire le nom d'utilisateur, le mot de passe, la requête ou le fragment."
 
