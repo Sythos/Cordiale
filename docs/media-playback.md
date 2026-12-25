@@ -1,7 +1,9 @@
 # Riproduzione audio e video: misure, tarature e prove a mano
 
-Il lettore (`crates/cordiale-ui/src/media_player.rs`) decodifica in Rust puro.
-La decodifica hardware è opzionale (`media_hw.rs`, feature `hw-decode`).
+Il percorso software del lettore (`crates/cordiale-ui/src/media_player.rs`)
+decodifica in Rust puro. La decodifica hardware del video è opzionale e usa
+FFmpeg (`media_hw.rs`, feature `hw-decode`): non tutti i pacchetti la
+includono (sezione «Pacchetti di rilascio»).
 
 ## Come è fatta la riproduzione
 
