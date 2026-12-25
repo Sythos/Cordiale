@@ -107,6 +107,45 @@ pub mod video_processing;
 pub mod websocket;
 pub mod wire_event;
 
+/// Runs two copies of the file tests at the same time (issue #1128).
+#[cfg(test)]
+mod temp_isolation_tests {
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn two_copies_of_the_file_tests_pass_and_leave_no_files() {
+        // Both copies get the same temp folder, so a shared name collides.
+        let temp = tempfile::tempdir().expect("test folder");
+        let copy = || {
+            Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "credentials::tests::",
+                    "input_history_store::tests::",
+                    "persistence::tests::",
+                ])
+                .env("TMPDIR", temp.path())
+                .env("TMP", temp.path())
+                .env("TEMP", temp.path())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start a copy")
+        };
+
+        for child in [copy(), copy()] {
+            let output = child.wait_with_output().expect("wait for a copy");
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{report}");
+            assert!(!report.contains("running 0 tests"), "{report}");
+        }
+        let left: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("read the temp folder")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

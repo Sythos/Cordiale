@@ -550,18 +550,16 @@ impl InputHistoryWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn scratch_path(name: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "cordiale-input-history-{name}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("scratch dir");
-        dir.join(FILE_NAME)
+    /// A history file path in a new folder. The folder is removed when the
+    /// first value is dropped.
+    fn scratch_path(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("cordiale-input-history-{name}-"))
+            .tempdir()
+            .expect("scratch dir");
+        let path = dir.path().join(FILE_NAME);
+        (dir, path)
     }
 
     fn list(account: &str, channel: &str, entries: &[&str]) -> StoredList {
@@ -575,7 +573,8 @@ mod tests {
 
     #[test]
     fn saved_lists_load_again() {
-        let store = InputHistoryStore::at(scratch_path("roundtrip"));
+        let (_dir, path) = scratch_path("roundtrip");
+        let store = InputHistoryStore::at(path);
         let lists = vec![
             list("a", "#rust", &["one", "two"]),
             list("b", "#go", &["x"]),
@@ -586,7 +585,8 @@ mod tests {
 
     #[test]
     fn a_missing_file_gives_no_lists() {
-        let store = InputHistoryStore::at(scratch_path("missing"));
+        let (_dir, path) = scratch_path("missing");
+        let store = InputHistoryStore::at(path);
         assert!(store.load().expect("load").is_empty());
         store.forget_account("a").expect("forget");
         assert!(!store.path().exists());
@@ -605,7 +605,7 @@ mod tests {
 
     #[test]
     fn a_damaged_file_is_set_aside_and_no_profile_is_lost() {
-        let path = scratch_path("damaged");
+        let (_dir, path) = scratch_path("damaged");
         let store = InputHistoryStore::at(path.clone());
         let kept = path.with_file_name("input_history.json.corrupt");
         type Mutation = fn(&InputHistoryStore) -> io::Result<()>;
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn a_damaged_file_stays_when_it_cannot_be_set_aside() {
-        let path = scratch_path("blocked");
+        let (_dir, path) = scratch_path("blocked");
         let store = InputHistoryStore::at(path.clone());
         // A full folder blocks the move to `input_history.json.corrupt`.
         let blocker = path.with_file_name("input_history.json.corrupt");
@@ -642,7 +642,7 @@ mod tests {
     fn a_read_error_does_not_delete_or_replace_the_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        let path = scratch_path("unreadable");
+        let (_dir, path) = scratch_path("unreadable");
         let store = InputHistoryStore::at(path.clone());
         store
             .save(&[list("a", "#rust", &["one"]), list("b", "#go", &["two"])])
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn load_applies_the_limit_and_drops_secrets() {
-        let path = scratch_path("limit");
+        let (_dir, path) = scratch_path("limit");
         let store = InputHistoryStore::at(path.clone());
         let many: Vec<String> = (0..20).map(|index| format!("entry {index}")).collect();
         let mut stored = list("a", "#rust", &[]);
@@ -689,7 +689,8 @@ mod tests {
 
     #[test]
     fn saving_no_list_removes_the_file() {
-        let store = InputHistoryStore::at(scratch_path("remove"));
+        let (_dir, path) = scratch_path("remove");
+        let store = InputHistoryStore::at(path);
         store.save(&[list("a", "#rust", &["one"])]).expect("save");
         assert!(store.path().exists());
         store.save(&[]).expect("save");
@@ -699,7 +700,8 @@ mod tests {
 
     #[test]
     fn one_list_is_replaced_and_one_account_is_forgotten() {
-        let store = InputHistoryStore::at(scratch_path("replace"));
+        let (_dir, path) = scratch_path("replace");
+        let store = InputHistoryStore::at(path);
         let entry = |text: &str| vec![text.to_string()];
         store
             .replace_list("a", "libera", "#rust", &entry("one"))
@@ -725,7 +727,8 @@ mod tests {
 
     #[test]
     fn replace_list_keeps_the_newest_entries_and_no_secret() {
-        let store = InputHistoryStore::at(scratch_path("replace-limit"));
+        let (_dir, path) = scratch_path("replace-limit");
+        let store = InputHistoryStore::at(path);
         let mut entries: Vec<String> = (0..17).map(|index| format!("entry {index}")).collect();
         entries.push("/msg NickServ identify pw".into());
         store

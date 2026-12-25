@@ -1513,8 +1513,8 @@ mod tests {
 
     #[test]
     fn log_line_to_appends_a_timestamped_line() {
-        let path = std::env::temp_dir().join("cordiale-test-log-line-appends.log");
-        let _ = fs::remove_file(&path);
+        let scratch = scratch_dir("log-line-appends");
+        let path = scratch.path().join("cordiale.log");
 
         log_line_to(&path, "first line");
         log_line_to(&path, "second line");
@@ -1524,8 +1524,6 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].ends_with("] first line"));
         assert!(lines[1].ends_with("] second line"));
-
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -1601,7 +1599,8 @@ mod tests {
 
     #[test]
     fn a_late_theme_update_keeps_the_settings_saved_while_it_waited() {
-        let dir = scratch_dir("theme-update-keeps-settings");
+        let scratch = scratch_dir("theme-update-keeps-settings");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
         update_file(&path, |settings| settings.font_size_percent = 100);
 
@@ -1632,12 +1631,13 @@ mod tests {
             (window.width, window.height, window.x, window.y),
             (Some(1000), Some(700), Some(12), Some(34))
         );
-        assert_eq!(entry_names(&dir), vec!["settings.json".to_string()]);
+        assert_eq!(entry_names(dir), vec!["settings.json".to_string()]);
     }
 
     #[test]
     fn overlapping_theme_updates_end_with_the_last_one_applied() {
-        let dir = scratch_dir("theme-update-overlap");
+        let scratch = scratch_dir("theme-update-overlap");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
 
         update_file(&path, |settings| {
@@ -1659,7 +1659,8 @@ mod tests {
         let set_volume = |settings: &mut Settings| settings.radio_volume = 33;
 
         for (name, theme_first) in [("update-order-a", true), ("update-order-b", false)] {
-            let dir = scratch_dir(name);
+            let scratch = scratch_dir(name);
+            let dir = scratch.path();
             let path = dir.join("settings.json");
             if theme_first {
                 update_file(&path, set_theme);
@@ -1672,13 +1673,13 @@ mod tests {
             let saved: Settings = load_json_from(&path).expect("reload");
             assert_eq!(saved.color_theme.as_deref(), Some("server"));
             assert_eq!(saved.radio_volume, 33);
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
     #[test]
     fn concurrent_updates_do_not_lose_each_other() {
-        let dir = scratch_dir("theme-update-threads");
+        let scratch = scratch_dir("theme-update-threads");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
         update_file(&path, |_| {});
 
@@ -1716,20 +1717,21 @@ mod tests {
 
     #[test]
     fn an_update_with_no_settings_file_starts_from_the_default() {
-        let dir = scratch_dir("update-missing");
+        let scratch = scratch_dir("update-missing");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
         let mut saved = false;
 
         guarded_update(&path, &mut saved).expect("update");
 
         assert!(saved);
-        assert!(entry_names(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
+        assert!(entry_names(dir).is_empty());
     }
 
     #[test]
     fn invalid_utf8_is_set_aside_and_never_overwritten() {
-        let dir = scratch_dir("update-invalid-utf8");
+        let scratch = scratch_dir("update-invalid-utf8");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
         let bytes: &[u8] = b"{\"language\": \"\xff\xfe\"}";
         fs::write(&path, bytes).expect("seed");
@@ -1743,12 +1745,12 @@ mod tests {
             bytes
         );
         assert!(!path.exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_unreadable_settings_file_stops_the_update() {
-        let dir = scratch_dir("update-unreadable");
+        let scratch = scratch_dir("update-unreadable");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
         // A folder in place of the file: reading it fails, it is not missing.
         fs::create_dir(&path).expect("seed folder");
@@ -1760,12 +1762,12 @@ mod tests {
         assert!(matches!(result, Err(PersistenceError::Io(_))));
         assert!(!saved);
         assert_eq!(fs::read_to_string(path.join("keep")).expect("kept"), "x");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_failed_recovery_stops_the_update_and_keeps_the_file() {
-        let dir = scratch_dir("update-recovery-fails");
+        let scratch = scratch_dir("update-recovery-fails");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
         fs::write(&path, "{\"theme\": \"da").expect("seed");
         // A full folder blocks the move to `settings.json.corrupt`.
@@ -1779,7 +1781,6 @@ mod tests {
         assert!(matches!(result, Err(PersistenceError::Json(_))));
         assert!(!saved);
         assert_eq!(fs::read_to_string(&path).expect("kept"), "{\"theme\": \"da");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `update_servers_file_with` on `path`, with the loader and the writer
@@ -1807,7 +1808,8 @@ mod tests {
 
     #[test]
     fn a_profile_update_with_no_servers_file_creates_a_valid_one() {
-        let dir = scratch_dir("servers-missing");
+        let scratch = scratch_dir("servers-missing");
+        let dir = scratch.path();
         let path = dir.join("servers.json");
 
         remember_one(&path, "alice").expect("update");
@@ -1817,12 +1819,12 @@ mod tests {
         assert_eq!(saved.servers.len(), 1);
         assert_eq!(saved.profiles.len(), 1);
         assert_eq!(saved.selected_profile_identifier.as_deref(), Some("alice"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_read_error_stops_the_profile_update_and_keeps_the_file() {
-        let dir = scratch_dir("servers-read-error");
+        let scratch = scratch_dir("servers-read-error");
+        let dir = scratch.path();
         let path = dir.join("servers.json");
         remember_one(&path, "alice").expect("seed");
         let original = fs::read(&path).expect("original");
@@ -1838,12 +1840,12 @@ mod tests {
 
         assert!(matches!(result, Err(PersistenceError::Io(_))));
         assert_eq!(fs::read(&path).expect("kept"), original);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_unreadable_servers_file_stops_the_profile_update() {
-        let dir = scratch_dir("servers-unreadable");
+        let scratch = scratch_dir("servers-unreadable");
+        let dir = scratch.path();
         let path = dir.join("servers.json");
         // A folder in place of the file: reading it fails, it is not missing.
         fs::create_dir(&path).expect("seed folder");
@@ -1853,13 +1855,13 @@ mod tests {
 
         assert!(matches!(result, Err(PersistenceError::Io(_))));
         assert_eq!(fs::read_to_string(path.join("keep")).expect("kept"), "x");
-        assert_eq!(entry_names(&dir), vec!["servers.json".to_string()]);
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(entry_names(dir), vec!["servers.json".to_string()]);
     }
 
     #[test]
     fn a_damaged_servers_file_that_cannot_be_set_aside_stays_unchanged() {
-        let dir = scratch_dir("servers-recovery-fails");
+        let scratch = scratch_dir("servers-recovery-fails");
+        let dir = scratch.path();
         let path = dir.join("servers.json");
         fs::write(&path, "{\"servers\": [").expect("seed");
         // A full folder blocks the move to `servers.json.corrupt`.
@@ -1871,12 +1873,12 @@ mod tests {
 
         assert!(matches!(result, Err(PersistenceError::Json(_))));
         assert_eq!(fs::read_to_string(&path).expect("kept"), "{\"servers\": [");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_damaged_servers_file_is_set_aside_before_the_update() {
-        let dir = scratch_dir("servers-set-aside");
+        let scratch = scratch_dir("servers-set-aside");
+        let dir = scratch.path();
         let path = dir.join("servers.json");
         fs::write(&path, "{\"servers\": [").expect("seed");
 
@@ -1888,12 +1890,12 @@ mod tests {
         );
         let saved: ServersFile = load_json_from(&path).expect("reload");
         assert_eq!(saved.profiles.len(), 1);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn concurrent_profile_updates_do_not_lose_each_other() {
-        let dir = scratch_dir("servers-threads");
+        let scratch = scratch_dir("servers-threads");
+        let dir = scratch.path();
         let path = dir.join("servers.json");
 
         let threads: Vec<_> = (0..8)
@@ -1911,23 +1913,23 @@ mod tests {
         let saved: ServersFile = load_json_from(&path).expect("reload");
         assert_eq!(saved.profiles.len(), 8);
         assert_eq!(saved.servers.len(), 1);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_update_that_changes_nothing_writes_nothing() {
-        let dir = scratch_dir("servers-no-change");
+        let scratch = scratch_dir("servers-no-change");
+        let dir = scratch.path();
         let path = dir.join("servers.json");
 
         update_servers_at(&path, |_| {}).expect("update");
 
-        assert!(entry_names(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
+        assert!(entry_names(dir).is_empty());
     }
 
     #[test]
     fn an_update_reads_the_old_file_only_when_the_current_one_is_missing() {
-        let dir = scratch_dir("update-read-path");
+        let scratch = scratch_dir("update-read-path");
+        let dir = scratch.path();
         let primary = dir.join("servers.json");
         let old = dir.join("old-servers.json");
         fs::write(&old, "old").expect("seed old");
@@ -1942,15 +1944,15 @@ mod tests {
         // A file used as a folder: an access error, not a missing file.
         #[cfg(unix)]
         assert!(read_path_for_update(&primary.join("x"), Some(&old)).is_err());
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    /// An empty, uniquely named folder under the system temp dir.
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cordiale-test-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
+    /// An empty, uniquely named folder under the system temp dir. It is
+    /// removed when the returned value is dropped.
+    fn scratch_dir(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("cordiale-test-{name}-"))
+            .tempdir()
+            .expect("create scratch dir")
     }
 
     fn entry_names(dir: &Path) -> Vec<String> {
@@ -1970,21 +1972,21 @@ mod tests {
 
     #[test]
     fn write_atomic_creates_then_replaces_a_file_without_leftovers() {
-        let dir = scratch_dir("atomic-replace");
+        let scratch = scratch_dir("atomic-replace");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
 
         write_atomic(&path, b"one").expect("first write");
         assert_eq!(fs::read_to_string(&path).expect("read"), "one");
         write_atomic(&path, b"two").expect("second write");
         assert_eq!(fs::read_to_string(&path).expect("read"), "two");
-        assert_eq!(entry_names(&dir), ["settings.json"]);
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(entry_names(dir), ["settings.json"]);
     }
 
     #[test]
     fn write_atomic_keeps_the_old_file_when_the_rename_fails() {
-        let dir = scratch_dir("atomic-rename-fails");
+        let scratch = scratch_dir("atomic-rename-fails");
+        let dir = scratch.path();
         let path = dir.join("servers.json");
         fs::write(&path, "old").expect("seed file");
 
@@ -1994,22 +1996,19 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).expect("read"), "old");
-        assert_eq!(entry_names(&dir), ["servers.json"]);
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(entry_names(dir), ["servers.json"]);
     }
 
     #[test]
     fn write_atomic_removes_its_temp_file_when_the_target_cannot_be_replaced() {
-        let dir = scratch_dir("atomic-target-is-dir");
+        let scratch = scratch_dir("atomic-target-is-dir");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
         fs::create_dir(&path).expect("directory in the way");
 
         assert!(write_atomic(&path, b"data").is_err());
         assert!(path.is_dir());
-        assert_eq!(entry_names(&dir), ["settings.json"]);
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(entry_names(dir), ["settings.json"]);
     }
 
     #[cfg(unix)]
@@ -2020,7 +2019,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn write_atomic_makes_the_file_private_even_over_a_looser_one() {
-        let dir = scratch_dir("atomic-mode");
+        let scratch = scratch_dir("atomic-mode");
+        let dir = scratch.path();
         let path = dir.join("credentials.json");
         fs::write(&path, "old").expect("seed file");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("loosen");
@@ -2031,14 +2031,13 @@ mod tests {
         let fresh = dir.join("fresh.json");
         write_atomic(&fresh, b"data").expect("write new file");
         assert_eq!(mode_of(&fresh), 0o600);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn create_private_dir_all_makes_every_new_level_private() {
-        let dir = scratch_dir("private-dir");
+        let scratch = scratch_dir("private-dir");
+        let dir = scratch.path();
         let nested = dir.join("a").join("b");
 
         create_private_dir_all(&nested).expect("create");
@@ -2046,45 +2045,42 @@ mod tests {
 
         assert_eq!(mode_of(&dir.join("a")), 0o700);
         assert_eq!(mode_of(&nested), 0o700);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn log_line_to_creates_a_private_log_file() {
-        let dir = scratch_dir("private-log");
+        let scratch = scratch_dir("private-log");
+        let dir = scratch.path();
         let path = dir.join("cordiale.log");
 
         log_line_to(&path, "hello");
 
         assert_eq!(mode_of(&path), 0o600);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn tighten_permissions_in_fixes_an_existing_folder_and_its_files() {
-        let dir = scratch_dir("tighten");
+        let scratch = scratch_dir("tighten");
+        let dir = scratch.path();
         let file = dir.join("credentials.json");
         fs::write(&file, "{}").expect("seed file");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("loosen file");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("loosen dir");
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).expect("loosen dir");
 
-        let failures = tighten_permissions_in(&dir);
+        let failures = tighten_permissions_in(dir);
 
         assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(mode_of(&dir), 0o700);
+        assert_eq!(mode_of(dir), 0o700);
         assert_eq!(mode_of(&file), 0o600);
         assert!(tighten_permissions_in(&dir.join("missing")).is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_corrupt_file_is_set_aside_instead_of_being_lost() {
-        let dir = scratch_dir("corrupt");
+        let scratch = scratch_dir("corrupt");
+        let dir = scratch.path();
         let path = dir.join("settings.json");
         fs::write(&path, "{\"theme\": \"da").expect("seed a truncated file");
 
@@ -2100,8 +2096,6 @@ mod tests {
             load_json_from::<Settings>(&path).expect("default"),
             Settings::default()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Base folders shaped like Linux's, under a fake home that is never touched.
@@ -2207,10 +2201,10 @@ mod tests {
     }
 
     /// A scratch home with an old `.cordiale` folder in it, and Linux-style
-    /// bases hanging off that home. Returns the scratch root to clean up.
-    fn scratch_home(name: &str) -> (PathBuf, Bases) {
+    /// bases hanging off that home. Keep the scratch root alive during the test.
+    fn scratch_home(name: &str) -> (tempfile::TempDir, Bases) {
         let root = scratch_dir(name);
-        let home = root.join("home");
+        let home = root.path().join("home");
         let bases = Bases {
             home: home.clone(),
             config: home.join(".config"),
@@ -2234,7 +2228,7 @@ mod tests {
 
     #[test]
     fn the_old_folder_moves_to_the_standard_folders() {
-        let (root, bases) = scratch_home("migrate-clean");
+        let (_root, bases) = scratch_home("migrate-clean");
         let old = bases.home.join(LEGACY_DIR_NAME);
         write_files(
             &old,
@@ -2270,13 +2264,11 @@ mod tests {
             assert_eq!(mode_of(&standard.config.join("settings.json")), 0o600);
             assert_eq!(mode_of(&standard.data.join("credentials.json")), 0o600);
         }
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_half_finished_move_is_completed() {
-        let (root, bases) = scratch_home("migrate-half");
+        let (_root, bases) = scratch_home("migrate-half");
         let old = bases.home.join(LEGACY_DIR_NAME);
         let standard = Layout::standard(Platform::Linux, &bases);
         write_files(&old, &[("settings.json", "S"), ("servers.json", "V")]);
@@ -2289,13 +2281,11 @@ mod tests {
         assert_eq!(read(&standard.config.join("settings.json")), "S");
         assert_eq!(read(&standard.config.join("servers.json")), "V");
         assert!(!old.exists());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_newer_file_in_the_new_folder_is_never_overwritten() {
-        let (root, bases) = scratch_home("migrate-newer");
+        let (_root, bases) = scratch_home("migrate-newer");
         let old = bases.home.join(LEGACY_DIR_NAME);
         let standard = Layout::standard(Platform::Linux, &bases);
         write_files(&old, &[("settings.json", "older"), ("servers.json", "V")]);
@@ -2308,13 +2298,11 @@ mod tests {
         assert_eq!(read(&standard.config.join("servers.json")), "V");
         assert_eq!(read(&old.join("settings.json")), "older");
         assert!(!old.join("servers.json").exists());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_failed_move_keeps_the_old_folder_in_use_and_undoes_its_copies() {
-        let (root, bases) = scratch_home("migrate-fails");
+        let (_root, bases) = scratch_home("migrate-fails");
         let old = bases.home.join(LEGACY_DIR_NAME);
         write_files(
             &old,
@@ -2336,13 +2324,11 @@ mod tests {
         let standard = Layout::standard(Platform::Linux, &bases);
         assert!(!standard.config.join("settings.json").exists());
         assert!(read(&old.join(LOG_FILE_NAME)).contains("could not move"));
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn nothing_to_move_changes_nothing() {
-        let (root, bases) = scratch_home("migrate-nothing");
+        let (_root, bases) = scratch_home("migrate-nothing");
         let standard = Layout::standard(Platform::Linux, &bases);
 
         let storage = resolve(Platform::Linux, bases);
@@ -2351,13 +2337,12 @@ mod tests {
         assert_eq!(storage.note, None);
         assert!(!standard.config.exists());
         assert_eq!(MigrationSummary::default().log_message(), None);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_file_missing_in_the_new_folder_is_read_from_the_old_one() {
-        let dir = scratch_dir("read-fallback");
+        let scratch = scratch_dir("read-fallback");
+        let dir = scratch.path();
         let new = dir.join("new.json");
         let old = dir.join("old.json");
         fs::write(&old, "old").expect("seed old file");
@@ -2368,13 +2353,12 @@ mod tests {
         assert_eq!(read_path(&new, Some(&old)), new);
         fs::remove_file(&old).expect("remove old file");
         assert_eq!(read_path(&new, Some(&old)), new);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rotation_moves_a_log_past_the_limit_and_replaces_the_previous_one() {
-        let dir = scratch_dir("log-rotate");
+        let scratch = scratch_dir("log-rotate");
+        let dir = scratch.path();
         let log = dir.join("cordiale.log");
         let previous = dir.join("cordiale.log.1");
         fs::write(&previous, "ancient").expect("seed previous log");
@@ -2388,13 +2372,12 @@ mod tests {
         assert!(!log.exists());
         assert_eq!(read(&previous), "0123456789");
         rotate_log_if_over(&log, 9);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_log_stays_bounded_and_keeps_the_newest_lines() {
-        let dir = scratch_dir("log-bounded");
+        let scratch = scratch_dir("log-bounded");
+        let dir = scratch.path();
         let log = dir.join("cordiale.log");
         let previous = dir.join("cordiale.log.1");
 
@@ -2409,13 +2392,12 @@ mod tests {
             // The limit plus the one line that tipped it over.
             assert!(contents.len() <= 100 + 30, "{}", contents.len());
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_write_that_does_not_check_the_size_never_rotates() {
-        let dir = scratch_dir("log-unchecked");
+        let scratch = scratch_dir("log-unchecked");
+        let dir = scratch.path();
         let log = dir.join("cordiale.log");
         fs::write(&log, "x".repeat(500)).expect("seed log");
 
@@ -2423,8 +2405,6 @@ mod tests {
 
         assert!(!dir.join("cordiale.log.1").exists());
         assert!(read(&log).ends_with("one more\n"));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2439,7 +2419,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_rotated_log_and_its_replacement_are_both_private() {
-        let dir = scratch_dir("log-rotate-private");
+        let scratch = scratch_dir("log-rotate-private");
+        let dir = scratch.path();
         let log = dir.join("cordiale.log");
 
         write_log_line(&log, "first", Some(1));
@@ -2447,7 +2428,5 @@ mod tests {
 
         assert_eq!(mode_of(&log), 0o600);
         assert_eq!(mode_of(&dir.join("cordiale.log.1")), 0o600);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
