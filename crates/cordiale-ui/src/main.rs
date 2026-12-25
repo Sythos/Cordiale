@@ -110,7 +110,7 @@ use cordiale_core::client::{
 use cordiale_core::credentials::{
     resolve_credential_store, CredentialStore, KeyringCredentialStore,
 };
-use cordiale_core::domain::AuthMethod;
+use cordiale_core::domain::{AuthMethod, Profile};
 use cordiale_core::isupport::{parse_isupport_changed, IsupportState};
 use cordiale_core::passkey_origin::{check_override, passkey_origin, OverrideCheck};
 use cordiale_core::persistence::{self, Theme};
@@ -15573,6 +15573,26 @@ fn remember_profile(server_url: &str, identifier: &str, bearer: &str) {
     }));
 }
 
+/// The saved profile for `server_url`, shared by the form prefill and the
+/// automatic sign-in. It is the remembered profile that
+/// `selected_profile_identifier` names. Fallback: when this server has no
+/// such profile, it is the first remembered profile of the server.
+fn select_saved_profile<'a>(
+    file: &'a persistence::ServersFile,
+    server_url: &str,
+) -> Option<&'a Profile> {
+    let remembered = || {
+        file.profiles
+            .iter()
+            .filter(|profile| profile.server_base_url == server_url && profile.remembered)
+    };
+    remembered()
+        .find(|profile| {
+            file.selected_profile_identifier.as_deref() == Some(profile.identifier.as_str())
+        })
+        .or_else(|| remembered().next())
+}
+
 /// Anonymous visitor bearers are kept apart from account profiles. This
 /// lets a returning guest reclaim the same nickname without adding a guest
 /// to `servers.json` or replacing an account credential with the same name.
@@ -15627,8 +15647,9 @@ fn known_servers_model() -> slint::ModelRc<slint::SharedString> {
     Rc::new(slint::VecModel::from(urls)).into()
 }
 
-/// Pre-fills the identifier for the last remembered profile on `server_url`,
-/// and the password field from the login password kept in the OS keyring.
+/// Pre-fills the identifier of the saved profile for `server_url` (see
+/// `select_saved_profile`), and the password field from the login password
+/// kept in the OS keyring.
 /// The stored bearer is never shown; it is used by the saved-profile
 /// sign-in and by the automatic sign-in at launch.
 fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
@@ -15636,11 +15657,7 @@ fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
     ui.set_saved_profile_identifier("".into());
     ui.set_saved_profile_server_url("".into());
     let file = persistence::load_servers_file().unwrap_or_default();
-    let Some(profile) = file
-        .profiles
-        .iter()
-        .find(|profile| profile.server_base_url == server_url && profile.remembered)
-    else {
+    let Some(profile) = select_saved_profile(&file, server_url) else {
         return;
     };
 
@@ -15800,15 +15817,12 @@ fn forget_login_password(server_url: &str, identifier: &str) {
     let _ = KeyringCredentialStore.delete_secret(&login_password_service(server_url), identifier);
 }
 
-/// The remembered profile to sign in with at launch on `server_url`: one
-/// with a stored bearer or a kept login password.
+/// The identifier to sign in with at launch on `server_url`: the one of the
+/// saved profile (see `select_saved_profile`), if it has a stored bearer or a
+/// kept login password.
 fn auto_connect_identifier(server_url: &str) -> Option<String> {
     let file = persistence::load_servers_file().unwrap_or_default();
-    let profile = file.profiles.iter().find(|profile| {
-        profile.server_base_url == server_url
-            && profile.remembered
-            && file.selected_profile_identifier.as_deref() == Some(profile.identifier.as_str())
-    })?;
+    let profile = select_saved_profile(&file, server_url)?;
     let has_bearer = matches!(
         remembered_profile_credential(server_url, &profile.identifier),
         RememberedProfileCredential::Bearer(_)
