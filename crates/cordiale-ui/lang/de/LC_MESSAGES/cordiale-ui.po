@@ -4954,3 +4954,27 @@ msgstr "Der Name des IRC-Servers wurde nicht gefunden"
 msgctxt "AppWindow"
 msgid "The connection was closed"
 msgstr "Die Verbindung wurde geschlossen"
+
+msgctxt "AppWindow"
+msgid "Reading the on-connect commands..."
+msgstr "Verbindungsbefehle werden gelesen..."
+
+msgctxt "AppWindow"
+msgid "Cannot read the on-connect commands. Select the network again."
+msgstr "Die Verbindungsbefehle können nicht gelesen werden. Wähle das Netzwerk erneut aus."
+
+msgctxt "AppWindow"
+msgid "Saving the on-connect commands..."
+msgstr "Verbindungsbefehle werden gespeichert..."
+
+msgctxt "AppWindow"
+msgid "The server saved the on-connect commands."
+msgstr "Der Server hat die Verbindungsbefehle gespeichert."
+
+msgctxt "AppWindow"
+msgid "Cannot save the on-connect commands. Your text stays here. Try again."
+msgstr "Die Verbindungsbefehle können nicht gespeichert werden. Dein Text bleibt hier. Versuche es erneut."
+
+msgctxt "AppWindow"
+msgid "Cannot save the on-connect commands of {}."
+msgstr "Die Verbindungsbefehle von {} können nicht gespeichert werden."

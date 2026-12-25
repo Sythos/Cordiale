@@ -21867,7 +21867,9 @@ fn selecting_the_same_network_keeps_the_identity_edits() {
     let (ui, mut worker_rx, _tx) = identity_window_with_edits();
     ui.invoke_settings_network_selected("libera".into());
     match worker_rx.try_recv() {
-        Ok(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
+        Ok(WorkerCommand::SettingsNetworkSelected {
+            network, leaving, ..
+        }) => {
             assert_eq!(network, "libera");
             let (from, draft) = leaving.expect("the shown form is kept");
             assert_eq!(from, "libera");
@@ -21896,7 +21898,9 @@ fn selecting_another_network_resets_the_identity_edits() {
     let (ui, mut worker_rx, _tx) = identity_window_with_edits();
     ui.invoke_settings_network_selected("oftc".into());
     match worker_rx.try_recv() {
-        Ok(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
+        Ok(WorkerCommand::SettingsNetworkSelected {
+            network, leaving, ..
+        }) => {
             assert_eq!(network, "oftc");
             let (from, draft) = leaving.expect("the shown form is kept");
             assert_eq!(from, "libera");
@@ -22784,4 +22788,228 @@ fn connect_does_not_send_the_saved_password_of_another_profile() {
         panic!("the owner of the saved password can sign in");
     };
     assert_eq!(sent, placeholder_password());
+}
+
+/// The Settings window, a signed-in worker state and a mock API.
+struct PerformHarness {
+    ui: AppWindow,
+    commands: tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+    state: WorkerState,
+    server: wiremock::MockServer,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl PerformHarness {
+    fn new() -> Self {
+        set_headless_software_platform();
+        let ui = AppWindow::new().unwrap();
+        let (worker_tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let server = runtime.block_on(wiremock::MockServer::start());
+        let mut state = channel_link_state(&server.uri());
+        state.conn.identifier = Some("alice".to_string());
+        Self {
+            ui,
+            commands,
+            state,
+            server,
+            runtime,
+        }
+    }
+
+    /// Answers `method` on the list of `network`, in place of older answers
+    /// of the same request.
+    fn answer(&self, method: &str, network: &str, status: u16, list: &str) {
+        let response = wiremock::ResponseTemplate::new(status)
+            .set_body_json(serde_json::json!({ "perform_list": list }));
+        self.runtime.block_on(
+            wiremock::Mock::given(wiremock::matchers::method(method))
+                .and(wiremock::matchers::path(format!(
+                    "/networks/{network}/perform"
+                )))
+                .respond_with(response)
+                .mount(&self.server),
+        );
+    }
+
+    fn click(&self, network: &str) {
+        self.ui.invoke_settings_network_selected(network.into());
+    }
+
+    /// The worker takes the next queued selection and reads the list.
+    fn read(&mut self) -> PerformLoad {
+        let Ok(WorkerCommand::SettingsNetworkSelected {
+            network, perform, ..
+        }) = self.commands.try_recv()
+        else {
+            panic!("expected SettingsNetworkSelected");
+        };
+        note_perform_selection(&mut self.state, perform);
+        self.state.prefs.settings_network = Some(network);
+        self.runtime
+            .block_on(load_perform(&mut self.state))
+            .expect("a signed-in load")
+    }
+
+    fn show(&mut self) {
+        let load = self.read();
+        apply_perform_load(&self.ui, load);
+    }
+
+    fn type_text(&self, text: &str) {
+        self.ui.set_perform_text(text.into());
+        self.ui.set_perform_edited(true);
+    }
+
+    fn click_save(&self) {
+        self.ui
+            .invoke_perform_save_requested(self.ui.get_perform_text());
+    }
+
+    /// The worker takes the next queued save and sends it.
+    fn send_save(&mut self) -> PerformSaveReply {
+        let Ok(WorkerCommand::PerformSave(request)) = self.commands.try_recv() else {
+            panic!("expected PerformSave");
+        };
+        self.runtime
+            .block_on(save_perform(&mut self.state, request))
+    }
+
+    /// The path and body of each PUT that the mock API received.
+    fn puts(&self) -> Vec<(String, Value)> {
+        self.runtime
+            .block_on(self.server.received_requests())
+            .expect("requests are recorded")
+            .iter()
+            .filter(|request| request.method.as_str() == "PUT")
+            .map(|request| {
+                (
+                    request.url.path().to_string(),
+                    serde_json::from_slice(&request.body).expect("JSON body"),
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn perform_text_of_one_network_is_never_saved_to_another() {
+    let mut harness = PerformHarness::new();
+    harness.answer("GET", "libera", 200, "list A");
+    harness.answer("GET", "oftc", 200, "list B");
+    harness.answer("PUT", "libera", 200, "");
+    harness.answer("PUT", "oftc", 200, "");
+    harness.click("libera");
+    harness.show();
+    assert_eq!(harness.ui.get_perform_text(), "list A");
+    assert!(harness.ui.get_perform_can_save());
+
+    // The read of B is slow: A leaves the form and Save is off.
+    harness.click("oftc");
+    assert_eq!(harness.ui.get_perform_text(), "");
+    assert!(!harness.ui.get_perform_can_save());
+    harness.click_save();
+    harness.show();
+    assert_eq!(harness.ui.get_perform_text(), "list B");
+    assert!(harness.commands.try_recv().is_err(), "no save was queued");
+
+    // A save that waits in the queue keeps its network.
+    harness.type_text("new B");
+    harness.click_save();
+    harness.click("libera");
+    let reply = harness.send_save();
+    apply_perform_save(&harness.ui, &reply);
+    harness.show();
+    assert_eq!(harness.ui.get_perform_text(), "list A");
+    assert_eq!(
+        harness.puts(),
+        [(
+            "/networks/oftc/perform".to_string(),
+            serde_json::json!({ "perform_list": "new B" })
+        )]
+    );
+}
+
+#[test]
+fn a_failed_perform_read_cannot_save_an_empty_list() {
+    let mut harness = PerformHarness::new();
+    harness.answer("GET", "oftc", 500, "");
+    harness.click("oftc");
+    harness.show();
+    assert_eq!(harness.ui.get_perform_state(), PERFORM_READ_FAILED);
+    assert!(!harness.ui.get_perform_can_save());
+    harness.click_save();
+    assert!(harness.commands.try_recv().is_err(), "no save was queued");
+    assert!(harness.puts().is_empty());
+}
+
+#[test]
+fn a_failed_perform_save_keeps_the_draft_for_a_retry() {
+    let mut harness = PerformHarness::new();
+    harness.answer("GET", "libera", 200, "list A");
+    harness.answer("GET", "oftc", 200, "list B");
+    harness.click("libera");
+    harness.show();
+    harness.type_text("draft A");
+    harness.answer("PUT", "libera", 500, "");
+    harness.click_save();
+    assert_eq!(harness.ui.get_perform_save_state(), PERFORM_SAVING);
+    let reply = harness.send_save();
+    assert!(!reply.saved);
+    apply_perform_save(&harness.ui, &reply);
+    assert_eq!(harness.ui.get_perform_save_state(), PERFORM_SAVE_FAILED);
+    assert_eq!(harness.ui.get_perform_text(), "draft A");
+
+    // The draft stays with its network only.
+    harness.click("oftc");
+    harness.show();
+    assert_eq!(harness.ui.get_perform_text(), "list B");
+    harness.click("libera");
+    harness.show();
+    assert_eq!(harness.ui.get_perform_text(), "draft A");
+    assert_eq!(harness.ui.get_perform_save_state(), PERFORM_SAVE_FAILED);
+
+    harness.runtime.block_on(harness.server.reset());
+    harness.answer("PUT", "libera", 200, "");
+    harness.click_save();
+    let reply = harness.send_save();
+    apply_perform_save(&harness.ui, &reply);
+    assert_eq!(harness.ui.get_perform_save_state(), PERFORM_SAVED);
+    assert!(!harness.ui.get_perform_edited());
+    assert!(harness.state.prefs.perform_drafts.is_empty());
+}
+
+#[test]
+fn a_perform_save_of_another_account_is_not_sent() {
+    let mut harness = PerformHarness::new();
+    harness.answer("GET", "libera", 200, "list A");
+    harness.click("libera");
+    harness.show();
+    harness.click_save();
+    harness.state.conn.identifier = Some("bob".to_string());
+    assert!(!harness.send_save().saved);
+    assert!(harness.puts().is_empty());
+}
+
+#[test]
+fn a_delayed_perform_reply_cannot_replace_the_selected_form() {
+    let mut harness = PerformHarness::new();
+    harness.answer("GET", "libera", 200, "list A");
+    harness.answer("GET", "oftc", 200, "list B");
+    harness.click("libera");
+    let late_a = harness.read();
+    harness.click("oftc");
+    apply_perform_load(&harness.ui, late_a);
+    assert_eq!(harness.ui.get_perform_text(), "");
+    assert!(!harness.ui.get_perform_can_save());
+
+    // A quick switch from B back to A, before the worker reads B.
+    harness.click("libera");
+    harness.show();
+    assert_eq!(harness.ui.get_perform_text(), "");
+    assert!(!harness.ui.get_perform_can_save());
+    harness.show();
+    assert_eq!(harness.ui.get_perform_text(), "list A");
+    assert!(harness.ui.get_perform_can_save());
 }
