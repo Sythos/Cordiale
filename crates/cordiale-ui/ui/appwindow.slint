@@ -2503,6 +2503,8 @@ export component AppWindow inherits Window {
     // True when the file goes to an encrypted chat. Such a video is always
     // processed to remove metadata, so the choice above does not apply.
     in property <bool> upload-confirm-e2e: false;
+    // The destination taken when the file was attached.
+    in property <string> upload-confirm-destination: "";
     callback upload-confirm-accepted();
     callback upload-confirm-cancelled();
     // The centered console mirrors only fresh NOTICE replies from the
@@ -4306,6 +4308,8 @@ export component AppWindow inherits Window {
             return @tr("The upload of {} was refused for lack of space.", status-attach-name);
         } else if status-kind == "attach-read-failed" {
             return @tr("Couldn't read {}.", status-attach-name);
+        } else if status-kind == "attach-destination-changed" {
+            return @tr("The destination changed, so {} was not sent. Attach it again.", status-attach-name);
         } else if status-kind == "attach-source-changed" {
             return @tr("{} changed after the preview. Attach it again.", status-attach-name);
         } else if status-kind == "attach-no-window" {
@@ -11389,7 +11393,7 @@ export component AppWindow inherits Window {
 
         Rectangle {
             width: min(480px, parent.width - 32px);
-            height: min(upload-confirm-kind == "video" ? 520px : 460px, parent.height - 32px);
+            height: min(upload-confirm-kind == "video" ? 550px : 490px, parent.height - 32px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-width: 1px;
@@ -11460,7 +11464,12 @@ export component AppWindow inherits Window {
                         : @tr("Document, {}", upload-confirm-size);
                 }
                 Text {
-                    text: @tr("The link will be posted in {}.", current-channel-label);
+                    text: @tr("The link will be posted in {}.", upload-confirm-destination);
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: upload-confirm-e2e ? @tr("The file is encrypted end to end.")
+                        : @tr("The file is not encrypted end to end.");
                     wrap: word-wrap;
                 }
                 HorizontalLayout {
