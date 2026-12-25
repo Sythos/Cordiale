@@ -91,6 +91,24 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+      # A test render with sample build values, before any tag publishes the
+      # notes of this version.
+      - name: Test render of the release notes
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cordiale-ui/Cargo.toml | head -n 1)"
+          template="docs/release-notes/v${version}.md"
+          if [[ -f "$template" ]]; then
+            VERSION="$version" PACKAGE_VERSION="${version}.${GITHUB_RUN_ID}" \
+              BUILD_ID="$GITHUB_RUN_ID" BUILD_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+              bash packaging/render-release-notes.sh "$template" "${RUNNER_TEMP}/release-notes.md"
+            cat "${RUNNER_TEMP}/release-notes.md"
+          else
+            echo "No release notes for v${version}."
+          fi
+
       # The release packages declare their Linux dependencies from the same
       # script, so a new shared library has to fail here, not at release
       # time. `cargo test` builds no binary for this crate, hence the build.
