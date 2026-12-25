@@ -96,6 +96,49 @@ fn the_contract_states_the_current_protocol_version() {
     );
 }
 
+/// The other records of the declared version. Each one must hold the text that
+/// follows from the constants, so a stale record fails.
+#[test]
+fn every_protocol_record_states_the_current_versions() {
+    use cordiale_core::protocol::{CLIENT_PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION};
+
+    let root = workspace_crates_dir()
+        .parent()
+        .expect("the workspace root")
+        .to_path_buf();
+    let records = [
+        (
+            "docs/e2e-contract.md",
+            format!("The minimum supported version is {MIN_SUPPORTED_PROTOCOL_VERSION}."),
+        ),
+        (
+            "docs/protocol-notes.md",
+            format!(
+                "| Cordiale `main` | {CLIENT_PROTOCOL_VERSION} | {MIN_SUPPORTED_PROTOCOL_VERSION} |"
+            ),
+        ),
+        (
+            "docs/protocol-notes.md",
+            format!("**Cordiale** dichiara `client_proto={CLIENT_PROTOCOL_VERSION}`"),
+        ),
+        (
+            "docs/feature-matrix.md",
+            format!(
+                "Declared protocol {CLIENT_PROTOCOL_VERSION}, minimum {MIN_SUPPORTED_PROTOCOL_VERSION}"
+            ),
+        ),
+        (
+            "docs/feature-matrix.md",
+            format!("Cordiale dichiara `client_proto={CLIENT_PROTOCOL_VERSION}`"),
+        ),
+        ("README.md", format!("`client_proto={CLIENT_PROTOCOL_VERSION}`")),
+    ];
+    for (file, expected) in records {
+        let text = fs::read_to_string(root.join(file)).expect("the record exists");
+        assert!(text.contains(&expected), "{file} must contain: {expected}");
+    }
+}
+
 #[test]
 fn every_test_that_the_contract_names_exists() {
     let contract = fs::read_to_string(
