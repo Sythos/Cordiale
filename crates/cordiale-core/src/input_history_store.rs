@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::persistence::{create_private_dir_all, data_dir, write_atomic};
+use crate::persistence::{create_private_dir_all, data_dir, set_aside_corrupt, write_atomic};
 
 /// The most entries kept for one list.
 pub const INPUT_HISTORY_LIMIT: usize = 16;
@@ -175,17 +175,32 @@ impl InputHistoryStore {
         data_dir().map(|dir| Self::at(dir.join(FILE_NAME)))
     }
 
-    /// Reads the saved lists. A missing or damaged file gives no lists. An
-    /// entry that is empty or that carries a secret is dropped, and a list
-    /// keeps only its newest entries.
-    pub fn load(&self) -> Vec<StoredList> {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return Vec::new();
+    /// Reads the saved lists. A missing file gives no lists. An entry that is
+    /// empty or that carries a secret is dropped, and a list keeps only its
+    /// newest entries.
+    ///
+    /// A file that cannot be read is an error and stays as it is. A file that
+    /// is not valid JSON is an error too: it is moved aside as `.corrupt`,
+    /// and stays where it is when the move fails.
+    pub fn load(&self) -> io::Result<Vec<StoredList>> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
         };
-        let Ok(file) = serde_json::from_slice::<StoredFile>(&bytes) else {
-            return Vec::new();
+        let file = match serde_json::from_slice::<StoredFile>(&bytes) {
+            Ok(file) => file,
+            Err(error) => {
+                set_aside_corrupt(&self.path, FILE_NAME, &error);
+                // No detail here: the parser message can quote the content.
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the file is not valid JSON",
+                ));
+            }
         };
-        file.lists
+        let lists = file
+            .lists
             .into_iter()
             .filter(|list| !list.account.is_empty())
             .map(|mut list| {
@@ -196,7 +211,8 @@ impl InputHistoryStore {
                 list
             })
             .filter(|list| !list.entries.is_empty())
-            .collect()
+            .collect();
+        Ok(lists)
     }
 
     /// Replaces the file with `lists`. No list removes the file.
@@ -216,7 +232,7 @@ impl InputHistoryStore {
 
     /// Replaces the saved entries of one list. No entry removes the list.
     /// Only the newest entries stay, and the lists of other accounts and
-    /// channels stay as they are.
+    /// channels stay as they are. Nothing is written when the read fails.
     pub fn replace_list(
         &self,
         account: &str,
@@ -227,7 +243,7 @@ impl InputHistoryStore {
         if account.is_empty() {
             return Ok(());
         }
-        let mut lists = self.load();
+        let mut lists = self.load()?;
         lists.retain(|list| {
             !(list.account == account && list.network == network && list.channel == channel)
         });
@@ -248,22 +264,24 @@ impl InputHistoryStore {
         self.save(&lists)
     }
 
-    /// Removes every saved list of one account (used on sign-out).
+    /// Removes every saved list of one account (used on sign-out). Nothing is
+    /// removed when the read fails.
     pub fn forget_account(&self, account: &str) -> io::Result<()> {
-        let mut lists = self.load();
+        let mut lists = self.load()?;
         lists.retain(|list| list.account != account);
         self.save(&lists)
     }
 
     /// The saved entries of one list, oldest first.
-    pub fn entries(&self, account: &str, network: &str, channel: &str) -> Vec<String> {
-        self.load()
+    pub fn entries(&self, account: &str, network: &str, channel: &str) -> io::Result<Vec<String>> {
+        Ok(self
+            .load()?
             .into_iter()
             .find(|list| {
                 list.account == account && list.network == network && list.channel == channel
             })
             .map(|list| list.entries)
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// Deletes the file. A missing file is not an error.
@@ -313,16 +331,87 @@ mod tests {
             list("b", "#go", &["x"]),
         ];
         store.save(&lists).expect("save");
-        assert_eq!(store.load(), lists);
+        assert_eq!(store.load().expect("load"), lists);
     }
 
     #[test]
-    fn a_missing_or_damaged_file_gives_no_lists() {
+    fn a_missing_file_gives_no_lists() {
+        let (_dir, path) = scratch_path("missing");
+        let store = InputHistoryStore::at(path);
+        assert!(store.load().expect("load").is_empty());
+        store.forget_account("a").expect("forget");
+        assert!(!store.path().exists());
+    }
+
+    /// Writes a damaged history of two profiles and returns its bytes.
+    fn write_damaged(store: &InputHistoryStore) -> Vec<u8> {
+        store
+            .save(&[list("a", "#rust", &["one"]), list("b", "#go", &["two"])])
+            .expect("save");
+        let mut bytes = fs::read(store.path()).expect("read");
+        bytes.pop();
+        fs::write(store.path(), &bytes).expect("write");
+        bytes
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_no_profile_is_lost() {
         let (_dir, path) = scratch_path("damaged");
         let store = InputHistoryStore::at(path.clone());
-        assert!(store.load().is_empty());
-        fs::write(&path, b"not json").expect("write");
-        assert!(store.load().is_empty());
+        let kept = path.with_file_name("input_history.json.corrupt");
+        type Mutation = fn(&InputHistoryStore) -> io::Result<()>;
+        let mutations: [Mutation; 2] = [
+            |store| store.forget_account("a"),
+            |store| store.replace_list("a", "libera", "#rust", &["new".to_string()]),
+        ];
+        for mutate in mutations {
+            let bytes = write_damaged(&store);
+            let error = mutate(&store).expect_err("a parse error");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(!path.exists());
+            assert_eq!(fs::read(&kept).expect("kept"), bytes);
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_stays_when_it_cannot_be_set_aside() {
+        let (_dir, path) = scratch_path("blocked");
+        let store = InputHistoryStore::at(path.clone());
+        // A full folder blocks the move to `input_history.json.corrupt`.
+        let blocker = path.with_file_name("input_history.json.corrupt");
+        fs::create_dir_all(blocker.join("full")).expect("blocker");
+        let bytes = write_damaged(&store);
+        assert!(store.forget_account("a").is_err());
+        assert!(store
+            .replace_list("a", "libera", "#rust", &["new".to_string()])
+            .is_err());
+        assert_eq!(fs::read(&path).expect("original"), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_does_not_delete_or_replace_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, path) = scratch_path("unreadable");
+        let store = InputHistoryStore::at(path.clone());
+        store
+            .save(&[list("a", "#rust", &["one"]), list("b", "#go", &["two"])])
+            .expect("save");
+        let bytes = fs::read(&path).expect("read");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("lock");
+        // A privileged user can read the file anyway.
+        if fs::read(&path).is_ok() {
+            return;
+        }
+        assert!(store.load().is_err());
+        assert!(store.entries("a", "libera", "#rust").is_err());
+        assert!(store.forget_account("a").is_err());
+        assert!(store
+            .replace_list("a", "libera", "#rust", &["new".to_string()])
+            .is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("unlock");
+        assert_eq!(fs::read(&path).expect("read"), bytes);
     }
 
     #[test]
@@ -339,7 +428,7 @@ mod tests {
         })
         .expect("json");
         fs::write(&path, bytes).expect("write");
-        let loaded = store.load();
+        let loaded = store.load().expect("load");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].entries.len(), INPUT_HISTORY_LIMIT);
         assert_eq!(
@@ -374,12 +463,15 @@ mod tests {
         store
             .replace_list("a", "libera", "#rust", &entry("three"))
             .expect("a again");
-        assert_eq!(store.entries("a", "libera", "#rust"), entry("three"));
-        assert_eq!(store.entries("b", "libera", "#rust"), entry("two"));
-        assert!(store.entries("a", "oftc", "#rust").is_empty());
+        let saved = |account: &str, network: &str| {
+            store.entries(account, network, "#rust").expect("entries")
+        };
+        assert_eq!(saved("a", "libera"), entry("three"));
+        assert_eq!(saved("b", "libera"), entry("two"));
+        assert!(saved("a", "oftc").is_empty());
         store.forget_account("a").expect("forget");
-        assert!(store.entries("a", "libera", "#rust").is_empty());
-        assert_eq!(store.entries("b", "libera", "#rust"), entry("two"));
+        assert!(saved("a", "libera").is_empty());
+        assert_eq!(saved("b", "libera"), entry("two"));
         store.forget_account("b").expect("forget");
         assert!(!store.path().exists());
     }
@@ -393,7 +485,7 @@ mod tests {
         store
             .replace_list("a", "libera", "#rust", &entries)
             .expect("save");
-        let saved = store.entries("a", "libera", "#rust");
+        let saved = store.entries("a", "libera", "#rust").expect("entries");
         assert!(saved.iter().all(|entry| !entry.contains("identify")));
         assert!(saved.len() <= INPUT_HISTORY_LIMIT);
         assert_eq!(saved.last().map(String::as_str), Some("entry 16"));

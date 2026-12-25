@@ -117,7 +117,7 @@ Molti endpoint sono citati per nome/scopo senza schema JSON integrale.
     senza, spiega che serve un token per-client o Cicchetto. Con passkey e
     `totp_available: false` il `challenge_token` accetta solo recovery code,
     e il passo codice lo dice (issue #147). Su Windows `passkey_options`
-    apre la ceremonia (issue #160), e così su Linux e macOS nei build con
+    apre la ceremonia (issue #160), e così su Linux nei build con
     la feature `ctap-hid` (chiavette USB, issue #161); la risposta va a
     `POST /auth/passkeys/second-factor`, anche senza `challenge_token`;
     altrove non è usato (vedi [`passkey-spike.md`](./passkey-spike.md)).
@@ -296,7 +296,7 @@ richiedono un autenticatore:
   passwordless, quindi la schermata di connessione offre sempre l'entrata.
 - Registrazione, cambio modo, attivazione passwordless e le porte di login
   passkey richiedono una ceremonia WebAuthn: su Windows Cordiale le fa via
-  `webauthn.dll` (issue #160), su Linux e macOS con una chiavetta USB nei
+  `webauthn.dll` (issue #160), su Linux con una chiavetta USB nei
   build con la feature `ctap-hid` (issue #161), nessuno dei due provato con
   un autenticatore; altrove restano in Cicchetto; non esiste un endpoint di rinomina. Dettagli, controllo esatto
   dell'origine e fattibilità per piattaforma in
@@ -314,7 +314,7 @@ il resto della sezione Sicurezza resta in Cicchetto:
   `clientDataJSON` con la sua origine esatta (`GRAPPA_PASSKEY_ORIGIN` o
   l'URL pubblico) e l'hash dell'RP ID. Un client nativo può presentare
   quella stessa origine solo tramite un'API che gli lasci costruire il
-  `clientDataJSON` (su Windows `webauthn.dll`; su Linux e macOS parlando
+  `clientDataJSON` (su Windows `webauthn.dll`; su Linux parlando
   CTAP2 direttamente con una chiavetta), ma le opzioni non la includono e
   va ricostruita.
 - Gestione dei token per-client e cancellazione account restano in
@@ -819,11 +819,9 @@ canale già joined sia per uno solo in autojoin.
 |-|-|-|-|
 | Linux | `~/.config/cordiale` | `~/.local/share/cordiale` | `~/.local/state/cordiale` |
 | Windows | `%APPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` |
-| macOS | `~/Library/Application Support/Cordiale` | `~/Library/Application Support/Cordiale` | `~/Library/Logs/Cordiale` |
 
 Le credenziali stanno nella cartella dati *locale* perché non devono mai
-roamare su un dominio Windows; su macOS non esiste una cartella di stato, il
-log va in `~/Library/Logs`. Nei report (pagina Debug) la home è scritta `~`,
+roamare su un dominio Windows. Nei report (pagina Debug) la home è scritta `~`,
 come `%APPDATA%` e `%LOCALAPPDATA%` su Windows, così il nome utente non compare
 mai.
 
