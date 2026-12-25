@@ -18436,6 +18436,85 @@ fn media_save_writes_the_open_image_and_reports_outcomes() {
     media_save::forget();
 }
 
+/// Writes two bytes, then fails like a full disk.
+fn write_two_bytes_then_fail(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    file.write_all(&bytes[..2])?;
+    Err(std::io::Error::other("disk full"))
+}
+
+/// The names of all entries in `dir`, sorted.
+fn entry_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("folder")
+        .map(|entry| {
+            let name = entry.expect("entry").file_name();
+            name.to_string_lossy().into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn media_save_leaves_no_partial_file_after_a_failed_write() {
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path();
+    media_save::remember("png", vec![1, 2, 3, 4]);
+
+    assert_eq!(
+        media_save::save_to_dir_with(dir, "photo.png", write_two_bytes_then_fail),
+        media_save::Outcome::Failed
+    );
+    assert!(entry_names(dir).is_empty());
+    assert!(media_save::saved_dir().is_none());
+
+    // The retry gets the original name.
+    assert_eq!(
+        media_save::save_to_dir(dir, "photo.png"),
+        media_save::Outcome::Done
+    );
+    assert_eq!(entry_names(dir), ["photo.png"]);
+
+    // A failed second save keeps the complete file.
+    media_save::remember("png", vec![5, 6, 7]);
+    assert_eq!(
+        media_save::save_to_dir_with(dir, "photo.png", write_two_bytes_then_fail),
+        media_save::Outcome::Failed
+    );
+    assert_eq!(entry_names(dir), ["photo.png"]);
+    assert_eq!(
+        std::fs::read(dir.join("photo.png")).expect("first file"),
+        vec![1, 2, 3, 4]
+    );
+    media_save::forget();
+}
+
+#[test]
+fn media_direct_write_removes_only_the_file_that_it_created() {
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path();
+    let target = dir.join("photo.png");
+
+    let failed = media_save::create_and_write(&target, &[1, 2, 3], write_two_bytes_then_fail);
+    assert_eq!(
+        failed.map_err(|err| err.kind()),
+        Err(std::io::ErrorKind::Other)
+    );
+    assert!(entry_names(dir).is_empty());
+
+    std::fs::write(&target, [9]).expect("earlier file");
+    let taken = media_save::create_and_write(&target, &[1, 2, 3], write_two_bytes_then_fail);
+    assert_eq!(
+        taken.map_err(|err| err.kind()),
+        Err(std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(&target).expect("earlier file"), vec![9]);
+}
+
 #[test]
 fn media_open_download_folder_uses_the_saved_folder_only() {
     let _guard = MEDIA_SAVE_TEST_LOCK
