@@ -5584,9 +5584,9 @@ checksum = "679f76f8d37b64e49d9820245aea31d83d76ddf5e58487b026174066c105ff3b"
 
 [[package]]
 name = "rusty_vp9"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46033a42db101a0d141e42e0ce93aa526dbd3ac1648acc787f07b52365a16d8d"
+checksum = "52f64f82e090a420b06896bfaa6f7539c3477668d05eb13c7d2e86f1e49cff6d"
 
 [[package]]
 name = "safe_arch"
