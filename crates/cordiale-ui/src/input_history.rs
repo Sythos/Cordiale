@@ -5,15 +5,30 @@
 //! Per-channel input history for the compose box: Up and Down recall the
 //! last submitted entries. The entries are saved on the device, separate for
 //! each account, network and channel. They are separate from the unsent
-//! drafts.
+//! drafts. A background writer saves them, so a send does not wait for the
+//! disk.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use cordiale_core::input_history_store::{contains_secret, InputHistoryStore};
+use cordiale_core::input_history_store::{contains_secret, InputHistoryStore, InputHistoryWriter};
 use cordiale_core::persistence;
 
 // The most entries kept for one list.
 pub(crate) use cordiale_core::input_history_store::INPUT_HISTORY_LIMIT;
+
+/// The longest wait for the writer when an account ends or the app quits.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The one writer of the history file. The Services console uses it too, so
+/// all changes keep their order. `None` when the app has no data folder.
+pub(crate) fn shared_writer() -> Option<InputHistoryWriter> {
+    static WRITER: OnceLock<Option<InputHistoryWriter>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| InputHistoryStore::in_data_dir().map(InputHistoryWriter::new))
+        .clone()
+}
 
 #[derive(Default)]
 struct ChannelHistory {
@@ -33,44 +48,56 @@ pub(crate) struct InputHistory {
     /// The account whose lists `record` and `navigate` use.
     account: String,
     channels: HashMap<FullKey, ChannelHistory>,
-    /// Where the lists are saved. `None` keeps them in memory only.
-    store: Option<InputHistoryStore>,
-}
-
-/// The saved lists of every account in `store`.
-fn load_channels(store: &InputHistoryStore) -> HashMap<FullKey, ChannelHistory> {
-    store
-        .load()
-        .into_iter()
-        .map(|list| {
-            (
-                (list.account, list.network, list.channel),
-                ChannelHistory {
-                    entries: list.entries,
-                    ..ChannelHistory::default()
-                },
-            )
-        })
-        .collect()
+    /// Saves the lists. `None` keeps them in memory only.
+    writer: Option<InputHistoryWriter>,
+    /// True while the saved lists cannot be read. Nothing is saved then, so
+    /// a short list in memory does not replace a saved one.
+    unread: bool,
 }
 
 impl InputHistory {
     /// A history that loads its lists from the data folder and saves every
     /// change there.
     pub(crate) fn persistent() -> Self {
-        match InputHistoryStore::in_data_dir() {
-            Some(store) => Self::with_store(store),
+        match shared_writer() {
+            Some(writer) => Self::with_writer(writer),
             None => Self::default(),
         }
     }
 
-    /// A history that loads its lists from `store` and saves every change
-    /// there.
-    pub(crate) fn with_store(store: InputHistoryStore) -> Self {
-        Self {
-            account: String::new(),
-            channels: load_channels(&store),
-            store: Some(store),
+    /// A history that loads its lists through `writer` and saves every change
+    /// through it.
+    pub(crate) fn with_writer(writer: InputHistoryWriter) -> Self {
+        let mut history = Self {
+            writer: Some(writer),
+            ..Self::default()
+        };
+        history.restore();
+        history
+    }
+
+    /// Reads the saved lists of every account into memory. Saved entries are
+    /// older than the entries that are already in memory.
+    fn restore(&mut self) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
+        let lists = writer.load();
+        self.unread = lists.is_err();
+        match lists {
+            Ok(lists) => {
+                for list in lists {
+                    let key = (list.account, list.network, list.channel);
+                    let history = self.channels.entry(key).or_default();
+                    let mut entries = list.entries;
+                    entries.append(&mut history.entries);
+                    let extra = entries.len().saturating_sub(INPUT_HISTORY_LIMIT);
+                    entries.drain(..extra);
+                    history.entries = entries;
+                    history.cursor = None;
+                }
+            }
+            Err(error) => persistence::log_line(&format!("input history not read: {error}")),
         }
     }
 
@@ -86,20 +113,37 @@ impl InputHistory {
         }
     }
 
-    /// Ends the session of the account: drops every cursor, unsent draft and
-    /// unsaved entry. The saved lists load again, so the next account finds
-    /// its own entries. The saved file stays as it is.
+    /// Ends the session of the account: drops every cursor and unsent draft.
+    /// A saved history keeps its lists, so the next account finds its own
+    /// entries without a disk read. It reads again only after a failed read.
+    /// A history in memory only drops them.
     pub(crate) fn clear(&mut self) {
         self.account.clear();
-        self.channels = self.store.as_ref().map(load_channels).unwrap_or_default();
+        if self.writer.is_none() {
+            self.channels.clear();
+        }
+        for history in self.channels.values_mut() {
+            history.cursor = None;
+            history.saved.clear();
+        }
+        if self.unread {
+            self.restore();
+        }
     }
 
     /// Removes the lists of `account` from memory and from the device.
     pub(crate) fn sign_out(&mut self, account: &str) {
         self.channels.retain(|key, _| key.0 != account);
-        if let Some(store) = &self.store {
-            if let Err(error) = store.forget_account(account) {
-                persistence::log_line(&format!("input history not removed: {error}"));
+        if let Some(writer) = &self.writer {
+            writer.forget_account(account);
+        }
+    }
+
+    /// Waits a limited time until the accepted changes are on the device.
+    pub(crate) fn flush(&self) {
+        if let Some(writer) = &self.writer {
+            if !writer.flush(FLUSH_TIMEOUT) {
+                persistence::log_line("input history not saved before the time limit");
             }
         }
     }
@@ -114,6 +158,9 @@ impl InputHistory {
         if text.trim().is_empty() || contains_secret(text) {
             return;
         }
+        if self.unread {
+            self.restore();
+        }
         let full_key = self.full_key(key);
         let history = self.channels.entry(full_key).or_default();
         history.entries.push(text.to_string());
@@ -122,11 +169,8 @@ impl InputHistory {
         }
         history.cursor = None;
         history.saved.clear();
-        if let Some(store) = &self.store {
-            if let Err(error) = store.replace_list(&self.account, &key.0, &key.1, &history.entries)
-            {
-                persistence::log_line(&format!("input history not saved: {error}"));
-            }
+        if let Some(writer) = self.writer.as_ref().filter(|_| !self.unread) {
+            writer.replace_list(&self.account, &key.0, &key.1, &history.entries);
         }
     }
 

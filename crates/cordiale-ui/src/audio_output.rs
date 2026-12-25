@@ -11,6 +11,8 @@ use std::sync::Mutex;
 use rodio::cpal::traits::HostTrait;
 use rodio::DeviceTrait;
 
+use cordiale_core::diagnostics::describe_audio_output;
+
 /// An output device that the host reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputDevice {
@@ -107,26 +109,20 @@ pub struct Resolved {
 /// Checks a saved choice. A device that is gone, or a list that can't be
 /// read, gives the host default and a status, never another device.
 pub fn resolve(saved: Option<&str>, provider: &dyn DeviceProvider) -> Resolved {
-    let Some(saved) = saved else {
-        return Resolved {
-            target: None,
-            status: OutputStatus::Ok,
-        };
+    resolve_list(saved, &provider.outputs())
+}
+
+/// The same check against one result of the device list.
+fn resolve_list(saved: Option<&str>, outputs: &Result<Vec<OutputDevice>, String>) -> Resolved {
+    let (target, status) = match (outputs, saved) {
+        (Err(_), _) => (None, OutputStatus::ListFailed),
+        (Ok(_), None) => (None, OutputStatus::Ok),
+        (Ok(devices), Some(saved)) if devices.iter().any(|device| device.id == saved) => {
+            (Some(saved.to_string()), OutputStatus::Ok)
+        }
+        (Ok(_), Some(_)) => (None, OutputStatus::Missing),
     };
-    match provider.outputs() {
-        Ok(devices) if devices.iter().any(|device| device.id == saved) => Resolved {
-            target: Some(saved.to_string()),
-            status: OutputStatus::Ok,
-        },
-        Ok(_) => Resolved {
-            target: None,
-            status: OutputStatus::Missing,
-        },
-        Err(_) => Resolved {
-            target: None,
-            status: OutputStatus::ListFailed,
-        },
-    }
+    Resolved { target, status }
 }
 
 /// The entries of the drop-down list.
@@ -143,8 +139,10 @@ pub struct Choices {
 
 /// Builds the drop-down list. `default_label` names the host default entry.
 pub fn choices(saved: Option<&str>, default_label: &str, provider: &dyn DeviceProvider) -> Choices {
-    let resolved = resolve(saved, provider);
-    let devices = provider.outputs().unwrap_or_default();
+    // One list for the entries and the status, so that they always agree.
+    let outputs = provider.outputs();
+    let resolved = resolve_list(saved, &outputs);
+    let devices = outputs.unwrap_or_default();
     let default_name = provider.default_id().and_then(|id| {
         devices
             .iter()
@@ -274,17 +272,45 @@ pub fn format_stream_config(
     format!("stream: {channels} ch, {rate} Hz, {format}, buffer {buffer}")
 }
 
-/// The log line for an output that a player opened.
-pub fn opened_line(device: Option<&str>, stream: &str) -> String {
-    format!(
-        "audio output opened: {}; {stream}",
-        device.unwrap_or("default device (name not available)")
-    )
+/// A device that can tell its name.
+trait NamedDevice {
+    fn name(&self) -> Option<String>;
 }
 
-/// Writes the log line for an output that a player opened. The name is the
-/// default device of the host: rodio does not tell which device it opened.
-pub fn log_opened(sink: &rodio::MixerDeviceSink) {
+impl NamedDevice for rodio::cpal::Device {
+    fn name(&self) -> Option<String> {
+        self.description()
+            .ok()
+            .map(|description| description.name().to_string())
+    }
+}
+
+/// Which output a sink has open. The name is `None` when the backend does
+/// not give one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenedOutput {
+    /// The selected device.
+    Selected(Option<String>),
+    /// The host default output.
+    Default(Option<String>),
+    /// Another output, after the default failed: rodio does not tell which.
+    Other,
+}
+
+/// The log line for an output that a player opened.
+pub fn opened_line(output: &OpenedOutput, host: Option<&str>, stream: &str) -> String {
+    let (name, unknown) = match output {
+        OpenedOutput::Selected(name) => (name.as_deref(), "selected device"),
+        OpenedOutput::Default(name) => (name.as_deref(), "default device"),
+        OpenedOutput::Other => (None, "another device"),
+    };
+    let device = describe_audio_output(name, host)
+        .unwrap_or_else(|| format!("{unknown} (name not available)"));
+    format!("audio output opened: {device}; {stream}")
+}
+
+/// Writes the log line for an output that a player opened.
+pub fn log_opened(sink: &rodio::MixerDeviceSink, output: &OpenedOutput) {
     let config = sink.config();
     let buffer = match config.buffer_size() {
         rodio::cpal::BufferSize::Fixed(frames) => Some(*frames),
@@ -297,21 +323,41 @@ pub fn log_opened(sink: &rodio::MixerDeviceSink) {
         buffer,
     );
     cordiale_core::persistence::log_line(&opened_line(
-        crate::debug_info::default_audio_output().as_deref(),
+        output,
+        Some(rodio::cpal::default_host().id().name()),
         &stream,
     ));
 }
 
+/// Opens the `selected` device when there is one, else the default output.
+/// The result keeps which output is open together with its sink.
+fn open_output<D: NamedDevice, S, E>(
+    selected: Option<D>,
+    open_device: impl FnOnce(D) -> Result<S, E>,
+    open_default: impl FnOnce() -> Result<(S, OpenedOutput), E>,
+) -> Result<(S, OpenedOutput), E> {
+    match selected {
+        Some(device) => {
+            let output = OpenedOutput::Selected(device.name());
+            open_device(device).map(|sink| (sink, output))
+        }
+        None => open_default(),
+    }
+}
+
 /// Opens the host default output. When it fails, rodio tries the other
 /// outputs without a word: the log says so.
-fn open_default_sink() -> Result<rodio::MixerDeviceSink, rodio::DeviceSinkError> {
+fn open_default_sink() -> Result<(rodio::MixerDeviceSink, OpenedOutput), rodio::DeviceSinkError> {
+    let name = rodio::cpal::default_host()
+        .default_output_device()
+        .and_then(|device| device.name());
     let first = rodio::DeviceSinkBuilder::from_default_device().and_then(|builder| {
         builder
             .with_error_callback(stream_error_callback())
             .open_stream()
     });
     match first {
-        Ok(sink) => Ok(sink),
+        Ok(sink) => Ok((sink, OpenedOutput::Default(name))),
         Err(err) => {
             cordiale_core::persistence::log_line(&format!(
                 "default audio output failed: {err}; trying the other outputs"
@@ -320,14 +366,14 @@ fn open_default_sink() -> Result<rodio::MixerDeviceSink, rodio::DeviceSinkError>
             cordiale_core::persistence::log_line(
                 "audio output: the default device failed, another device is open",
             );
-            Ok(sink)
+            Ok((sink, OpenedOutput::Other))
         }
     }
 }
 
 /// Opens the selected output for a player. A saved device that is gone
 /// falls back to the host default; a device that fails to open is an error.
-pub fn open_selected_sink() -> Result<rodio::MixerDeviceSink, String> {
+pub fn open_selected_sink() -> Result<(rodio::MixerDeviceSink, OpenedOutput), String> {
     let device = shared().get().and_then(|id| {
         let parsed = id.parse::<rodio::cpal::DeviceId>().ok()?;
         let found = rodio::cpal::default_host().device_by_id(&parsed);
@@ -338,20 +384,22 @@ pub fn open_selected_sink() -> Result<rodio::MixerDeviceSink, String> {
         }
         found
     });
-    let opened = match device {
-        Some(device) => rodio::DeviceSinkBuilder::from_device(device).and_then(|builder| {
-            builder
-                .with_error_callback(stream_error_callback())
-                .open_stream()
-        }),
-        None => open_default_sink(),
-    };
-    opened
-        .map(|mut sink| {
-            sink.log_on_drop(false);
-            sink
-        })
-        .map_err(|err| err.to_string())
+    open_output(
+        device,
+        |device| {
+            rodio::DeviceSinkBuilder::from_device(device).and_then(|builder| {
+                builder
+                    .with_error_callback(stream_error_callback())
+                    .open_stream()
+            })
+        },
+        open_default_sink,
+    )
+    .map(|(mut sink, output)| {
+        sink.log_on_drop(false);
+        (sink, output)
+    })
+    .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -432,6 +480,74 @@ mod tests {
     }
 
     #[test]
+    fn a_list_error_is_reported_without_a_saved_device() {
+        let fake = Fake {
+            outputs: Err("no host".to_string()),
+            default: Some("a:1".to_string()),
+        };
+        let resolved = resolve(None, &fake);
+        assert_eq!(resolved.target, None);
+        assert_eq!(resolved.status, OutputStatus::ListFailed);
+        let list = choices(None, "Host default", &fake);
+        assert_eq!(list.names, vec!["Host default".to_string()]);
+        assert_eq!(list.ids, vec![None]);
+        assert_eq!(list.selected, 0);
+        assert_eq!(list.status, OutputStatus::ListFailed);
+    }
+
+    /// Gives a different result on each list call: the first one, then the
+    /// second one for all the later calls.
+    struct Changing {
+        first: Result<Vec<OutputDevice>, String>,
+        later: Result<Vec<OutputDevice>, String>,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl DeviceProvider for Changing {
+        fn outputs(&self) -> Result<Vec<OutputDevice>, String> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call == 0 {
+                self.first.clone()
+            } else {
+                self.later.clone()
+            }
+        }
+        fn default_id(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn one_list_call_supplies_the_choices() {
+        let speakers = Ok(vec![device("a:1", "Speakers")]);
+        let failed: Result<Vec<OutputDevice>, String> = Err("gone".to_string());
+
+        let provider = Changing {
+            first: speakers.clone(),
+            later: failed.clone(),
+            calls: Default::default(),
+        };
+        let list = choices(Some("a:1"), "Host default", &provider);
+        assert_eq!(provider.calls.get(), 1);
+        assert_eq!(list.selected, 1);
+        assert_eq!(list.ids[1].as_deref(), Some("a:1"));
+        assert_eq!(list.status, OutputStatus::Ok);
+
+        for saved in [None, Some("a:1")] {
+            let provider = Changing {
+                first: failed.clone(),
+                later: speakers.clone(),
+                calls: Default::default(),
+            };
+            let list = choices(saved, "Host default", &provider);
+            assert_eq!(provider.calls.get(), 1);
+            assert_eq!(list.ids, vec![None]);
+            assert_eq!(list.status, OutputStatus::ListFailed);
+        }
+    }
+
+    #[test]
     fn devices_with_the_same_name_stay_distinct() {
         let fake = Fake {
             outputs: Ok(vec![device("a:1", "Monitor"), device("a:2", "Monitor")]),
@@ -471,11 +587,66 @@ mod tests {
 
     #[test]
     fn the_output_line_names_the_device_and_the_stream() {
+        let output = OpenedOutput::Default(Some("Speakers".to_string()));
         assert_eq!(
-            opened_line(Some("Speakers (host: WASAPI)"), "stream: 2 ch, 48000 Hz, f32, buffer 2048"),
+            opened_line(
+                &output,
+                Some("WASAPI"),
+                "stream: 2 ch, 48000 Hz, f32, buffer 2048"
+            ),
             "audio output opened: Speakers (host: WASAPI); stream: 2 ch, 48000 Hz, f32, buffer 2048"
         );
-        assert!(opened_line(None, "stream: x").contains("name not available"));
+    }
+
+    #[test]
+    fn the_output_line_says_when_the_name_is_not_available() {
+        let line = |output| opened_line(&output, Some("ALSA"), "stream: x");
+        assert_eq!(
+            line(OpenedOutput::Selected(None)),
+            "audio output opened: selected device (name not available); stream: x"
+        );
+        assert_eq!(
+            line(OpenedOutput::Default(None)),
+            "audio output opened: default device (name not available); stream: x"
+        );
+        assert_eq!(
+            line(OpenedOutput::Other),
+            "audio output opened: another device (name not available); stream: x"
+        );
+    }
+
+    struct FakeDevice(&'static str);
+
+    impl NamedDevice for FakeDevice {
+        fn name(&self) -> Option<String> {
+            Some(self.0.to_string())
+        }
+    }
+
+    /// Opens with two fake devices: "Speakers" is the default one.
+    fn open_fake(selected: Option<FakeDevice>) -> (&'static str, String) {
+        let default = FakeDevice("Speakers");
+        let (sink, output) = open_output(
+            selected,
+            |device| Ok::<_, ()>(device.0),
+            || Ok((default.0, OpenedOutput::Default(default.name()))),
+        )
+        .expect("a fake sink");
+        (sink, opened_line(&output, None, "stream: x"))
+    }
+
+    #[test]
+    fn the_selected_device_is_logged_and_not_the_default() {
+        let (sink, line) = open_fake(Some(FakeDevice("Headphones")));
+        assert_eq!(sink, "Headphones");
+        assert_eq!(line, "audio output opened: Headphones; stream: x");
+    }
+
+    #[test]
+    fn the_default_device_is_logged_when_it_is_opened() {
+        let (sink, line) = open_fake(None);
+        assert_eq!(sink, "Speakers");
+        assert_eq!(line, "audio output opened: Speakers; stream: x");
     }
 
     #[test]

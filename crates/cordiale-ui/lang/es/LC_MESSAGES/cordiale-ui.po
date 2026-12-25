@@ -337,6 +337,10 @@ msgid "An encrypted chat takes text and files only. Nothing was sent."
 msgstr "Un chat cifrado solo acepta texto y archivos. No se envió nada."
 
 msgctxt "AppWindow"
+msgid "An encrypted channel takes text only, so no file was uploaded."
+msgstr "Un canal cifrado solo acepta texto, así que no se subió ningún archivo."
+
+msgctxt "AppWindow"
 msgid "This server cannot store encrypted files, so {} was not sent."
 msgstr "Este servidor no puede guardar archivos cifrados, así que {} no se envió."
 

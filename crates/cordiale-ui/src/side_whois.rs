@@ -6,6 +6,7 @@
 //! the active query changes, with the `rail` source, and keeps them per
 //! account, network and peer nick.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,10 @@ pub(crate) const SIDE_WHOIS_FRESH: Duration = Duration::from_secs(300);
 /// How long a request without details stops a new one: no reply, a refusal,
 /// or a reply that tells nothing about the peer.
 pub(crate) const SIDE_WHOIS_RETRY: Duration = Duration::from_secs(30);
+
+/// The upper bound of each list that the column keeps: peers, requests in
+/// flight, ended refs and manual requests.
+const SIDE_WHOIS_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PeerKey {
@@ -52,6 +57,20 @@ impl Entry {
             Self::Unavailable { at } => now.duration_since(*at) < SIDE_WHOIS_RETRY,
         }
     }
+
+    /// The order of eviction: settled entries first, then the oldest.
+    fn eviction_order(&self) -> (bool, Instant) {
+        match self {
+            Self::Pending { deadline, .. } => (true, *deadline),
+            Self::Ready { at, .. } | Self::Unavailable { at } => (false, *at),
+        }
+    }
+}
+
+/// A `rail` request that waits for its command reply.
+struct Request {
+    key: PeerKey,
+    deadline: Instant,
 }
 
 /// Whether a reply tells anything about the peer. An unknown nick gives a
@@ -86,7 +105,9 @@ pub(crate) struct SideWhois {
     active: Option<Target>,
     entries: HashMap<PeerKey, Entry>,
     /// The refs of the `rail` requests that still wait for their reply.
-    refs: HashMap<String, PeerKey>,
+    refs: HashMap<String, Request>,
+    /// The latest refs that got no reply in time: a late reply is dropped.
+    expired: VecDeque<String>,
     /// The manual requests in flight, by network and nick. The senders only
     /// read the worker state, so the list has its own lock.
     manual: Mutex<Vec<(String, String, Instant)>>,
@@ -107,6 +128,9 @@ impl SideWhois {
     pub(crate) fn note_manual(&self, network: &str, nick: &str, now: Instant) {
         let mut manual = self.manual();
         manual.retain(|(_, _, deadline)| now < *deadline);
+        if manual.len() >= SIDE_WHOIS_LIMIT {
+            manual.remove(0);
+        }
         manual.push((
             network.to_string(),
             nick.to_string(),
@@ -172,7 +196,62 @@ impl SideWhois {
         } else {
             Entry::Unavailable { at: now }
         };
+        self.store(key, entry, now);
+    }
+
+    /// Keeps the entry of a peer. Old entries leave, but never the one of the
+    /// active query: the column still shows it.
+    fn store(&mut self, key: PeerKey, entry: Entry, now: Instant) {
+        let active = self.active.as_ref().map(|target| &target.key);
+        self.entries
+            .retain(|known, entry| Some(known) == active || entry.is_current(now));
+        if !self.entries.contains_key(&key) && self.entries.len() >= SIDE_WHOIS_LIMIT {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(known, _)| Some(*known) != active)
+                .min_by_key(|(_, entry)| entry.eviction_order())
+                .map(|(known, _)| known.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
         self.entries.insert(key, entry);
+    }
+
+    /// Records a `rail` request that went out.
+    fn track(&mut self, key: PeerKey, message_ref: String, now: Instant) {
+        if self.refs.len() >= SIDE_WHOIS_LIMIT {
+            let oldest = self
+                .refs
+                .iter()
+                .min_by_key(|(_, request)| request.deadline)
+                .map(|(message_ref, _)| message_ref.clone());
+            if let Some(oldest) = oldest {
+                self.refs.remove(&oldest);
+                self.end_ref(oldest);
+            }
+        }
+        let deadline = now + COMMAND_REPLY_TIMEOUT;
+        self.refs.insert(
+            message_ref.clone(),
+            Request {
+                key: key.clone(),
+                deadline,
+            },
+        );
+        let entry = Entry::Pending {
+            message_ref: Some(message_ref),
+            deadline,
+        };
+        self.store(key, entry, now);
+    }
+
+    fn end_ref(&mut self, message_ref: String) {
+        if self.expired.len() >= SIDE_WHOIS_LIMIT {
+            self.expired.pop_front();
+        }
+        self.expired.push_back(message_ref);
     }
 
     /// Adds an avatar that the server cached after the reply.
@@ -195,18 +274,19 @@ impl SideWhois {
     /// Takes the command reply of a `rail` request. Returns whether the ref
     /// belongs to one: its outcome shows only in the side column.
     pub(crate) fn take_reply(&mut self, message_ref: &str, accepted: bool, now: Instant) -> bool {
-        let Some(key) = self.refs.remove(message_ref) else {
-            return false;
+        let Some(Request { key, .. }) = self.refs.remove(message_ref) else {
+            // A late reply changes nothing.
+            return self.expired.iter().any(|ended| ended == message_ref);
         };
         if !accepted && self.waits_for(&key, message_ref) {
-            self.entries.insert(key, Entry::Unavailable { at: now });
+            self.store(key, Entry::Unavailable { at: now }, now);
         }
         true
     }
 
     /// The session could not send the request `message_ref`.
     pub(crate) fn fail(&mut self, message_ref: &str) {
-        if let Some(key) = self.refs.remove(message_ref) {
+        if let Some(Request { key, .. }) = self.refs.remove(message_ref) {
             if self.waits_for(&key, message_ref) {
                 self.entries.remove(&key);
             }
@@ -221,12 +301,12 @@ impl SideWhois {
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.entries
-            .values()
-            .filter_map(|entry| match entry {
-                Entry::Pending { deadline, .. } => Some(*deadline),
-                _ => None,
-            })
+        let entries = self.entries.values().filter_map(|entry| match entry {
+            Entry::Pending { deadline, .. } => Some(*deadline),
+            _ => None,
+        });
+        entries
+            .chain(self.refs.values().map(|request| request.deadline))
             .min()
     }
 
@@ -237,6 +317,17 @@ impl SideWhois {
                 *entry = Entry::Unavailable { at: now };
             }
         }
+        let ended: Vec<String> = self
+            .refs
+            .iter()
+            .filter(|(_, request)| request.deadline <= now)
+            .map(|(message_ref, _)| message_ref.clone())
+            .collect();
+        for message_ref in ended {
+            self.refs.remove(&message_ref);
+            self.end_ref(message_ref);
+        }
+        self.manual().retain(|(_, _, deadline)| now < *deadline);
     }
 
     /// The socket dropped, and the pending replies with it.
@@ -328,7 +419,7 @@ fn request_side_whois(state: &mut WorkerState, target: Target, now: Instant) {
             message_ref: None,
             deadline,
         };
-        state.panels.side_whois.entries.insert(target.key, entry);
+        state.panels.side_whois.store(target.key, entry, now);
         return;
     }
     let (Some(session), Some(&network_id)) =
@@ -344,15 +435,7 @@ fn request_side_whois(state: &mut WorkerState, target: Target, now: Instant) {
     // A request that did not go out leaves no entry: the column shows the
     // details as unavailable, and the next selection tries again.
     if let Ok(message_ref) = sent {
-        let side = &mut state.panels.side_whois;
-        side.refs.insert(message_ref.clone(), target.key.clone());
-        side.entries.insert(
-            target.key,
-            Entry::Pending {
-                message_ref: Some(message_ref),
-                deadline: now + COMMAND_REPLY_TIMEOUT,
-            },
-        );
+        state.panels.side_whois.track(target.key, message_ref, now);
     }
 }
 
@@ -421,14 +504,7 @@ mod tests {
     fn pend(state: &mut WorkerState, message_ref: &str, now: Instant) {
         let side = &mut state.panels.side_whois;
         let key = side.active.as_ref().expect("a query").key.clone();
-        side.refs.insert(message_ref.to_string(), key.clone());
-        side.entries.insert(
-            key,
-            Entry::Pending {
-                message_ref: Some(message_ref.to_string()),
-                deadline: now + COMMAND_REPLY_TIMEOUT,
-            },
-        );
+        side.track(key, message_ref.to_string(), now);
     }
 
     fn accept(state: &mut WorkerState, bundle: WhoisBundle, now: Instant) {
@@ -549,6 +625,51 @@ mod tests {
         state.panels.side_whois.lose_connection();
         assert_eq!(state.panels.side_whois.view().state, "unavailable");
         assert_eq!(state.panels.side_whois.next_deadline(), None);
+    }
+
+    #[test]
+    fn many_expired_requests_stay_bounded_and_drop_late_replies() {
+        let now = Instant::now();
+        let mut state = signed_in();
+        let count = SIDE_WHOIS_LIMIT * 4;
+        for index in 0..count {
+            select(&mut state, "libera", &format!("peer{index}"), now);
+            pend(&mut state, &format!("w{index}"), now);
+            state
+                .panels
+                .side_whois
+                .note_manual("libera", &format!("manual{index}"), now);
+        }
+        let side = &mut state.panels.side_whois;
+        assert_eq!(side.refs.len(), SIDE_WHOIS_LIMIT);
+        assert_eq!(side.entries.len(), SIDE_WHOIS_LIMIT);
+        assert_eq!(side.manual().len(), SIDE_WHOIS_LIMIT);
+
+        side.expire(now + COMMAND_REPLY_TIMEOUT);
+        assert!(side.refs.is_empty());
+        assert!(side.manual().is_empty());
+        assert_eq!(side.expired.len(), SIDE_WHOIS_LIMIT);
+        assert_eq!(side.next_deadline(), None);
+
+        // A late reply does not touch a new request for the same peer.
+        let later = now + COMMAND_REPLY_TIMEOUT + SIDE_WHOIS_RETRY;
+        pend(&mut state, "new", later);
+        let side = &mut state.panels.side_whois;
+        assert_eq!(side.entries.len(), 1);
+        assert!(side.take_reply(&format!("w{}", count - 1), false, later));
+        assert_eq!(side.view().state, "loading");
+        assert_eq!(side.next_deadline(), Some(later + COMMAND_REPLY_TIMEOUT));
+    }
+
+    #[test]
+    fn an_old_request_keeps_the_shown_details_of_the_active_query() {
+        let now = Instant::now();
+        let mut state = signed_in();
+        select(&mut state, "libera", "alice", now);
+        accept(&mut state, bundle("libera", "alice", "Alice"), now);
+        let later = now + SIDE_WHOIS_FRESH;
+        accept(&mut state, bundle("libera", "bob", "Bob"), later);
+        assert_eq!(state.panels.side_whois.view().rows, realname("Alice"));
     }
 
     #[test]

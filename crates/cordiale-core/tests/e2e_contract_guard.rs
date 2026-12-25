@@ -139,6 +139,27 @@ fn every_protocol_record_states_the_current_versions() {
     }
 }
 
+/// The user guide must name the minimum version that the client enforces for
+/// encrypted channels.
+#[test]
+fn the_user_guide_states_the_channel_e2e_minimum_version() {
+    let guide = fs::read_to_string(
+        workspace_crates_dir()
+            .parent()
+            .expect("the workspace root")
+            .join("docs/e2e-user-guide.md"),
+    )
+    .expect("the user guide exists");
+    let expected = format!(
+        "The server must use protocol {} or later.",
+        cordiale_core::e2e_protocol::CHANNEL_MIN_PROTOCOL
+    );
+    assert!(
+        guide.contains(&expected),
+        "the user guide must contain: {expected}"
+    );
+}
+
 #[test]
 fn every_test_that_the_contract_names_exists() {
     let contract = fs::read_to_string(
