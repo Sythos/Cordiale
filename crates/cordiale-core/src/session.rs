@@ -254,12 +254,13 @@ pub enum CommandFailure {
     SendFailed,
 }
 
-/// A topic the session currently has joined, and the `join_ref` the
-/// server assigned that join — re-established with a fresh ref on every
-/// reconnect.
+/// A topic the caller wants joined. It stays until a leave, a close of the
+/// topic, a permanent refusal or the end of the session.
 #[derive(Debug, Clone)]
 struct JoinedTopic {
-    join_ref: String,
+    /// The ref of the join written for this topic. `None` while the write
+    /// failed: the topic is pending, and the next connection joins it.
+    join_ref: Option<String>,
     presence: bool,
 }
 
@@ -756,9 +757,10 @@ fn topic_end(message: &PhoenixMessage, joined: &HashMap<String, JoinedTopic>) ->
         "phx_close" => TopicEnd::Close,
         _ => return None,
     };
-    let current = joined.get(&message.topic)?;
+    // A pending topic has no join that a frame can end.
+    let current = joined.get(&message.topic)?.join_ref.as_deref()?;
     match message.join_ref.as_deref() {
-        Some(join_ref) if join_ref != current.join_ref => None,
+        Some(join_ref) if join_ref != current => None,
         _ => Some(end),
     }
 }
@@ -816,10 +818,10 @@ async fn run_session(
         user,
     } = endpoint;
     let user_topic = format!("grappa:user:{user}");
-    // Every joined topic, including the user topic itself, keyed to the
-    // `join_ref` the server assigned it — required on any subsequent
-    // command frame for that topic, and re-established with a fresh ref
-    // on every reconnect (see `SessionCommand::Send`'s doc comment).
+    // Every wanted topic, including the user topic itself, with the
+    // `join_ref` of its join — required on any subsequent command frame
+    // for that topic, and replaced by a fresh ref on every reconnect (see
+    // `SessionCommand::Send`'s doc comment).
     let mut joined_topics: HashMap<String, JoinedTopic> = HashMap::new();
     // Outlives reconnects: the window's state doesn't change because the
     // socket did.
@@ -844,7 +846,7 @@ async fn run_session(
             joined_topics.insert(
                 topic,
                 JoinedTopic {
-                    join_ref: String::new(),
+                    join_ref: None,
                     presence: topic_presence,
                 },
             );
@@ -924,26 +926,19 @@ async fn run_session(
         joined_topics.insert(
             user_topic.clone(),
             JoinedTopic {
-                join_ref: user_join_ref.clone(),
+                join_ref: Some(user_join_ref.clone()),
                 presence: true,
             },
         );
 
-        for (topic, joined) in joined_topics.clone() {
-            if topic == user_topic {
-                continue;
-            }
-            if let Ok(join_ref) = join(&mut socket, &mut refs, &topic, joined.presence).await {
-                join_watch.sent(&topic, &join_ref, Instant::now());
-                joined_topics.insert(
-                    topic,
-                    JoinedTopic {
-                        join_ref,
-                        presence: joined.presence,
-                    },
-                );
-            }
-        }
+        join_wanted_topics(
+            &mut socket,
+            &mut refs,
+            &mut join_watch,
+            &mut joined_topics,
+            &user_topic,
+        )
+        .await;
 
         let mut heartbeat = interval(timing.interval);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1017,7 +1012,7 @@ async fn run_session(
                     {
                         let current = joined_topics
                             .get(&topic)
-                            .filter(|joined| joined.join_ref == expired_ref)
+                            .filter(|joined| joined.join_ref.as_ref() == Some(&expired_ref))
                             .map(|joined| joined.presence);
                         let Some(topic_presence) = current else {
                             continue;
@@ -1049,32 +1044,24 @@ async fn run_session(
                     }
                 } => {
                     for (topic, topic_presence) in rejoins.take_due(Instant::now()) {
-                        match join(&mut socket, &mut refs, &topic, topic_presence).await {
-                            Ok(join_ref) => {
-                                join_watch.sent(&topic, &join_ref, Instant::now());
-                                if topic == user_topic {
-                                    user_join_ref = join_ref.clone();
-                                } else {
-                                    // The reply is read in the frame branch: a
-                                    // refusal schedules the next attempt.
-                                    rejoins.sent(&topic, &join_ref, topic_presence);
-                                }
-                                joined_topics.insert(
-                                    topic,
-                                    JoinedTopic { join_ref, presence: topic_presence },
-                                );
-                            }
-                            // The socket is broken: the read side ends the
-                            // connection, and the next one joins this topic.
-                            Err(_) => {
-                                joined_topics.insert(
-                                    topic,
-                                    JoinedTopic {
-                                        join_ref: String::new(),
-                                        presence: topic_presence,
-                                    },
-                                );
-                            }
+                        let sent = request_join(
+                            &mut socket,
+                            &mut refs,
+                            &mut join_watch,
+                            &mut joined_topics,
+                            &topic,
+                            topic_presence,
+                        )
+                        .await;
+                        let Some(join_ref) = sent else {
+                            continue;
+                        };
+                        if topic == user_topic {
+                            user_join_ref = join_ref;
+                        } else {
+                            // The reply is read in the frame branch: a
+                            // refusal schedules the next attempt.
+                            rejoins.sent(&topic, &join_ref, topic_presence);
                         }
                     }
                 }
@@ -1118,24 +1105,26 @@ async fn run_session(
                         Some(SessionCommand::JoinTopic { topic, presence }) => {
                             rejoins.cancel(&topic);
                             join_watch.cancel(&topic);
-                            let joined = join(&mut socket, &mut refs, &topic, presence).await;
-                            if let Ok(join_ref) = joined {
-                                join_watch.sent(&topic, &join_ref, Instant::now());
-                                joined_topics.insert(topic, JoinedTopic { join_ref, presence });
-                            }
+                            request_join(
+                                &mut socket,
+                                &mut refs,
+                                &mut join_watch,
+                                &mut joined_topics,
+                                &topic,
+                                presence,
+                            )
+                            .await;
                         }
                         Some(SessionCommand::LeaveTopic { topic }) => {
                             rejoins.cancel(&topic);
                             join_watch.cancel(&topic);
-                            if let Some(joined) = joined_topics.remove(&topic) {
-                                let message = leave_message(&topic, &joined, &mut refs);
-                                let _ = socket.send(&message).await;
-                            }
+                            leave_wanted_topic(&mut socket, &mut refs, &mut joined_topics, &topic)
+                                .await;
                         }
                         Some(SessionCommand::Send { topic, event, payload, message_ref }) => {
-                            if let Some(joined) = joined_topics.get(&topic) {
+                            if let Some(join_ref) = written_join_ref(&joined_topics, &topic) {
                                 let message = PhoenixMessage {
-                                    join_ref: Some(joined.join_ref.clone()),
+                                    join_ref: Some(join_ref),
                                     message_ref: Some(message_ref.unwrap_or_else(|| refs.next_ref())),
                                     topic,
                                     event,
@@ -1153,9 +1142,9 @@ async fn run_session(
                         }) => {
                             let failure = if made_for != connection {
                                 Some(CommandFailure::NotConnected)
-                            } else if let Some(joined) = joined_topics.get(&topic) {
+                            } else if let Some(join_ref) = written_join_ref(&joined_topics, &topic) {
                                 let message = PhoenixMessage {
-                                    join_ref: Some(joined.join_ref.clone()),
+                                    join_ref: Some(join_ref),
                                     message_ref: Some(message_ref.clone()),
                                     topic,
                                     event,
@@ -1385,9 +1374,71 @@ async fn join(
     socket.send(&message).await.map(|()| join_ref)
 }
 
-fn leave_message(topic: &str, joined: &JoinedTopic, refs: &mut RefCounter) -> PhoenixMessage {
+/// Records `topic` as wanted, then writes its join. This is the one rule for
+/// the first join, a retry and a reconnect. Returns the ref of the join, or
+/// `None` when the write failed and the topic stays pending.
+async fn request_join(
+    socket: &mut PhoenixSocket,
+    refs: &mut RefCounter,
+    join_watch: &mut JoinWatch,
+    topics: &mut HashMap<String, JoinedTopic>,
+    topic: &str,
+    presence: bool,
+) -> Option<String> {
+    let pending = JoinedTopic {
+        join_ref: None,
+        presence,
+    };
+    topics.insert(topic.to_string(), pending);
+    // A failed write breaks the socket: the read side ends the connection.
+    let join_ref = join(socket, refs, topic, presence).await.ok()?;
+    join_watch.sent(topic, &join_ref, Instant::now());
+    if let Some(wanted) = topics.get_mut(topic) {
+        wanted.join_ref = Some(join_ref.clone());
+    }
+    Some(join_ref)
+}
+
+/// Joins every wanted topic on a new connection, each with a new ref. The
+/// caller joins the user topic before this.
+async fn join_wanted_topics(
+    socket: &mut PhoenixSocket,
+    refs: &mut RefCounter,
+    join_watch: &mut JoinWatch,
+    topics: &mut HashMap<String, JoinedTopic>,
+    user_topic: &str,
+) {
+    let wanted: Vec<(String, bool)> = topics
+        .iter()
+        .filter(|(topic, _)| *topic != user_topic)
+        .map(|(topic, wanted)| (topic.clone(), wanted.presence))
+        .collect();
+    for (topic, presence) in wanted {
+        request_join(socket, refs, join_watch, topics, &topic, presence).await;
+    }
+}
+
+/// Forgets `topic`. The server only hears of it when a join was written.
+async fn leave_wanted_topic(
+    socket: &mut PhoenixSocket,
+    refs: &mut RefCounter,
+    topics: &mut HashMap<String, JoinedTopic>,
+    topic: &str,
+) {
+    if let Some(join_ref) = topics.remove(topic).and_then(|wanted| wanted.join_ref) {
+        let message = leave_message(topic, &join_ref, refs);
+        let _ = socket.send(&message).await;
+    }
+}
+
+/// The ref that a command frame on `topic` must carry, if a join was written.
+fn written_join_ref(topics: &HashMap<String, JoinedTopic>, topic: &str) -> Option<String> {
+    topics.get(topic)?.join_ref.clone()
+}
+
+fn leave_message(topic: &str, join_ref: &str, refs: &mut RefCounter) -> PhoenixMessage {
     PhoenixMessage {
-        join_ref: Some(joined.join_ref.clone()),
+        join_ref: Some(join_ref.to_string()),
         message_ref: Some(refs.next_ref()),
         topic: topic.to_string(),
         event: "phx_leave".to_string(),
@@ -1672,15 +1723,11 @@ mod tests {
 
     #[test]
     fn leave_frame_uses_join_ref_and_a_fresh_message_ref() {
-        let joined = JoinedTopic {
-            join_ref: "join-7".to_string(),
-            presence: false,
-        };
         let mut refs = RefCounter::new();
 
         let message = leave_message(
             "grappa:user:vjt/network:libera/channel:oldnick",
-            &joined,
+            "join-7",
             &mut refs,
         );
 
@@ -1737,7 +1784,7 @@ mod tests {
         joined.insert(
             "net".to_string(),
             JoinedTopic {
-                join_ref: "5".to_string(),
+                join_ref: Some("5".to_string()),
                 presence: true,
             },
         );
@@ -1777,6 +1824,152 @@ mod tests {
     /// frame. `net_statuses` sets the reply status of each join of the
     /// network topic in turn; a join past the list gets `ok`, and a join
     /// that is not `ok` pushes nothing.
+    /// A mock Grappa that reports every frame with the number of its
+    /// connection, and answers none.
+    async fn mock_frame_server() -> (
+        String,
+        mpsc::UnboundedReceiver<(u32, PhoenixMessage)>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://{}/socket/websocket",
+            listener.local_addr().expect("address")
+        );
+        let (frames_tx, frames_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut number = 0;
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                number += 1;
+                #[allow(clippy::result_large_err)]
+                let select_phoenix = |_request: &Request,
+                                      mut response: Response|
+                 -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+                let mut socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                    .await
+                    .expect("handshake");
+                while let Some(Ok(Message::Text(text))) = socket.next().await {
+                    let frame = PhoenixMessage::from_json(text.as_str()).expect("frame");
+                    let _ = frames_tx.send((number, frame));
+                }
+            }
+        });
+        (url, frames_rx, server)
+    }
+
+    /// A socket whose writes all fail, as `WriteNotStarted`.
+    async fn failing_socket(url: &str) -> PhoenixSocket {
+        let mut socket = PhoenixSocket::connect(url, "token").await.expect("connect");
+        let (_shutdown, stop) = watch::channel(true);
+        socket.set_shutdown(stop);
+        socket
+    }
+
+    async fn next_frame(
+        frames: &mut mpsc::UnboundedReceiver<(u32, PhoenixMessage)>,
+    ) -> (u32, PhoenixMessage) {
+        tokio::time::timeout(Duration::from_secs(10), frames.recv())
+            .await
+            .expect("a frame in time")
+            .expect("the server is running")
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_join_stays_pending_and_the_next_connection_joins_it() {
+        let (url, mut frames, server) = mock_frame_server().await;
+        let mut refs = RefCounter::new();
+        let mut watched = JoinWatch::default();
+        let mut topics = HashMap::new();
+
+        let mut socket = failing_socket(&url).await;
+        let sent = request_join(
+            &mut socket,
+            &mut refs,
+            &mut watched,
+            &mut topics,
+            "net",
+            false,
+        )
+        .await;
+        assert_eq!(sent, None);
+        assert_eq!(written_join_ref(&topics, "net"), None);
+        assert!(!topics["net"].presence);
+        assert_eq!(watched.deadline(Duration::from_secs(1)), None);
+        drop(socket);
+
+        let mut socket = PhoenixSocket::connect(&url, "token")
+            .await
+            .expect("connect");
+        join_wanted_topics(&mut socket, &mut refs, &mut watched, &mut topics, "user").await;
+
+        let (connection, frame) = next_frame(&mut frames).await;
+        assert_eq!(connection, 2);
+        assert_eq!(frame.event, "phx_join");
+        assert_eq!(frame.topic, "net");
+        assert_eq!(frame.payload, serde_json::json!({ "presence": false }));
+        assert!(frame.join_ref.is_some());
+        assert_eq!(written_join_ref(&topics, "net"), frame.join_ref);
+        assert!(!topics["net"].presence);
+        assert!(watched.deadline(Duration::from_secs(1)).is_some());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_leave_removes_a_pending_topic_and_prevents_a_later_join() {
+        let (url, mut frames, server) = mock_frame_server().await;
+        let mut refs = RefCounter::new();
+        let mut watched = JoinWatch::default();
+        let mut topics = HashMap::new();
+
+        let mut socket = failing_socket(&url).await;
+        request_join(
+            &mut socket,
+            &mut refs,
+            &mut watched,
+            &mut topics,
+            "net",
+            true,
+        )
+        .await;
+        drop(socket);
+
+        let mut socket = PhoenixSocket::connect(&url, "token")
+            .await
+            .expect("connect");
+        leave_wanted_topic(&mut socket, &mut refs, &mut topics, "net").await;
+        assert!(topics.is_empty());
+        join_wanted_topics(&mut socket, &mut refs, &mut watched, &mut topics, "user").await;
+
+        // The first frame of the connection is this one: no leave and no join
+        // of the removed topic went out before it.
+        request_join(
+            &mut socket,
+            &mut refs,
+            &mut watched,
+            &mut topics,
+            "other",
+            true,
+        )
+        .await;
+        let (_, frame) = next_frame(&mut frames).await;
+        assert_eq!(frame.topic, "other");
+        server.abort();
+    }
+
     async fn mock_session_server(
         end_event: &'static str,
         net_statuses: &'static [&'static str],

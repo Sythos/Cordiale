@@ -1,9 +1,9 @@
 //! Keeps read-cursor updates that the server has not confirmed yet.
 //!
-//! The local cursor moves at once. The server copy moves only after the POST
-//! succeeds or a matching `read_cursor_set` push arrives. A failed or
-//! ambiguous POST leaves the update pending, and a later flush sends it
-//! again. All updates are forward-only, so a repeated send is safe.
+//! The local cursor moves at once. The update stays pending until the POST
+//! answer or a `read_cursor_set` push gives a cursor that is not lower. A
+//! failed or unclear POST leaves the update pending, and a later flush sends
+//! it again. All updates are forward-only, so a repeated send is safe.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -119,13 +119,20 @@ impl ReadCursorSync {
         })
     }
 
-    /// The server answered the POST with its stored cursor. The pending
-    /// update ends when the stored cursor reaches it. A newer pending ID
-    /// stays. Returns true when the window has no more pending update.
-    pub(crate) fn sent_ok(&mut self, key: &WindowKey, sent_id: i64, stored_id: i64) -> bool {
-        let confirmed = sent_id.max(stored_id);
-        self.confirm(key, confirmed);
-        !self.pending.contains_key(key)
+    /// The server answered the POST with its stored cursor, or with none.
+    /// Returns true when the stored cursor confirms the sent ID. A pending ID
+    /// that is higher than the stored cursor stays.
+    pub(crate) fn sent_ok(
+        &mut self,
+        key: &WindowKey,
+        sent_id: i64,
+        stored_id: Option<i64>,
+    ) -> bool {
+        let Some(stored_id) = stored_id else {
+            return false;
+        };
+        self.confirm(key, stored_id);
+        stored_id >= sent_id
     }
 
     /// A matching push or response confirms a cursor. The pending update ends
@@ -166,6 +173,23 @@ impl ReadCursorSync {
         if self.owners.get(key) == Some(&ticket) {
             self.owners.remove(key);
         }
+    }
+
+    /// Counts a send that confirmed nothing. Returns the wait before the next
+    /// send. At the limit, the task loses the window and gets `None`. The
+    /// update stays pending.
+    pub(crate) fn send_failed(
+        &mut self,
+        key: &WindowKey,
+        ticket: u64,
+        failures: &mut u32,
+    ) -> Option<Duration> {
+        *failures += 1;
+        if *failures >= MAX_SEND_ATTEMPTS {
+            self.release(key, ticket);
+            return None;
+        }
+        Some(retry_delay(*failures))
     }
 
     /// The pending ID of a window, if any.
@@ -290,7 +314,7 @@ mod tests {
         assert_eq!(sync.pending_id(&window), Some(10));
         // The retry succeeds.
         assert!(sync.next_send(&window, ticket).is_some());
-        assert!(sync.sent_ok(&window, 10, 10));
+        assert!(sync.sent_ok(&window, 10, Some(10)));
         assert_eq!(sync.pending_id(&window), None);
         assert!(sync.next_send(&window, ticket).is_none());
         // The owner ended with the last call, so a new update gets a task.
@@ -335,13 +359,51 @@ mod tests {
         sync.queue(window.clone(), "#a", 4);
         assert_eq!(sync.pending_id(&window), Some(9));
         // A late reply for an older ID does not end the newer update.
-        assert!(!sync.sent_ok(&window, 4, 4));
+        assert!(sync.sent_ok(&window, 4, Some(4)));
         assert_eq!(sync.pending_id(&window), Some(9));
         // A newer ID that arrives during a send stays after the old reply.
         sync.queue(window.clone(), "#a", 12);
-        assert!(!sync.sent_ok(&window, 9, 9));
+        assert!(sync.sent_ok(&window, 9, Some(9)));
         assert_eq!(sync.pending_id(&window), Some(12));
-        assert!(sync.sent_ok(&window, 12, 12));
+        assert!(sync.sent_ok(&window, 12, Some(12)));
+    }
+
+    #[test]
+    fn missing_or_lower_reply_keeps_the_update_pending() {
+        let mut sync = ReadCursorSync::default();
+        let window = key("net", "#a");
+        sync.queue(window.clone(), "#a", 10);
+        assert!(!sync.sent_ok(&window, 10, None));
+        assert_eq!(sync.pending_id(&window), Some(10));
+        assert!(!sync.sent_ok(&window, 10, Some(7)));
+        assert_eq!(sync.pending_id(&window), Some(10));
+    }
+
+    #[test]
+    fn matching_or_higher_reply_confirms_the_update() {
+        for stored in [10, 11] {
+            let mut sync = ReadCursorSync::default();
+            let window = key("net", "#a");
+            sync.queue(window.clone(), "#a", 10);
+            assert!(sync.sent_ok(&window, 10, Some(stored)));
+            assert_eq!(sync.pending_id(&window), None);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_sends_stop_at_the_limit_and_stay_pending() {
+        let mut sync = ReadCursorSync::default();
+        let window = key("net", "#a");
+        sync.queue(window.clone(), "#a", 10);
+        let (_, ticket) = sync.take_idle().remove(0);
+        let mut failures = 0;
+        for _ in 1..MAX_SEND_ATTEMPTS {
+            assert!(sync.send_failed(&window, ticket, &mut failures).is_some());
+            assert!(sync.take_idle().is_empty());
+        }
+        assert_eq!(sync.send_failed(&window, ticket, &mut failures), None);
+        assert_eq!(sync.pending_id(&window), Some(10));
+        assert_eq!(sync.take_idle().len(), 1);
     }
 
     #[test]

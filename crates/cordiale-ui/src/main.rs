@@ -30,7 +30,7 @@ mod admin_uploads;
 mod audio_output;
 mod avif_image;
 mod ceremony;
-#[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ctap-hid", target_os = "linux"))]
 mod ceremony_ctap;
 mod channels;
 mod command_replies;
@@ -48,7 +48,7 @@ mod history_requests;
 mod home;
 mod input_history;
 mod invite_link;
-#[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ctap-hid", target_os = "linux"))]
 mod key_prompt;
 mod layout_trace;
 mod link_hover;
@@ -813,7 +813,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_passkey_available(ceremony::available());
     // USB security keys have no system dialog: Cordiale's own prompt asks
     // for the PIN and the touch (issue #161).
-    #[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(feature = "ctap-hid", target_os = "linux"))]
     key_prompt::install(&ui);
 
     register_passkey_callbacks(&ui, &worker_tx);
@@ -857,9 +857,8 @@ fn main() -> Result<(), slint::PlatformError> {
     // auto-away and the push suppression. The window counts as foreground
     // when it has keyboard focus and is not minimized. The state is polled
     // from winit rather than rebuilt from window events: Wayland reports no
-    // minimize, and macOS' focus events are unreliable (Slint queries the
-    // window itself there too). Grappa debounces the signal by minutes, so
-    // a second of latency is invisible.
+    // minimize. Grappa debounces the signal by minutes, so a second of
+    // latency is invisible.
     let foreground_timer = slint::Timer::default();
     {
         use slint::winit_030::WinitWindowAccessor;
@@ -9181,10 +9180,14 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                     .await
                 {
                     Ok(stored) => {
-                        failures = 0;
-                        if let Ok(mut sync) = sync.lock() {
-                            sync.sent_ok(&key, send.message_id, stored);
+                        let confirmed = sync
+                            .lock()
+                            .is_ok_and(|mut sync| sync.sent_ok(&key, send.message_id, stored));
+                        if confirmed {
+                            failures = 0;
+                            continue;
                         }
+                        persistence::log_line("read cursor write-back not confirmed");
                     }
                     Err(err) if read_cursor_sync::is_closed_query_error(&err) => {
                         // The query is gone: no retry, and only the matching
@@ -9193,19 +9196,20 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                         if let Ok(mut sync) = sync.lock() {
                             sync.reject(&key, send.message_id);
                         }
+                        continue;
                     }
                     Err(err) => {
                         persistence::log_line(&format!("read cursor write-back failed: {err:?}"));
-                        failures += 1;
-                        if failures >= read_cursor_sync::MAX_SEND_ATTEMPTS {
-                            if let Ok(mut sync) = sync.lock() {
-                                sync.release(&key, ticket);
-                            }
-                            break;
-                        }
-                        tokio::time::sleep(read_cursor_sync::retry_delay(failures)).await;
                     }
                 }
+                let delay = sync
+                    .lock()
+                    .ok()
+                    .and_then(|mut sync| sync.send_failed(&key, ticket, &mut failures));
+                let Some(delay) = delay else {
+                    break;
+                };
+                tokio::time::sleep(delay).await;
             }
         });
     }
@@ -10182,27 +10186,62 @@ fn normalize_server_url(url: &str) -> String {
     }
 }
 
-/// What the user typed, trimmed, with a scheme and without trailing slashes.
+/// Splits an explicit scheme from what follows its `:`. A `:` without a `/`
+/// after it starts a port, as in `localhost:4000`, not a scheme.
+fn split_scheme(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once(':')?;
+    let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    (is_scheme && rest.starts_with('/')).then_some((scheme, rest))
+}
+
+/// What the user typed, trimmed, without trailing slashes, with its scheme in
+/// lower case. An address without a scheme gets `https://`. A scheme without
+/// `//` stays as typed, so `server_url_problem` refuses it.
 fn typed_server_url(url: &str) -> String {
-    let trimmed = url.trim().trim_end_matches('/');
-    let with_scheme = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed.to_string()
+    let trimmed = url.trim();
+    match split_scheme(trimmed) {
+        Some((scheme, rest)) => match rest.strip_prefix("//") {
+            Some(rest) => format!(
+                "{}://{}",
+                scheme.to_ascii_lowercase(),
+                rest.trim_end_matches('/')
+            ),
+            None => trimmed.trim_end_matches('/').to_string(),
+        },
+        None => format!("https://{}", trimmed.trim_end_matches('/')),
+    }
+}
+
+/// The status kind that says why a sign-in can't use a typed address, or
+/// `None` when it can. The address needs one scheme, `http://` or `https://`.
+fn server_url_problem(typed: &str) -> Option<&'static str> {
+    let supported = typed
+        .strip_prefix("https://")
+        .or_else(|| typed.strip_prefix("http://"))
+        .is_some_and(|rest| split_scheme(rest).is_none());
+    if !supported {
+        Some("server-url-scheme")
+    } else if !server_url_is_safe(typed) {
+        Some("server-url-unsafe")
     } else {
-        format!("https://{trimmed}")
-    };
-    with_scheme.trim_end_matches('/').to_string()
+        None
+    }
 }
 
 /// The normalized server URL a sign-in may use. An address that does not
-/// parse, or that holds user information, a query or a fragment, is
-/// refused: the status line says why and nothing is saved, logged or sent.
+/// parse, that has an unsupported scheme, or that holds user information, a
+/// query or a fragment, is refused: the status line says why and nothing is
+/// saved, logged or sent.
 fn checked_server_url(ui: &slint::Weak<AppWindow>, url: &str) -> Option<String> {
-    if server_url_is_safe(&typed_server_url(url)) {
+    let Some(problem) = server_url_problem(&typed_server_url(url)) else {
         return Some(normalize_server_url(url));
-    }
+    };
     if let Some(ui) = ui.upgrade() {
         ui.set_connecting(false);
-        ui.set_status_kind("server-url-unsafe".into());
+        ui.set_status_kind(problem.into());
         ui.set_status_message("".into());
     }
     None
@@ -12279,8 +12318,6 @@ fn open_in_browser(href: &str) {
         let mut command = std::process::Command::new("rundll32");
         command.arg("url.dll,FileProtocolHandler");
         command
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
     } else {
         std::process::Command::new("xdg-open")
     };
@@ -12298,8 +12335,6 @@ fn open_folder(dir: &std::path::Path) -> bool {
     }
     let mut command = if cfg!(target_os = "windows") {
         std::process::Command::new("explorer")
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
     } else {
         std::process::Command::new("xdg-open")
     };
@@ -15346,9 +15381,17 @@ fn load_remembered_server_url() -> String {
 /// Remembers the last server URL the user tried, regardless of whether the
 /// connection attempt succeeds — so it's pre-filled again next launch.
 fn remember_server_url(server_url: &str) {
-    let mut file = persistence::load_servers_file().unwrap_or_default();
-    file.selected_server_base_url = Some(normalize_server_url(server_url));
-    let _ = persistence::save_servers_file(&file);
+    log_servers_update(persistence::update_servers_file(|file| {
+        file.selected_server_base_url = Some(normalize_server_url(server_url));
+    }));
+}
+
+/// Logs a failed `servers.json` update, without the error: it could quote
+/// the file's content.
+fn log_servers_update(result: Result<(), persistence::PersistenceError>) {
+    if result.is_err() {
+        persistence::log_line("servers.json was not updated");
+    }
 }
 
 /// Shows the passkey origin saved for `server_url` in the origin field.
@@ -15377,42 +15420,9 @@ fn remember_profile(server_url: &str, identifier: &str, bearer: &str) {
         let _ = store.set_secret(server_url, identifier, bearer);
     }
 
-    let mut file = persistence::load_servers_file().unwrap_or_default();
-
-    if !file
-        .servers
-        .iter()
-        .any(|server| server.base_url == server_url)
-    {
-        file.servers.push(cordiale_core::domain::Server {
-            base_url: server_url.to_string(),
-            label: server_url.to_string(),
-        });
-    }
-
-    select_after_sign_in(&mut file, server_url, identifier);
-    let _ = persistence::save_servers_file(&file);
-}
-
-/// Adds or updates the remembered profile of a successful sign-in and makes
-/// it the selected one.
-fn select_after_sign_in(file: &mut persistence::ServersFile, server_url: &str, identifier: &str) {
-    let profile = file
-        .profiles
-        .iter_mut()
-        .find(|profile| profile.server_base_url == server_url && profile.identifier == identifier);
-    if let Some(profile) = profile {
-        profile.auth_method = AuthMethod::BearerToken;
-        profile.remembered = true;
-    } else {
-        file.profiles.push(Profile {
-            server_base_url: server_url.to_string(),
-            identifier: identifier.to_string(),
-            auth_method: AuthMethod::BearerToken,
-            remembered: true,
-        });
-    }
-    file.selected_profile_identifier = Some(identifier.to_string());
+    log_servers_update(persistence::update_servers_file(|file| {
+        file.remember_profile(server_url, identifier);
+    }));
 }
 
 /// The saved profile for `server_url`, shared by the form prefill and the
@@ -15495,6 +15505,7 @@ fn known_servers_model() -> slint::ModelRc<slint::SharedString> {
 /// The stored bearer is never shown; it is used by the saved-profile
 /// sign-in and by the automatic sign-in at launch.
 fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
+    clear_password_field(ui);
     ui.set_saved_profile_identifier("".into());
     ui.set_saved_profile_server_url("".into());
     let file = persistence::load_servers_file().unwrap_or_default();
@@ -15506,7 +15517,7 @@ fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
     // The kept login password fills the (masked) field, so Connect works
     // without typing it again; a blank field would mean guest sign-in.
     if let Some(password) = remembered_login_password(server_url, &profile.identifier) {
-        ui.set_password(password.into());
+        fill_saved_password(ui, server_url, &profile.identifier, &password);
     }
     if matches!(
         remembered_profile_credential(server_url, &profile.identifier),
@@ -15515,6 +15526,28 @@ fn prefill_remembered_profile(ui: &AppWindow, server_url: &str) {
         ui.set_saved_profile_identifier(profile.identifier.clone().into());
         ui.set_saved_profile_server_url(server_url.into());
     }
+}
+
+/// Puts a saved login password in the connect form, bound to its profile.
+fn fill_saved_password(ui: &AppWindow, server_url: &str, identifier: &str, password: &str) {
+    ui.set_password(password.into());
+    ui.set_saved_password_server_url(server_url.into());
+    ui.set_saved_password_identifier(identifier.into());
+}
+
+fn clear_password_field(ui: &AppWindow) {
+    ui.set_password("".into());
+    ui.set_saved_password_server_url("".into());
+    ui.set_saved_password_identifier("".into());
+}
+
+/// False when the form holds a saved password of another server or account.
+/// `server_url` is normalized. A typed password has no saved owner.
+fn password_belongs_to(ui: &AppWindow, server_url: &str, identifier: &str) -> bool {
+    let saved_server_url = ui.get_saved_password_server_url();
+    saved_server_url.is_empty()
+        || (normalize_server_url(&saved_server_url) == server_url
+            && ui.get_saved_password_identifier() == identifier)
 }
 
 enum RememberedProfileCredential {

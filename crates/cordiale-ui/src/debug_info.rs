@@ -171,7 +171,6 @@ fn windowing_system_of(winit: &slint::winit_030::winit::window::Window) -> Optio
         RawWindowHandle::Wayland(_) => Some("Wayland"),
         RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_) => Some("X11"),
         RawWindowHandle::Win32(_) => Some("Windows (Win32)"),
-        RawWindowHandle::AppKit(_) => Some("macOS (AppKit)"),
         _ => None,
     }
 }
