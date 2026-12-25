@@ -222,6 +222,23 @@ struct HomeNetworkRow {
     featured-error: string,
 }
 
+// The structured result of a failed DCC transfer (`meta.event`). `code` is
+// empty for every other row. A value that the code does not have is empty.
+struct DccResult {
+    code: string,
+    nick: string,
+    file: string,
+    received: string,
+    declared: string,
+    seconds: string,
+    reason: string,
+    verb: string,
+    limit: string,
+    count: string,
+    // The translated sentence the row shows; empty until it is written.
+    text: string,
+}
+
 // One color/weight run within a rendered chat line — mIRC control codes
 // (see `cordiale_core::formatting`) already parsed out on the Rust side.
 // One line of chat; the body is styled text built from its mIRC runs, so
@@ -275,6 +292,8 @@ struct ChatLine {
     // ("Friday, 2026-11-13"). Empty for every message row. A separator has
     // no sender, id, body or menu.
     separator: string,
+    // A DCC result row: the body is the translated sentence of this event.
+    dcc-result: DccResult,
 }
 
 // One row in the admin Sessions list.
@@ -2483,6 +2502,63 @@ export component AppWindow inherits Window {
     }
     // True when the paste went up as a file, so the compose box skips it.
     callback paste-requested() -> bool;
+
+    // The sentence of a DCC result row. File names and error terms go in
+    // unchanged.
+    pure function dcc-file-name(file: string) -> string {
+        return file == "" ? @tr("unnamed file") : file;
+    }
+    public pure function dcc-result-text(r: DccResult) -> string {
+        if r.code == "dcc_expired" {
+            return @tr("DCC from {0}, {1}: the offer expired.", r.nick, root.dcc-file-name(r.file));
+        }
+        if r.code == "dcc_connect_refused" {
+            return @tr("DCC from {0}, {1}: the connection was refused.", r.nick, root.dcc-file-name(r.file));
+        }
+        if r.code == "dcc_connect_timeout" {
+            return @tr("DCC from {0}, {1}: the connection timed out.", r.nick, root.dcc-file-name(r.file));
+        }
+        if r.code == "dcc_idle_timeout" {
+            return @tr("DCC from {0}, {1}: the transfer stopped receiving data.", r.nick, root.dcc-file-name(r.file));
+        }
+        if r.code == "dcc_short_transfer" {
+            return @tr("DCC from {0}, {1}: the transfer ended early, {2} of {3} bytes received.", r.nick, root.dcc-file-name(r.file), r.received, r.declared);
+        }
+        if r.code == "dcc_too_slow" {
+            return @tr("DCC from {0}, {1}: the transfer was too slow, {2} of {3} bytes received in {4} s.", r.nick, root.dcc-file-name(r.file), r.received, r.declared, r.seconds);
+        }
+        if r.code == "dcc_tcp" {
+            return @tr("DCC from {0}, {1}: network error ({2}).", r.nick, root.dcc-file-name(r.file), r.reason);
+        }
+        if r.code == "dcc_fs" {
+            return @tr("DCC from {0}, {1}: file system error ({2}).", r.nick, root.dcc-file-name(r.file), r.reason);
+        }
+        if r.code == "dcc_passive" {
+            return @tr("DCC from {0}: passive transfers are not supported.", r.nick);
+        }
+        if r.code == "dcc_malformed" {
+            return @tr("DCC from {0}: the request is not valid.", r.nick);
+        }
+        if r.code == "dcc_address" {
+            return @tr("DCC from {0}: the sender address is not allowed.", r.nick);
+        }
+        if r.code == "dcc_spool" {
+            return @tr("DCC from {0}: the server cannot store the file.", r.nick);
+        }
+        if r.code == "dcc_too_many" {
+            return @tr("DCC from {0}: there are too many transfers.", r.nick);
+        }
+        if r.code == "dcc_subcommand" {
+            return @tr("DCC from {0}: the command {1} is not supported.", r.nick, r.verb);
+        }
+        if r.code == "dcc_too_large" {
+            return @tr("DCC from {0}: the file is larger than the limit of {1} MB.", r.nick, r.limit);
+        }
+        if r.code == "dcc_daily" {
+            return @tr("DCC from {0}: you reached the daily limit of transfers ({1}).", r.nick, r.count);
+        }
+        return "";
+    }
 
     // Admin — Settings > Admin, only meaningful when `is-admin` (see
     // `docs/protocol-notes.md` §4ter): a deliberately small slice of

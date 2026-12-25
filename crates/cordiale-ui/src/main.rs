@@ -35,6 +35,7 @@ mod channels;
 mod command_replies;
 mod command_usage;
 mod dates;
+mod dcc_result;
 mod debug_info;
 mod e2e_files;
 mod e2e_runtime;
@@ -4051,10 +4052,15 @@ fn chat_row_text(line: &ChatLine) -> String {
     if !line.separator.is_empty() {
         return format!("--- {} ---", line.separator);
     }
-    let body: String = cordiale_core::formatting::parse_mirc_text(&line.reply_body)
-        .into_iter()
-        .map(|run| run.text)
-        .collect();
+    // A DCC result row copies the sentence it shows.
+    let body: String = if line.dcc_result.text.is_empty() {
+        cordiale_core::formatting::parse_mirc_text(&line.reply_body)
+            .into_iter()
+            .map(|run| run.text)
+            .collect()
+    } else {
+        line.dcc_result.text.to_string()
+    };
     if line.nick.is_empty() {
         format!("[{}] {}", line.timestamp, body)
     } else {
@@ -9431,6 +9437,9 @@ struct RenderedMessage {
     /// validated and decrypted it, or sent it encrypted, sets this; parsed
     /// wire rows start as `false`, so an unknown state shows no lock.
     encrypted: bool,
+    /// The `meta.event` of a failed DCC transfer. The row shows its
+    /// translated sentence; `text` keeps the server body.
+    dcc_result: Option<DccResult>,
 }
 
 /// The user that a join, part or quit event is about, or `None` for any
@@ -9727,6 +9736,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             event_nick: membership_event_nick(kind, nick),
             nick_spans,
             encrypted: false,
+            dcc_result: None,
         };
     }
 
@@ -9735,6 +9745,9 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
     // join/part/quit — distinguishing it from an ordinary privmsg without
     // hiding its content the way a synthesized sentence would.
     let italic = matches!(kind, Some("notice") | Some("server_event"));
+    let dcc_result = (kind == Some("server_event"))
+        .then(|| dcc_result::parse(payload))
+        .flatten();
 
     match (nick, body) {
         (Some(nick), Some(body)) => RenderedMessage {
@@ -9749,6 +9762,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             event_nick: None,
             nick_spans: Vec::new(),
             encrypted: false,
+            dcc_result,
         },
         (None, Some(body)) => RenderedMessage {
             timestamp,
@@ -9762,6 +9776,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             event_nick: None,
             nick_spans: Vec::new(),
             encrypted: false,
+            dcc_result,
         },
         _ => RenderedMessage {
             timestamp,
@@ -9777,6 +9792,7 @@ fn render_message(payload: &Value, event_fallback: Option<&str>) -> RenderedMess
             event_nick: None,
             nick_spans: Vec::new(),
             encrypted: false,
+            dcc_result: None,
         },
     }
 }
@@ -11664,6 +11680,7 @@ fn chat_line_from_message(
         encrypted: message_lock_visible(message),
         incoming,
         separator: Default::default(),
+        dcc_result: message.dcc_result.clone().unwrap_or_default(),
     }
 }
 
@@ -12720,8 +12737,11 @@ fn with_chat_lines_model(ui: &AppWindow, mutate: impl FnOnce(&slint::VecModel<Ch
 /// "reset" notification that keeps the estimate) is what lets
 /// `appwindow.slint`'s `chat-list.follow-bottom` logic hold the view
 /// steady instead of jumping (GitHub issue #89).
-fn show_chat_lines(ui: &AppWindow, lines: Vec<ChatLine>) {
+fn show_chat_lines(ui: &AppWindow, mut lines: Vec<ChatLine>) {
     layout_trace::invalidate_chat_rows();
+    for line in &mut lines {
+        dcc_result::localize(ui, line);
+    }
     with_chat_lines_model(ui, |model| model.set_vec(lines));
 }
 

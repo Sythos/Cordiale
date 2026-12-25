@@ -2158,6 +2158,7 @@ fn query_windows_snapshot_migrates_cache_on_case_only_nick_change() {
             event_nick: None,
             nick_spans: Vec::new(),
             encrypted: false,
+            dcc_result: None,
         }],
     );
     state
@@ -2288,6 +2289,7 @@ fn state_with_selected_query(
             event_nick: None,
             nick_spans: Vec::new(),
             encrypted: false,
+            dcc_result: None,
         }],
     );
     state
@@ -2991,6 +2993,7 @@ fn active_window_counts_clear_only_when_the_latest_row_is_visible() {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     };
     state.windows.current_channel = Some(channel.clone());
     state.windows.chat_visible = true;
@@ -14324,6 +14327,7 @@ fn read_cursor_write_back_is_forward_only() {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     };
     assert_eq!(read_cursor_to_write(&mut state), None);
     state.windows.chat_visible = true;
@@ -14373,6 +14377,7 @@ fn read_cursor_waits_until_the_newest_row_is_visible() {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     };
     state.windows.current_channel = Some(key.clone());
     state
@@ -14413,6 +14418,7 @@ fn visible_bottom_read_clears_only_the_active_window() {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     };
     state.windows.current_channel = Some(active.clone());
     state.windows.chat_visible = true;
@@ -14476,6 +14482,7 @@ fn locked_query_read_state_does_not_write_the_plain_query_cursor() {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: true,
+        dcc_result: None,
     };
     state.windows.current_query = true;
     state.windows.chat_visible = true;
@@ -14584,6 +14591,7 @@ fn catch_up_row(id: i64) -> RenderedMessage {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     }
 }
 
@@ -14855,6 +14863,7 @@ fn catch_up_anchors_cover_joined_channels_and_keep_the_first_one() {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     };
     let mut state = WorkerState::new();
     let joined = ("libera".to_string(), "#rust".to_string());
@@ -14914,6 +14923,7 @@ fn history_tail_replaces_old_rows_keeps_live_ones_and_marks_the_hole() {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     };
     let mut messages = vec![line(1), line(2), line(900)];
     // The tail arrives newest first, like the default page.
@@ -14939,6 +14949,7 @@ fn history_tail_without_rows_leaves_the_window_alone() {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     }];
     replace_with_history_tail(&mut messages, Vec::new());
     assert_eq!(messages.len(), 1);
@@ -15606,6 +15617,7 @@ fn history_row(id: Option<i64>, server_time: Option<i64>) -> RenderedMessage {
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted: false,
+        dcc_result: None,
     }
 }
 
@@ -17256,6 +17268,7 @@ fn e2e_row(id: i64, nick: Option<&str>, italic: bool, encrypted: bool) -> Render
         event_nick: None,
         nick_spans: Vec::new(),
         encrypted,
+        dcc_result: None,
     }
 }
 
@@ -21524,4 +21537,128 @@ fn the_lifetime_picked_during_the_copy_stays() {
     let captured = reviewed_file::ReviewedFile::capture(path.to_path_buf());
     finish_capture(&ui, path.to_path_buf(), generation, captured);
     assert_eq!(ui.get_upload_confirm_ttl_index(), 2);
+}
+
+/// A history row of a failed DCC transfer with `event` as `meta.event`.
+fn dcc_result_row(event: Value) -> Value {
+    serde_json::json!({
+        "id": 7,
+        "kind": "server_event",
+        "sender": "grappa",
+        "body": "Server body",
+        "meta": {"event": event}
+    })
+}
+
+/// The row the chat pane shows for a history row.
+fn shown_dcc_row(ui: &AppWindow, payload: &Value) -> ChatLine {
+    use slint::Model as _;
+    let message = history::render_history_entry(payload);
+    show_chat_lines(ui, chat_lines_model(&[message], true));
+    ui.get_chat_lines().row_data(0).expect("one row")
+}
+
+#[test]
+fn every_dcc_result_shape_shows_its_sentence_with_the_event_values() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let file = "my *a* [b].zip";
+    let with_file = |code: &str| serde_json::json!({"code": code, "nick": "bob", "file": file});
+    let plain = |code: &str| serde_json::json!({"code": code, "nick": "bob"});
+    let cases = [
+        (with_file("dcc_expired"), "the offer expired."),
+        (
+            with_file("dcc_connect_refused"),
+            "the connection was refused.",
+        ),
+        (
+            with_file("dcc_connect_timeout"),
+            "the connection timed out.",
+        ),
+        (
+            with_file("dcc_idle_timeout"),
+            "the transfer stopped receiving data.",
+        ),
+        (
+            serde_json::json!({"code": "dcc_short_transfer", "nick": "bob", "file": file,
+                "received": 10, "declared": 99}),
+            "the transfer ended early, 10 of 99 bytes received.",
+        ),
+        (
+            serde_json::json!({"code": "dcc_too_slow", "nick": "bob", "file": file,
+                "received": 10, "declared": 99, "seconds": 30}),
+            "the transfer was too slow, 10 of 99 bytes received in 30 s.",
+        ),
+        (
+            serde_json::json!({"code": "dcc_tcp", "nick": "bob", "file": file,
+                "reason": "econnreset"}),
+            "network error (econnreset).",
+        ),
+        (
+            serde_json::json!({"code": "dcc_fs", "nick": "bob", "file": file,
+                "reason": "enospc"}),
+            "file system error (enospc).",
+        ),
+    ];
+    for (event, tail) in cases {
+        let line = shown_dcc_row(&ui, &dcc_result_row(event));
+        let expected = format!("DCC from bob, {file}: {tail}");
+        assert_eq!(line.selectable_body, expected.as_str());
+        assert!(line.selectable);
+        assert!(chat_row_text(&line).ends_with(&expected));
+        assert_eq!(line.reply_body, "Server body");
+    }
+    let cases = [
+        (plain("dcc_passive"), "passive transfers are not supported."),
+        (plain("dcc_malformed"), "the request is not valid."),
+        (plain("dcc_address"), "the sender address is not allowed."),
+        (plain("dcc_spool"), "the server cannot store the file."),
+        (plain("dcc_too_many"), "there are too many transfers."),
+        (
+            serde_json::json!({"code": "dcc_subcommand", "nick": "bob", "verb": "CHAT"}),
+            "the command CHAT is not supported.",
+        ),
+        (
+            serde_json::json!({"code": "dcc_too_large", "nick": "bob", "mb": 1.5}),
+            "the file is larger than the limit of 1.5 MB.",
+        ),
+        (
+            serde_json::json!({"code": "dcc_daily", "nick": "bob", "n": 5}),
+            "you reached the daily limit of transfers (5).",
+        ),
+    ];
+    for (event, tail) in cases {
+        let line = shown_dcc_row(&ui, &dcc_result_row(event));
+        assert_eq!(
+            line.selectable_body,
+            format!("DCC from bob: {tail}").as_str()
+        );
+    }
+    let nameless = serde_json::json!({"code": "dcc_expired", "nick": "bob", "file": null});
+    assert_eq!(
+        shown_dcc_row(&ui, &dcc_result_row(nameless)).selectable_body,
+        "DCC from bob, unnamed file: the offer expired."
+    );
+}
+
+#[test]
+fn a_row_without_a_known_dcc_event_keeps_the_server_body() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let old_row = serde_json::json!({
+        "id": 7, "kind": "server_event", "sender": "grappa", "body": "Server body"
+    });
+    let rows = [
+        old_row,
+        dcc_result_row(serde_json::json!({"code": "dcc_future", "nick": "bob"})),
+        // A known code with a missing value.
+        dcc_result_row(serde_json::json!({"code": "dcc_daily", "nick": "bob"})),
+        dcc_result_row(serde_json::json!({"code": "dcc_expired"})),
+    ];
+    for row in rows {
+        let line = shown_dcc_row(&ui, &row);
+        assert!(line.dcc_result.code.is_empty(), "{row}");
+        assert_eq!(line.selectable_body, "Server body", "{row}");
+        assert!(chat_row_text(&line).ends_with("Server body"), "{row}");
+    }
 }
