@@ -350,7 +350,7 @@ fn services_history_keeps_sixteen_commands_and_walks_both_ways() {
 
 #[test]
 fn services_history_is_saved_for_each_account_network_and_service() {
-    let path = history_store_path("services");
+    let (_dir, path) = history_store_path("services");
     let store = || cordiale_core::input_history_store::InputHistoryStore::at(path.clone());
     let mut history = ServiceCommandHistory::default();
     history.open_with(store(), "account-a", "libera", "NickServ");
@@ -16262,9 +16262,8 @@ fn upload_does_not_start_when_the_flag_is_already_set() {
 
 #[test]
 fn staged_upload_keeps_the_content_the_user_confirmed() {
-    let dir = std::env::temp_dir().join(format!("cordiale-stage-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("test folder");
-    let original = dir.join("picture.png");
+    let dir = tempfile::tempdir().expect("test folder");
+    let original = dir.path().join("picture.png");
     std::fs::write(&original, b"confirmed").expect("write original");
     let unreviewed = reviewed_file::ReviewedFile::unreviewed(original.clone());
     let staged = stage_upload_file(&unreviewed, None).expect("staged copy");
@@ -16280,7 +16279,6 @@ fn staged_upload_keeps_the_content_the_user_confirmed() {
         stage_upload_file(&unreviewed, Some(3)).err(),
         Some("attach-too-large")
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -18967,14 +18965,15 @@ fn input_history_keeps_sixteen_entries_and_ignores_empty_input() {
     assert_eq!(seen.last().map(String::as_str), Some("entry 1"));
 }
 
-fn history_store_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "cordiale-ui-input-history-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("input_history.json")
+/// A history file path in a new folder. The folder is removed when the first
+/// value is dropped.
+fn history_store_path(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("cordiale-ui-input-history-{name}-"))
+        .tempdir()
+        .expect("test folder");
+    let path = dir.path().join("input_history.json");
+    (dir, path)
 }
 
 fn persistent_history(path: &std::path::Path, account: &str) -> input_history::InputHistory {
@@ -18986,7 +18985,7 @@ fn persistent_history(path: &std::path::Path, account: &str) -> input_history::I
 
 #[test]
 fn input_history_is_recalled_after_a_restart_with_the_draft() {
-    let path = history_store_path("restart");
+    let (_dir, path) = history_store_path("restart");
     let key = history_key("libera", "#rust");
     let mut history = persistent_history(&path, "server\u{0}alice");
     history.record(&key, "one");
@@ -19008,7 +19007,7 @@ fn input_history_is_recalled_after_a_restart_with_the_draft() {
 
 #[test]
 fn saved_input_history_keeps_sixteen_entries() {
-    let path = history_store_path("limit");
+    let (_dir, path) = history_store_path("limit");
     let key = history_key("libera", "#rust");
     let mut history = persistent_history(&path, "account");
     for index in 0..17 {
@@ -19024,7 +19023,7 @@ fn saved_input_history_keeps_sixteen_entries() {
 
 #[test]
 fn saved_input_history_is_separate_for_account_network_and_channel() {
-    let path = history_store_path("separate");
+    let (_dir, path) = history_store_path("separate");
     let key = history_key("libera", "#rust");
     let mut history = persistent_history(&path, "account-a");
     history.record(&key, "mine");
@@ -19049,7 +19048,7 @@ fn saved_input_history_is_separate_for_account_network_and_channel() {
 
 #[test]
 fn input_history_does_not_save_secret_commands() {
-    let path = history_store_path("secret");
+    let (_dir, path) = history_store_path("secret");
     let key = history_key("libera", "#rust");
     let mut history = persistent_history(&path, "account");
     history.record(&key, "/msg NickServ identify swordfish");
@@ -19070,7 +19069,7 @@ fn input_history_does_not_save_secret_commands() {
 
 #[test]
 fn sign_out_removes_the_saved_history_of_the_account_only() {
-    let path = history_store_path("sign-out");
+    let (_dir, path) = history_store_path("sign-out");
     let key = history_key("libera", "#rust");
     let mut first = persistent_history(&path, "account-a");
     first.record(&key, "mine");
@@ -19090,7 +19089,7 @@ fn sign_out_removes_the_saved_history_of_the_account_only() {
 
 #[test]
 fn sign_out_keeps_the_history_of_the_next_account_in_the_same_run() {
-    let path = history_store_path("next-account");
+    let (_dir, path) = history_store_path("next-account");
     let key = history_key("libera", "#rust");
     let mut setup = persistent_history(&path, "account-a");
     setup.record(&key, "mine");
