@@ -351,12 +351,13 @@ fn services_history_keeps_sixteen_commands_and_walks_both_ways() {
 #[test]
 fn services_history_is_saved_for_each_account_network_and_service() {
     let path = history_store_path("services");
-    let store = || cordiale_core::input_history_store::InputHistoryStore::at(path.clone());
+    let writer = history_writer(&path);
     let mut history = ServiceCommandHistory::default();
-    history.open_with(store(), "account-a", "libera", "NickServ");
+    history.open_with(writer.clone(), "account-a", "libera", "NickServ");
     history.record("info alice");
     history.record("identify swordfish");
     history.record("info bob");
+    assert!(writer.flush(std::time::Duration::from_secs(30)));
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
         .contains("swordfish"));
@@ -364,7 +365,7 @@ fn services_history_is_saved_for_each_account_network_and_service() {
 
     // A new console of the same account, network and service recalls them.
     let mut again = ServiceCommandHistory::default();
-    again.open_with(store(), "account-a", "libera", "nickserv");
+    again.open_with(history_writer(&path), "account-a", "libera", "nickserv");
     assert_eq!(again.older("draft").as_deref(), Some("info bob"));
     assert_eq!(again.older("info bob").as_deref(), Some("info alice"));
     assert_eq!(again.newer("info alice").as_deref(), Some("info bob"));
@@ -376,7 +377,7 @@ fn services_history_is_saved_for_each_account_network_and_service() {
         ("account-a", "libera", "ChanServ"),
     ] {
         let mut other = ServiceCommandHistory::default();
-        other.open_with(store(), account, network, service);
+        other.open_with(history_writer(&path), account, network, service);
         assert_eq!(other.older(""), None, "{network} {service}");
     }
 }
@@ -18977,9 +18978,16 @@ fn history_store_path(name: &str) -> std::path::PathBuf {
     dir.join("input_history.json")
 }
 
+fn history_writer(
+    path: &std::path::Path,
+) -> cordiale_core::input_history_store::InputHistoryWriter {
+    cordiale_core::input_history_store::InputHistoryWriter::new(
+        cordiale_core::input_history_store::InputHistoryStore::at(path.to_path_buf()),
+    )
+}
+
 fn persistent_history(path: &std::path::Path, account: &str) -> input_history::InputHistory {
-    let store = cordiale_core::input_history_store::InputHistoryStore::at(path.to_path_buf());
-    let mut history = input_history::InputHistory::with_store(store);
+    let mut history = input_history::InputHistory::with_writer(history_writer(path));
     history.bind_account(account);
     history
 }
@@ -18991,6 +18999,7 @@ fn input_history_is_recalled_after_a_restart_with_the_draft() {
     let mut history = persistent_history(&path, "server\u{0}alice");
     history.record(&key, "one");
     history.record(&key, "two");
+    history.flush();
     drop(history);
 
     let mut history = persistent_history(&path, "server\u{0}alice");
@@ -19014,6 +19023,7 @@ fn saved_input_history_keeps_sixteen_entries() {
     for index in 0..17 {
         history.record(&key, &format!("entry {index}"));
     }
+    history.flush();
     drop(history);
     let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
     let saved = store.entries("account", "libera", "#rust");
@@ -19028,6 +19038,7 @@ fn saved_input_history_is_separate_for_account_network_and_channel() {
     let key = history_key("libera", "#rust");
     let mut history = persistent_history(&path, "account-a");
     history.record(&key, "mine");
+    history.flush();
     drop(history);
 
     let mut other_account = persistent_history(&path, "account-b");
@@ -19059,6 +19070,7 @@ fn input_history_does_not_save_secret_commands() {
     history.record(&key, "/e2e code swordfish");
     history.record(&key, "/join #rust swordfish");
     history.record(&key, "hello");
+    history.flush();
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
         .contains("swordfish"));
@@ -19077,6 +19089,7 @@ fn sign_out_removes_the_saved_history_of_the_account_only() {
     first.bind_account("account-b");
     first.record(&key, "theirs");
     first.sign_out("account-a");
+    first.flush();
     assert!(!std::fs::read_to_string(&path).unwrap().contains("mine"));
     drop(first);
 
@@ -19085,6 +19098,7 @@ fn sign_out_removes_the_saved_history_of_the_account_only() {
     let mut other = persistent_history(&path, "account-b");
     assert_eq!(other.navigate(&key, true, "").as_deref(), Some("theirs"));
     other.sign_out("account-b");
+    other.flush();
     assert!(!path.exists());
 }
 
@@ -19097,6 +19111,7 @@ fn sign_out_keeps_the_history_of_the_next_account_in_the_same_run() {
     setup.bind_account("account-b");
     setup.record(&key, "one");
     setup.record(&key, "two");
+    setup.flush();
     drop(setup);
 
     // The same steps as the sign-out handler, then the next sign-in.
@@ -19106,6 +19121,7 @@ fn sign_out_keeps_the_history_of_the_next_account_in_the_same_run() {
     history.bind_account("account-b");
     assert_eq!(history.navigate(&key, true, "").as_deref(), Some("two"));
     history.record(&key, "three");
+    history.flush();
 
     let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
     assert_eq!(
@@ -20785,6 +20801,56 @@ fn sending_a_message_asks_for_the_focus_in_the_compose_field() {
             Ok(WorkerCommand::SendMessage { body: sent }) if sent == body
         ));
     }
+}
+
+/// A storage whose save waits until the test releases it.
+struct DelayedHistoryStorage(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl cordiale_core::input_history_store::HistoryStorage for DelayedHistoryStorage {
+    fn load(&self) -> Vec<cordiale_core::input_history_store::StoredList> {
+        Vec::new()
+    }
+
+    fn save(
+        &self,
+        _lists: &[cordiale_core::input_history_store::StoredList],
+    ) -> std::io::Result<()> {
+        let _ = self.0.lock().unwrap().recv();
+        Ok(())
+    }
+}
+
+#[test]
+fn a_message_is_queued_while_the_history_write_is_delayed() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.set_current_window_is_joined(true);
+    ui.set_window_source_network("libera".into());
+    ui.set_window_source_target("#rust".into());
+    ui.set_admin_e2e_session("account".into());
+    assert!(input_history_key(&ui).is_some());
+    let (release, gate) = std::sync::mpsc::channel();
+    let writer = cordiale_core::input_history_store::InputHistoryWriter::new(
+        DelayedHistoryStorage(std::sync::Mutex::new(gate)),
+    );
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::with_writer(
+        writer.clone(),
+    )));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+
+    for body in ["first", "second"] {
+        ui.invoke_send_chat_message(body.into());
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Ok(WorkerCommand::SendMessage { body: sent }) if sent == body
+        ));
+    }
+    // No save can finish, and the writer still holds the entries.
+    assert!(!writer.flush(std::time::Duration::from_millis(20)));
+    drop(release);
+    assert!(writer.flush(std::time::Duration::from_secs(30)));
 }
 
 #[test]
