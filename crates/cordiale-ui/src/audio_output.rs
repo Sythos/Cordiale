@@ -107,26 +107,20 @@ pub struct Resolved {
 /// Checks a saved choice. A device that is gone, or a list that can't be
 /// read, gives the host default and a status, never another device.
 pub fn resolve(saved: Option<&str>, provider: &dyn DeviceProvider) -> Resolved {
-    let Some(saved) = saved else {
-        return Resolved {
-            target: None,
-            status: OutputStatus::Ok,
-        };
+    resolve_list(saved, &provider.outputs())
+}
+
+/// The same check against one result of the device list.
+fn resolve_list(saved: Option<&str>, outputs: &Result<Vec<OutputDevice>, String>) -> Resolved {
+    let (target, status) = match (outputs, saved) {
+        (Err(_), _) => (None, OutputStatus::ListFailed),
+        (Ok(_), None) => (None, OutputStatus::Ok),
+        (Ok(devices), Some(saved)) if devices.iter().any(|device| device.id == saved) => {
+            (Some(saved.to_string()), OutputStatus::Ok)
+        }
+        (Ok(_), Some(_)) => (None, OutputStatus::Missing),
     };
-    match provider.outputs() {
-        Ok(devices) if devices.iter().any(|device| device.id == saved) => Resolved {
-            target: Some(saved.to_string()),
-            status: OutputStatus::Ok,
-        },
-        Ok(_) => Resolved {
-            target: None,
-            status: OutputStatus::Missing,
-        },
-        Err(_) => Resolved {
-            target: None,
-            status: OutputStatus::ListFailed,
-        },
-    }
+    Resolved { target, status }
 }
 
 /// The entries of the drop-down list.
@@ -143,8 +137,10 @@ pub struct Choices {
 
 /// Builds the drop-down list. `default_label` names the host default entry.
 pub fn choices(saved: Option<&str>, default_label: &str, provider: &dyn DeviceProvider) -> Choices {
-    let resolved = resolve(saved, provider);
-    let devices = provider.outputs().unwrap_or_default();
+    // One list for the entries and the status, so that they always agree.
+    let outputs = provider.outputs();
+    let resolved = resolve_list(saved, &outputs);
+    let devices = outputs.unwrap_or_default();
     let default_name = provider.default_id().and_then(|id| {
         devices
             .iter()
@@ -429,6 +425,74 @@ mod tests {
         assert_eq!(list.names, vec!["Host default".to_string()]);
         assert_eq!(list.selected, 0);
         assert_eq!(list.status, OutputStatus::ListFailed);
+    }
+
+    #[test]
+    fn a_list_error_is_reported_without_a_saved_device() {
+        let fake = Fake {
+            outputs: Err("no host".to_string()),
+            default: Some("a:1".to_string()),
+        };
+        let resolved = resolve(None, &fake);
+        assert_eq!(resolved.target, None);
+        assert_eq!(resolved.status, OutputStatus::ListFailed);
+        let list = choices(None, "Host default", &fake);
+        assert_eq!(list.names, vec!["Host default".to_string()]);
+        assert_eq!(list.ids, vec![None]);
+        assert_eq!(list.selected, 0);
+        assert_eq!(list.status, OutputStatus::ListFailed);
+    }
+
+    /// Gives a different result on each list call: the first one, then the
+    /// second one for all the later calls.
+    struct Changing {
+        first: Result<Vec<OutputDevice>, String>,
+        later: Result<Vec<OutputDevice>, String>,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl DeviceProvider for Changing {
+        fn outputs(&self) -> Result<Vec<OutputDevice>, String> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call == 0 {
+                self.first.clone()
+            } else {
+                self.later.clone()
+            }
+        }
+        fn default_id(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn one_list_call_supplies_the_choices() {
+        let speakers = Ok(vec![device("a:1", "Speakers")]);
+        let failed: Result<Vec<OutputDevice>, String> = Err("gone".to_string());
+
+        let provider = Changing {
+            first: speakers.clone(),
+            later: failed.clone(),
+            calls: Default::default(),
+        };
+        let list = choices(Some("a:1"), "Host default", &provider);
+        assert_eq!(provider.calls.get(), 1);
+        assert_eq!(list.selected, 1);
+        assert_eq!(list.ids[1].as_deref(), Some("a:1"));
+        assert_eq!(list.status, OutputStatus::Ok);
+
+        for saved in [None, Some("a:1")] {
+            let provider = Changing {
+                first: failed.clone(),
+                later: speakers.clone(),
+                calls: Default::default(),
+            };
+            let list = choices(saved, "Host default", &provider);
+            assert_eq!(provider.calls.get(), 1);
+            assert_eq!(list.ids, vec![None]);
+            assert_eq!(list.status, OutputStatus::ListFailed);
+        }
     }
 
     #[test]
