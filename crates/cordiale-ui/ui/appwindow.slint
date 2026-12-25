@@ -11665,7 +11665,7 @@ export component AppWindow inherits Window {
 
     // Bare /cs, /ns and the other service shortcuts open this console.
     // Replies are mirrored here and remain in the normal transcript too.
-    if service-console-open : Rectangle {
+    if service-console-open && screen == "connected" : Rectangle {
         width: parent.width;
         height: parent.height;
         background: #00000099;
