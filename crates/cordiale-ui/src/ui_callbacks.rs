@@ -172,8 +172,11 @@ pub(crate) fn register_connect_callbacks(
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
 ) {
     let weak_for_language = ui.as_weak();
+    let tx_for_language = worker_tx.clone();
     ui.on_language_selected(move |code| {
         if let Some(language) = language_from_code(&code) {
+            note_local_choice();
+            let _ = tx_for_language.send(WorkerCommand::SaveAccountLanguage(language));
             let _ = persistence::update_settings(|settings| settings.language = Some(language));
             let _ = slint::select_bundled_translation(language_code(language));
             dates::set_language(Some(language));

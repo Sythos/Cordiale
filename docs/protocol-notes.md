@@ -232,6 +232,12 @@ Molti endpoint sono citati per nome/scopo senza schema JSON integrale.
   assente significa "nessuna scelta, segui la dimensione del canale" (da 200
   membri in su nasconde), mai un terzo valore. Cordiale aggiunge la propria
   chiave con GET + PUT dell'intero oggetto, senza toccare le altre.
+  Dalla v69 c'è una nona chiave, `language` (`auto` o un codice lingua, anche
+  sconosciuto al client). Cordiale la legge al login: un codice tradotto si
+  applica e resta sul dispositivo; un codice non tradotto mostra la lingua del
+  sistema, senza salvarla; con `auto` o chiave assente resta la scelta locale.
+  La scelta dell'utente si scrive con GET + PUT dell'intero oggetto, solo se il
+  server è almeno 69.
 - `GET /api/server-settings`, `GET /admin/settings` — dalla v26 espone anche
   `per_user_cap_bytes` e `per_visitor_cap_bytes`, leggibili ma non
   azionabili (rifiuto quota = `507 insufficient_storage` generico).

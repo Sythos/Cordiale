@@ -64,12 +64,13 @@ use crate::profile::{
     PerformView, VhostSelectionRequest, VhostSettingsView,
 };
 use crate::rest::{
-    ActiveThemePair, ArchiveEntry, ArchiveResponse, BootResponse, ConfigResponse, DirectoryPage,
-    DisplayPrefs, E2eConsentLine, E2eRequest, E2eRequestCreate, E2eRequestList, E2eSendRequest,
-    FeaturedChannel, FeaturedChannelsResponse, LoginRequest, LoginResponse, MeResponse,
-    MessageCountResponse, PasskeyAssertion, PasskeyCreationOptions, PasskeyCredential, PasskeyMode,
-    PasskeyOptions, PasskeyRequestOptions, PasskeyStatus, PasskeySummary, PasswordlessRecovery,
-    SendMessageRequest, ShareTokenMint, ThemeIndex, ThemeWire, UploadResponse,
+    AccountLanguage, ActiveThemePair, ArchiveEntry, ArchiveResponse, BootResponse, ConfigResponse,
+    DirectoryPage, DisplayPrefs, E2eConsentLine, E2eRequest, E2eRequestCreate, E2eRequestList,
+    E2eSendRequest, FeaturedChannel, FeaturedChannelsResponse, LoginRequest, LoginResponse,
+    MeResponse, MessageCountResponse, PasskeyAssertion, PasskeyCreationOptions, PasskeyCredential,
+    PasskeyMode, PasskeyOptions, PasskeyRequestOptions, PasskeyStatus, PasskeySummary,
+    PasswordlessRecovery, SendMessageRequest, ShareTokenMint, ThemeIndex, ThemeWire,
+    UploadResponse,
 };
 
 /// Refuses a history target that is never a complete channel name, so no
@@ -1874,6 +1875,37 @@ impl GrappaClient {
             if let Ok(Value::Object(changes)) = serde_json::to_value(prefs) {
                 merged.extend(changes);
             }
+        })
+        .await
+    }
+
+    /// The account language, from `GET /me/settings/display-prefs`.
+    pub async fn fetch_account_language(
+        &self,
+        token: &str,
+    ) -> Result<AccountLanguage, GrappaClientError> {
+        let url = format!("{}/me/settings/display-prefs", self.base_url);
+        let body = self
+            .http
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        Ok(AccountLanguage::from_response(&body))
+    }
+
+    /// Saves the account language with all the other stored preferences.
+    /// Call it only for a server that stores the field (protocol v69).
+    pub async fn update_account_language(
+        &self,
+        token: &str,
+        code: &str,
+    ) -> Result<(), GrappaClientError> {
+        self.put_display_prefs_merged(token, |merged| {
+            merged.insert("language".to_string(), Value::from(code));
         })
         .await
     }
@@ -6538,6 +6570,91 @@ mod tests {
 
         assert_eq!(prefs.colored_nicklist, Some(false));
         assert_eq!(prefs.bold_mentions, None);
+    }
+
+    /// Serves `stored` as the display preferences and accepts a `PUT` of
+    /// `saved` only.
+    async fn display_prefs_server(stored: Value, saved: Value) -> MockServer {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/me/settings/display-prefs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"display_prefs": stored})),
+            )
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/me/settings/display-prefs"))
+            .and(body_json(serde_json::json!({"display_prefs": saved})))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&mock_server)
+            .await;
+        mock_server
+    }
+
+    #[tokio::test]
+    async fn fetch_account_language_reads_the_stored_choice() {
+        use crate::persistence::Language;
+
+        for (stored, expected) in [
+            (serde_json::json!({}), AccountLanguage::Absent),
+            (
+                serde_json::json!({"language": "auto"}),
+                AccountLanguage::Auto,
+            ),
+            (
+                serde_json::json!({"language": "it"}),
+                AccountLanguage::Known(Language::It),
+            ),
+            (
+                serde_json::json!({"language": "de-AT"}),
+                AccountLanguage::Known(Language::De),
+            ),
+            (
+                serde_json::json!({"language": "pt-BR"}),
+                AccountLanguage::Unsupported,
+            ),
+        ] {
+            let mock_server = display_prefs_server(stored, Value::Null).await;
+            let language = GrappaClient::new(mock_server.uri())
+                .fetch_account_language("tok")
+                .await
+                .expect("fetch");
+            assert_eq!(language, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_account_language_keeps_the_other_preferences() {
+        let mock_server = display_prefs_server(
+            serde_json::json!({"language": "auto", "bold_mentions": true, "new_key": 1}),
+            serde_json::json!({"language": "fr", "bold_mentions": true, "new_key": 1}),
+        )
+        .await;
+
+        GrappaClient::new(mock_server.uri())
+            .update_account_language("tok", "fr")
+            .await
+            .expect("update");
+    }
+
+    #[tokio::test]
+    async fn another_save_keeps_an_unknown_account_language() {
+        let mock_server = display_prefs_server(
+            serde_json::json!({"language": "pt-BR"}),
+            serde_json::json!({"language": "pt-BR", "bold_mentions": true}),
+        )
+        .await;
+
+        let prefs = DisplayPrefs {
+            bold_mentions: Some(true),
+            ..DisplayPrefs::default()
+        };
+        GrappaClient::new(mock_server.uri())
+            .update_display_prefs("tok", &prefs)
+            .await
+            .expect("update");
     }
 
     #[tokio::test]

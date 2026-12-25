@@ -39,6 +39,7 @@ use crate::e2e_wire::{
     as_object, check_addresses, is_did_shape, reject_unknown_fields, required_str, Verb, WireError,
     SEND_PAYLOAD_MAX_BYTES, SEND_PAYLOAD_MAX_LINES, WILDCARD,
 };
+use crate::persistence::Language;
 use crate::slash::{is_channel, is_statusmsg_target};
 
 /// Response body of `GET /api/config`, the first, unauthenticated call a
@@ -470,6 +471,32 @@ pub struct DisplayPrefs {
         deserialize_with = "lenient_date_format"
     )]
     pub date_format: Option<DateFormat>,
+}
+
+/// `display_prefs.language` (protocol v69). The server accepts any language
+/// code, so it can hold one that Cordiale does not translate. It is not part
+/// of [`DisplayPrefs`]: a save of another preference keeps the stored value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountLanguage {
+    /// The server or the stored preferences have no `language` field.
+    Absent,
+    /// The account has no choice: the client decides.
+    Auto,
+    Known(Language),
+    /// A code without a Cordiale translation.
+    Unsupported,
+}
+
+impl AccountLanguage {
+    /// Reads a `{"display_prefs": {...}, "persisted": bool}` body.
+    pub fn from_response(body: &Value) -> Self {
+        let prefs = body.get("display_prefs").unwrap_or(body);
+        match prefs.get("language").and_then(Value::as_str) {
+            None => Self::Absent,
+            Some("auto") => Self::Auto,
+            Some(code) => Language::from_tag(code).map_or(Self::Unsupported, Self::Known),
+        }
+    }
 }
 
 /// `display_prefs.date_format` (protocol v29): the ORDER of a date's

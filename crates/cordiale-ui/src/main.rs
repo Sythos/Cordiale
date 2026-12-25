@@ -24,6 +24,7 @@
 
 slint::include_modules!();
 
+mod account_language;
 mod admin_handlers;
 mod admin_uploads;
 mod audio_output;
@@ -135,6 +136,7 @@ use cordiale_core::upload::{
 use cordiale_core::video_processing::{self, ShrinkError};
 use cordiale_core::wire_event::ClientEventKind;
 
+use account_language::*;
 use admin_handlers::*;
 use channels::*;
 use command_replies::*;
@@ -417,6 +419,7 @@ enum WorkerCommand {
     /// The app is quitting: tells Grappa, then signals `done`.
     Quit(std::sync::mpsc::Sender<()>),
     SaveDisplayPrefs(DisplayPrefs),
+    SaveAccountLanguage(persistence::Language),
     LoadNotificationPrefs,
     EditNotificationPrefs(NotificationEdit),
     MuteCurrentWindow(i32),
@@ -2757,6 +2760,9 @@ async fn run_worker(
                             push_members_update(&state, &ui, &key);
                         }
                     }
+                    Some(WorkerCommand::SaveAccountLanguage(language)) => {
+                        handle_save_account_language(&state, &ui, language).await;
+                    }
                     Some(WorkerCommand::AdminRefresh) => {
                         run_admin_refresh(&mut state, &ui).await;
                     }
@@ -3494,6 +3500,7 @@ async fn handle_connect(
     identifier: String,
     credential: ConnectCredential,
 ) {
+    let language_choices = local_choices();
     let server_url = normalize_server_url(&server_url);
     remember_server_url(&server_url);
 
@@ -3607,6 +3614,7 @@ async fn handle_connect(
         is_guest_attempt,
         typed_password,
         used_remembered_password,
+        language_choices,
     };
     finish_connect(state, session_events, ui, context, result).await;
 }
@@ -3620,6 +3628,8 @@ struct ConnectContext {
     is_guest_attempt: bool,
     typed_password: Option<String>,
     used_remembered_password: bool,
+    /// [`local_choices`] when the sign-in started.
+    language_choices: u64,
 }
 
 /// A password sign-in waiting for its second factor: a TOTP (or
@@ -3681,6 +3691,7 @@ async fn finish_connect(
         is_guest_attempt,
         typed_password,
         used_remembered_password,
+        language_choices,
     } = context;
 
     match result {
@@ -3891,12 +3902,21 @@ async fn finish_connect(
             // Before the first command can run, so the first Kickban uses
             // the stored form.
             load_ban_type(state, ui).await;
+            save_choice_made_during_sign_in(state, ui, language_choices).await;
 
             let prefs_client = GrappaClient::new(server_url.clone());
             let prefs_token = token.clone();
             let ui_for_prefs = ui.clone();
             let prefs_session = begin_prefs_session();
             tokio::spawn(async move {
+                load_account_language(
+                    &prefs_client,
+                    &prefs_token,
+                    &ui_for_prefs,
+                    prefs_session,
+                    language_choices,
+                )
+                .await;
                 if let Ok(prefs) = prefs_client.fetch_display_prefs(&prefs_token).await {
                     let _ = ui_for_prefs.upgrade_in_event_loop(move |ui| {
                         if prefs_session_matches(prefs_session) {
@@ -4646,6 +4666,7 @@ async fn handle_share_consume(
         });
         return;
     };
+    let language_choices = local_choices();
     let server_url = normalize_server_url(&server_url);
     remember_server_url(&server_url);
 
@@ -4668,6 +4689,7 @@ async fn handle_share_consume(
         is_guest_attempt,
         typed_password: None,
         used_remembered_password: false,
+        language_choices,
     };
     finish_connect(state, session_events, ui, context, result).await;
 }
@@ -4712,6 +4734,7 @@ async fn handle_recovery_sign_in(
         });
         return;
     };
+    let language_choices = local_choices();
     let server_url = normalize_server_url(&server_url);
     remember_server_url(&server_url);
 
@@ -4728,6 +4751,7 @@ async fn handle_recovery_sign_in(
         is_guest_attempt: false,
         typed_password: None,
         used_remembered_password: false,
+        language_choices,
     };
     finish_connect(state, session_events, ui, context, result).await;
 }
@@ -4885,6 +4909,7 @@ async fn handle_passkey_login(
     server_url: String,
     identifier: String,
 ) {
+    let language_choices = local_choices();
     let server_url = normalize_server_url(&server_url);
     remember_server_url(&server_url);
     let identifier = identifier.trim().to_string();
@@ -4926,6 +4951,7 @@ async fn handle_passkey_login(
         is_guest_attempt: false,
         typed_password: None,
         used_remembered_password: false,
+        language_choices,
     };
     finish_connect(state, session_events, ui, context, result).await;
 }
