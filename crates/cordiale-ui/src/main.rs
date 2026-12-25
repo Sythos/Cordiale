@@ -6845,11 +6845,9 @@ impl RadioState {
         let Some(tuned) = self.tuned.as_mut() else {
             return false;
         };
-        // The first failure reason stays. A very short stream can end
-        // before the decoder reports that it can't read it.
-        let late_failure = matches!(tuned.status, "ended" | "finished")
-            && matches!(event, player::PlayerEvent::Failed(_));
-        if tuned.is_over() && !late_failure {
+        // A playback that is over takes no more events, so the first
+        // failure reason stays.
+        if tuned.is_over() {
             return false;
         }
         match event {

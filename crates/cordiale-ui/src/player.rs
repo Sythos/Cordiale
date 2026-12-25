@@ -46,7 +46,7 @@ pub enum PlayerEvent {
     Title(String),
     /// The stream couldn't be opened, decoded or played.
     Failed(String),
-    /// The server ended the stream.
+    /// The server ended the stream, and its buffered audio has played.
     Ended,
     /// The new output did not open: the station goes on the old output.
     OutputNotMoved(String),
@@ -118,7 +118,8 @@ fn audio_thread(commands: Receiver<Command>, on_event: EventSink) {
     // The station that plays now, to tune it again on another output.
     let mut tuned: Option<(String, bool, &'static str, u64)> = None;
     let gate = Arc::new(Mutex::new(()));
-    // The stream of `tuned` failed or ended: a new output doesn't restart it.
+    // The playback of `tuned` is over (it failed, or all of an ended stream
+    // has played): a new output doesn't restart it.
     let mut over = Arc::new(AtomicBool::new(false));
     for command in commands {
         let command = match command {
@@ -278,6 +279,9 @@ fn start_stream(
     on_event: EventSink,
 ) {
     let (bytes_tx, bytes_rx) = mpsc::sync_channel::<Vec<u8>>(BYTE_CHUNKS);
+    // How the network side ended. The decoder reports it, because the audio
+    // it still holds plays after the network is done.
+    let (end_tx, end_rx) = mpsc::channel();
     let network_cancelled = Arc::clone(&cancelled);
     let network_events = Arc::clone(&on_event);
     thread::spawn(move || {
@@ -286,12 +290,15 @@ fn start_stream(
             allow_local,
             generation,
             bytes_tx,
+            end_tx,
             network_cancelled,
             network_events,
         )
     });
     thread::spawn(move || {
-        decoder_thread(hint, generation, bytes_rx, player, cancelled, on_event);
+        decoder_thread(
+            hint, generation, bytes_rx, end_rx, player, cancelled, on_event,
+        );
     });
 }
 
@@ -324,16 +331,18 @@ fn network_thread(
     allow_local: bool,
     generation: u64,
     bytes: SyncSender<Vec<u8>>,
+    end: mpsc::Sender<PlayerEvent>,
     cancelled: Arc<AtomicBool>,
     on_event: EventSink,
 ) {
+    // `end` is sent before `bytes` drops, so the decoder finds it there.
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            on_event(generation, PlayerEvent::Failed(err.to_string()));
+            let _ = end.send(PlayerEvent::Failed(err.to_string()));
             return;
         }
     };
@@ -354,9 +363,7 @@ fn network_thread(
         let mut stream = match opened {
             Ok(stream) => stream,
             Err(err) => {
-                if !cancelled.load(Ordering::Relaxed) {
-                    on_event(generation, PlayerEvent::Failed(err.to_string()));
-                }
+                let _ = end.send(PlayerEvent::Failed(err.to_string()));
                 return;
             }
         };
@@ -375,10 +382,9 @@ fn network_thread(
                 Err(_) => {
                     idle += CANCEL_POLL;
                     if idle >= BODY_IDLE_TIMEOUT {
-                        on_event(
-                            generation,
-                            PlayerEvent::Failed("the stream stopped sending data".to_string()),
-                        );
+                        let _ = end.send(PlayerEvent::Failed(
+                            "the stream stopped sending data".to_string(),
+                        ));
                         return;
                     }
                     continue;
@@ -400,13 +406,11 @@ fn network_thread(
                     }
                 }
                 Ok(None) => {
-                    on_event(generation, PlayerEvent::Ended);
+                    let _ = end.send(PlayerEvent::Ended);
                     return;
                 }
                 Err(err) => {
-                    if !cancelled.load(Ordering::Relaxed) {
-                        on_event(generation, PlayerEvent::Failed(err.to_string()));
-                    }
+                    let _ = end.send(PlayerEvent::Failed(err.to_string()));
                     return;
                 }
             }
@@ -418,6 +422,7 @@ fn decoder_thread(
     hint: &'static str,
     generation: u64,
     bytes: Receiver<Vec<u8>>,
+    end: Receiver<PlayerEvent>,
     player: Arc<rodio::Player>,
     cancelled: Arc<AtomicBool>,
     on_event: EventSink,
@@ -432,7 +437,13 @@ fn decoder_thread(
         Ok(decoder) => decoder,
         Err(err) => {
             if !cancelled.load(Ordering::Relaxed) {
-                on_event(generation, PlayerEvent::Failed(err.to_string()));
+                // A stream that didn't open also fails to decode: show the
+                // reason of the network, when it has one.
+                let failed = match end.try_recv() {
+                    Ok(failed @ PlayerEvent::Failed(_)) => failed,
+                    _ => PlayerEvent::Failed(err.to_string()),
+                };
+                on_event(generation, failed);
             }
             return;
         }
@@ -456,6 +467,13 @@ fn decoder_thread(
         }
     }
     let _ = samples_tx.send(block);
+    // The playback is over only when the buffered audio has played.
+    drop(samples_tx);
+    player.sleep_until_end();
+    // Nothing comes when the network side stops because the decoder did.
+    if let Ok(end) = end.recv() {
+        on_event(generation, end);
+    }
 }
 
 /// The stream's bytes as a `Read` for the decoder. It can't seek; the
@@ -715,6 +733,7 @@ mod tests {
             let _ = closed_tx.send(closed);
         });
         let (bytes_tx, bytes_rx) = mpsc::sync_channel::<Vec<u8>>(BYTE_CHUNKS);
+        let (end_tx, _end_rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (events, _seen) = network_events();
         let network_cancelled = Arc::clone(&cancelled);
@@ -724,6 +743,7 @@ mod tests {
                 true,
                 1,
                 bytes_tx,
+                end_tx,
                 network_cancelled,
                 events,
             );
@@ -768,12 +788,14 @@ mod tests {
                 .unwrap();
         });
         let (bytes_tx, bytes_rx) = mpsc::sync_channel::<Vec<u8>>(BYTE_CHUNKS);
+        let (end_tx, end_rx) = mpsc::channel();
         let (events, seen) = network_events();
         network_thread(
             format!("http://127.0.0.1:{port}/live"),
             true,
             7,
             bytes_tx,
+            end_tx,
             Arc::new(AtomicBool::new(false)),
             events,
         );
@@ -782,7 +804,84 @@ mod tests {
         let mut all = Vec::new();
         reader.read_to_end(&mut all).unwrap();
         assert_eq!(all, b"abcd");
-        assert_eq!(*seen.lock().unwrap(), vec![PlayerEvent::Ended]);
+        // The end goes to the decoder: the audio has not played yet.
+        assert_eq!(end_rx.try_recv(), Ok(PlayerEvent::Ended));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_end_is_reported_only_after_the_buffered_audio_has_played() {
+        let (bytes_tx, bytes_rx) = mpsc::sync_channel(1);
+        bytes_tx
+            .send(include_bytes!("../assets/sounds/dum.ogg").to_vec())
+            .unwrap();
+        drop(bytes_tx);
+        let (end_tx, end_rx) = mpsc::channel();
+        end_tx.send(PlayerEvent::Ended).unwrap();
+        drop(end_tx);
+        // A player without a device: it plays only when the test pulls.
+        let (player, mut output) = rodio::Player::new();
+        let player = Arc::new(player);
+        let (events, seen) = network_events();
+        let decoder = thread::spawn(move || {
+            decoder_thread(
+                "ogg",
+                1,
+                bytes_rx,
+                end_rx,
+                player,
+                Arc::new(AtomicBool::new(false)),
+                events,
+            );
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while seen.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stream must start"
+            );
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The whole stream is here, but none of it has played.
+        thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(*seen.lock().unwrap(), vec![PlayerEvent::Playing]);
+        while !decoder.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the decoder must end after the audio has played"
+            );
+            output.by_ref().take(4096).for_each(drop);
+        }
+        decoder.join().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![PlayerEvent::Playing, PlayerEvent::Ended]
+        );
+    }
+
+    #[test]
+    fn a_stream_that_does_not_decode_fails_with_the_first_reason() {
+        let open_error = PlayerEvent::Failed("HTTP 404".to_string());
+        for (end, network_reason) in [(open_error, true), (PlayerEvent::Ended, false)] {
+            let (bytes_tx, bytes_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+            drop(bytes_tx);
+            let (end_tx, end_rx) = mpsc::channel();
+            end_tx.send(end.clone()).unwrap();
+            let (player, _output) = rodio::Player::new();
+            let (events, seen) = network_events();
+            decoder_thread(
+                "mp3",
+                1,
+                bytes_rx,
+                end_rx,
+                Arc::new(player),
+                Arc::new(AtomicBool::new(false)),
+                events,
+            );
+            let seen = seen.lock().unwrap();
+            assert!(matches!(seen.as_slice(), [PlayerEvent::Failed(_)]));
+            assert_eq!(seen[0] == end, network_reason, "{seen:?}");
+        }
     }
 
     #[test]

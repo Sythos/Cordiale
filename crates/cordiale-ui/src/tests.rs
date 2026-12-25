@@ -18906,17 +18906,6 @@ async fn a_failed_station_stops_the_feed_and_keeps_the_first_reason() {
     assert_eq!(tuned.error, "HTTP 404");
 }
 
-#[tokio::test]
-async fn a_decode_failure_after_the_end_shows_its_reason() {
-    let (mut radio, poll) = radio_on_air();
-    assert!(radio.apply_event(0, player::PlayerEvent::Ended));
-    assert!(radio.apply_event(0, player::PlayerEvent::Failed("no format".to_string())));
-    assert_radio_over(&mut radio, &poll).await;
-    let tuned = radio.tuned.as_ref().expect("station");
-    assert_eq!(tuned.status, "failed");
-    assert_eq!(tuned.error, "no format");
-}
-
 #[test]
 fn the_identity_panel_shows_the_key_with_its_network_and_account() {
     let panel = identity_panel("libera", "alice", Some("PublicKeyOne".to_string()));
