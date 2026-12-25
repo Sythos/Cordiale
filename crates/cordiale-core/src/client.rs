@@ -4423,11 +4423,11 @@ mod tests {
     }
 
     /// Offline check only: a mock server is not a live Grappa server. It runs
-    /// the real config parser on the current targets (66 to 68, all with
+    /// the real config parser on the current targets (66 to 70, all with
     /// minimum 1) and checks that the client declaration reaches the minimum.
     #[tokio::test]
-    async fn fetch_config_accepts_servers_at_protocol_66_to_68() {
-        for server_protocol in [66, 67, 68] {
+    async fn fetch_config_accepts_servers_at_protocol_66_to_70() {
+        for server_protocol in 66..=70 {
             let mock_server = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/api/config"))

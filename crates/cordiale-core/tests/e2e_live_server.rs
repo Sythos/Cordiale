@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Opt-in checks against a real Grappa server of protocol 66 to 68.
+//! Opt-in checks against a real Grappa server of protocol 66 to 70.
 //!
 //! These tests need a server that Cordiale cannot start by itself. They are
 //! `#[ignore]` and do not run in the normal test run. Run them with
@@ -32,10 +32,10 @@
 //! - `CORDIALE_LIVE_NETWORK`: the network id of that account.
 //!
 //! - `CORDIALE_LIVE_EXPECTED_PROTOCOL` (optional): the protocol of the target,
-//!   66, 67 or 68. The first check fails if the server reports another value.
+//!   66 to 70. The first check fails if the server reports another value.
 //!
 //! Add `--nocapture` to print the server protocol and minimum of each run.
-//! Run the checks once for each server protocol from 66 to 68. Record each
+//! Run the checks once for each server protocol from 66 to 70. Record each
 //! line in `docs/protocol-notes.md`.
 //!
 //! The checks only read. They do not send a message and they do not change a
@@ -52,7 +52,7 @@ fn variable(name: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore = "needs a protocol 66 to 68 server: see the module comment"]
+#[ignore = "needs a protocol 66 to 70 server: see the module comment"]
 async fn the_live_server_speaks_the_protocol_of_the_client() {
     let client = GrappaClient::new(variable("CORDIALE_LIVE_SERVER"));
     let config = client.fetch_config().await.expect("GET /api/config");
@@ -79,7 +79,7 @@ async fn the_live_server_speaks_the_protocol_of_the_client() {
         "the server protocol {} is below the supported minimum",
         config.protocol_version
     );
-    // Optional: name the target of this run (66 to 68). The run fails if the
+    // Optional: name the target of this run (66 to 70). The run fails if the
     // server reports a different protocol, so a result line never names a
     // server that was not checked.
     if let Ok(expected) = std::env::var("CORDIALE_LIVE_EXPECTED_PROTOCOL") {
@@ -97,12 +97,13 @@ async fn the_live_server_speaks_the_protocol_of_the_client() {
     );
 }
 
-/// The current targets: Grappa v1.6.7 (protocol 66), protocol 67 and Grappa
-/// v1.7.0 (protocol 68). All have minimum 1, so the client declaration of 68
-/// is accepted by all. This check does not contact a server.
+/// The current targets: Grappa v1.6.7 (protocol 66), protocol 67, Grappa
+/// v1.7.0 (protocol 68), protocol 69 and Grappa `main` (protocol 70). All have
+/// minimum 1, so the client declaration of 70 is accepted by all. This check
+/// does not contact a server.
 #[test]
-fn a_client_at_protocol_68_is_accepted_by_servers_at_protocol_66_to_68() {
-    for server_protocol in [66, 67, 68] {
+fn a_client_at_protocol_70_is_accepted_by_servers_at_protocol_66_to_70() {
+    for server_protocol in 66..=70 {
         let server = ServerCompatibility {
             protocol_version: server_protocol,
             min_protocol_version: 1,
@@ -113,7 +114,7 @@ fn a_client_at_protocol_68_is_accepted_by_servers_at_protocol_66_to_68() {
 }
 
 #[tokio::test]
-#[ignore = "needs a protocol 66 to 68 server: see the module comment"]
+#[ignore = "needs a protocol 66 to 70 server: see the module comment"]
 async fn the_live_server_answers_the_device_and_list_routes_in_the_known_shapes() {
     let client = GrappaClient::new(variable("CORDIALE_LIVE_SERVER"));
     let token = variable("CORDIALE_LIVE_TOKEN");
