@@ -625,6 +625,9 @@ pub(crate) fn register_navigation_callbacks(
             history_for_disconnect.borrow_mut().sign_out(&account);
             crate::forget_service_history(&account);
         }
+        // Bounded wait: the accepted entries reach the device before the
+        // session ends.
+        history_for_disconnect.borrow().flush();
         history_for_disconnect.borrow_mut().clear();
         usage_for_disconnect.borrow_mut().clear();
         if let Some(ui) = weak_for_disconnect.upgrade() {
