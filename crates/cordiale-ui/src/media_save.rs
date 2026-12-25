@@ -147,7 +147,7 @@ fn write_unique(
     let private = builder.tempdir_in(dir)?;
     let staged = private.path().join("media");
     write(&mut File::create_new(&staged)?, bytes)?;
-    let mut staged = tempfile::TempPath::try_from_path(staged)?;
+    let mut staged = Some(tempfile::TempPath::try_from_path(staged)?);
 
     for attempt in 0..1000_u32 {
         let candidate = match (attempt, extension) {
@@ -156,13 +156,15 @@ fn write_unique(
             (n, None) => format!("{stem} ({n})"),
         };
         let target = dir.join(candidate);
-        match staged.persist_noclobber(&target) {
-            Ok(()) => return Ok(target),
-            Err(err) => {
-                staged = err.path;
-                if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+        if let Some(file) = staged.take() {
+            match file.persist_noclobber(&target) {
+                Ok(()) => return Ok(target),
+                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    staged = Some(err.path);
                     continue;
                 }
+                // Removes the staged file, so the direct write can use its space.
+                Err(err) => drop(err),
             }
         }
         // Some file systems cannot publish a file without a replace risk.
