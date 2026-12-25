@@ -1217,6 +1217,7 @@ dependencies = [
  "vp8-decoder",
  "windows 0.101.0",
  "winresource",
+ "wiremock",
 ]
 
 [[package]]
