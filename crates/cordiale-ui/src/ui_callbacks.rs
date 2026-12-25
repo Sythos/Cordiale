@@ -249,6 +249,12 @@ pub(crate) fn register_connect_callbacks(
             return;
         };
         if let Some(ui) = weak_for_connect.upgrade() {
+            if !password.is_empty() && !password_belongs_to(&ui, &server_url, &identifier) {
+                clear_password_field(&ui);
+                ui.set_status_kind("reauthentication-required".into());
+                ui.set_status_message("".into());
+                return;
+            }
             save_passkey_origin_field(&ui, &server_url);
             ui.set_server_url(server_url.clone().into());
             ui.set_connecting(true);
