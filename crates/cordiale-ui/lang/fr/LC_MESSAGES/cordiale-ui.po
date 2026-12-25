@@ -337,6 +337,10 @@ msgid "An encrypted chat takes text and files only. Nothing was sent."
 msgstr "Un chat chiffré accepte uniquement du texte et des fichiers. Rien n'a été envoyé."
 
 msgctxt "AppWindow"
+msgid "An encrypted channel takes text only, so no file was uploaded."
+msgstr "Un canal chiffré accepte uniquement du texte, aucun fichier n'a donc été envoyé."
+
+msgctxt "AppWindow"
 msgid "This server cannot store encrypted files, so {} was not sent."
 msgstr "Ce serveur ne peut pas stocker de fichiers chiffrés, donc {} n'a pas été envoyé."
 
@@ -3247,6 +3251,10 @@ msgstr "Ouvrir le dossier de données"
 msgctxt "AppWindow"
 msgid "Please include these details when you open an issue:"
 msgstr "Inclus ces détails quand tu signales un problème :"
+
+msgctxt "AppWindow"
+msgid "The server address must start with one http:// or https:// scheme, or with no scheme."
+msgstr "L'adresse du serveur doit commencer par un seul schéma http:// ou https://, ou ne pas avoir de schéma."
 
 msgctxt "AppWindow"
 msgid "The server address is not valid. Remove any user name, password, query or fragment from it."

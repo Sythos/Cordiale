@@ -4,6 +4,8 @@
 //! no second request. The bytes are never logged.
 
 use std::cell::RefCell;
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -104,16 +106,55 @@ fn fallback_stem(extension: &str) -> &'static str {
     }
 }
 
+/// Puts the content in a new file. Tests replace it to fail part way.
+pub type WriteBytes = fn(&mut File, &[u8]) -> std::io::Result<()>;
+
+/// Creates `target` and writes `bytes` in it. A failed write removes the file.
+/// A file that was already there stays as it is.
+pub fn create_and_write(target: &Path, bytes: &[u8], write: WriteBytes) -> std::io::Result<()> {
+    let mut file = File::create_new(target)?;
+    let result = write(&mut file, bytes);
+    drop(file);
+    if result.is_err() {
+        if let Err(err) = std::fs::remove_file(target) {
+            cordiale_core::persistence::log_line(&format!("partial media not removed: {err}"));
+        }
+    }
+    result
+}
+
 /// Writes `bytes` in `dir` under `name`, or under `name (1)`, `name (2)` and
 /// so on when the name is taken. An earlier file is never replaced.
-fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    use std::io::Write;
+///
+/// The content goes first to a file in a private temporary folder in `dir`,
+/// so a failed write never leaves a partial file under the final name.
+fn write_unique(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    write: WriteBytes,
+) -> std::io::Result<PathBuf> {
     let path = Path::new(name);
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("file");
     let extension = path.extension().and_then(|ext| ext.to_str());
+
+    // The folder is private, not the file: the saved file keeps the usual
+    // permissions of a new file.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".cordiale-save-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let private = builder.tempdir_in(dir)?;
+    let staged = private.path().join("media");
+    write(&mut File::create_new(&staged)?, bytes)?;
+    let mut staged = Some(tempfile::TempPath::try_from_path(staged)?);
+
     for attempt in 0..1000_u32 {
         let candidate = match (attempt, extension) {
             (0, _) => name.to_string(),
@@ -121,15 +162,20 @@ fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf
             (n, None) => format!("{stem} ({n})"),
         };
         let target = dir.join(candidate);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-        {
-            Ok(mut file) => {
-                file.write_all(bytes)?;
-                return Ok(target);
+        if let Some(file) = staged.take() {
+            match file.persist_noclobber(&target) {
+                Ok(()) => return Ok(target),
+                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    staged = Some(err.path);
+                    continue;
+                }
+                // Removes the staged file, so the direct write can use its space.
+                Err(err) => drop(err),
             }
+        }
+        // Some file systems cannot publish a file without a replace risk.
+        match create_and_write(&target, bytes, write) {
+            Ok(()) => return Ok(target),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
@@ -197,8 +243,13 @@ impl Job {
 
 /// Creates `dir` when it is missing and writes a new file in it.
 pub fn save_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    save_file_with(dir, name, bytes, |file, bytes| file.write_all(bytes))
+}
+
+/// [`save_file`] with a chosen way to write the content.
+fn save_file_with(dir: &Path, name: &str, bytes: &[u8], write: WriteBytes) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    write_unique(dir, name, bytes).map(drop)
+    write_unique(dir, name, bytes, write).map(drop)
 }
 
 /// Saves the open media file on a worker thread, which then calls `done`.
@@ -235,9 +286,21 @@ pub fn finish(saved: Saved, viewer_open: bool) -> Option<Outcome> {
 /// Runs all the save steps on the calling thread, with `dir` as the folder.
 #[cfg(test)]
 pub fn save_to_dir(dir: &Path, title: &str) -> Outcome {
+    save_to_dir_with(dir, title, |file, bytes| file.write_all(bytes))
+}
+
+/// [`save_to_dir`] with a chosen way to write the content.
+#[cfg(test)]
+pub fn save_to_dir_with(dir: &Path, title: &str, write: WriteBytes) -> Outcome {
     let dir = dir.to_path_buf();
     prepare(title)
-        .and_then(|job| finish(job.save(move || Some(dir), save_file), true))
+        .and_then(|job| {
+            let saved = job.save(
+                move || Some(dir),
+                |dir, name, bytes| save_file_with(dir, name, bytes, write),
+            );
+            finish(saved, true)
+        })
         .unwrap_or(Outcome::Failed)
 }
 

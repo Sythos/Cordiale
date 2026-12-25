@@ -2,8 +2,7 @@
 
 Cordiale is a native desktop client for Grappa. It stores credentials via
 the OS-native credential store when available (Windows Credential
-Manager/DPAPI, macOS Keychain, Linux Secret Service), with an explicitly
-non-secure
+Manager/DPAPI, Linux Secret Service), with an explicitly non-secure
 fallback documented in code and never presented as real protection — see
 `crates/cordiale-core/src/credentials.rs`.
 

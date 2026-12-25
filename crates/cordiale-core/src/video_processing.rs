@@ -109,30 +109,39 @@ pub fn target_size(width: u32, height: u32) -> (u32, u32) {
     (even(u32::try_from(scaled).unwrap_or(width)), MAX_HEIGHT)
 }
 
-/// A new, empty folder under the system temp folder.
+/// A new, empty folder directly under the system temp folder. There is no
+/// shared parent: another user on the host would own it and block the rest.
 fn fresh_output_dir() -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let dir = std::env::temp_dir().join("cordiale-shrink").join(format!(
-        "{stamp}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Owner-only on Unix, whatever the umask is. On Windows the temp folder
-    // of the user already has a per-user access list.
+    // Owner-only on Unix from the start. On Windows the temp folder of the
+    // user already has a per-user access list.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&dir)?;
-    Ok(dir)
+    let mut last_error = None;
+    for _ in 0..16 {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!(
+            "cordiale-shrink-{stamp}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Not recursive: an existing folder or link is never reused.
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => last_error = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("no free folder name")))
 }
 
 /// Creates the empty output file before the encoder opens it, so it is
@@ -488,6 +497,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
+    }
+
+    /// A result with its own folder and output file, without the encoder.
+    fn shrunk_video() -> ShrunkVideo {
+        let dir = fresh_output_dir().unwrap();
+        let path = dir.join("out.mp4");
+        create_private_file(&path).unwrap();
+        ShrunkVideo {
+            dir,
+            path,
+            mime: SHRUNK_MIME,
+        }
+    }
+
+    #[test]
+    fn each_operation_gets_its_own_folder_in_the_temp_folder() {
+        let first = shrunk_video();
+        let second = shrunk_video();
+        assert_ne!(first.dir, second.dir);
+        let temp = std::env::temp_dir();
+        assert_eq!(first.dir.parent(), Some(temp.as_path()));
+        assert_eq!(second.dir.parent(), Some(temp.as_path()));
+    }
+
+    #[test]
+    fn dropping_a_result_removes_only_its_own_folder() {
+        let first = shrunk_video();
+        let second = shrunk_video();
+        let first_dir = first.dir.clone();
+        drop(first);
+        assert!(!first_dir.exists());
+        assert!(second.path.exists());
     }
 
     #[cfg(not(feature = "video-shrink"))]

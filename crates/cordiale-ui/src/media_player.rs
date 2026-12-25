@@ -286,8 +286,8 @@ fn ensure_device(device: &mut Option<rodio::MixerDeviceSink>) {
         return;
     }
     match crate::audio_output::open_selected_sink() {
-        Ok(sink) => {
-            crate::audio_output::log_opened(&sink);
+        Ok((sink, output)) => {
+            crate::audio_output::log_opened(&sink, &output);
             *device = Some(sink);
         }
         Err(err) => cordiale_core::persistence::log_line(&format!("no audio output: {err}")),

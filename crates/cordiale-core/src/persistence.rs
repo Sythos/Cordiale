@@ -34,12 +34,12 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{Profile, Server};
+use crate::domain::{AuthMethod, Profile, Server};
 use crate::passkey_origin::{passkey_origin, OverrideCheck};
 use crate::presence::PresencePref;
 
@@ -352,6 +352,37 @@ impl ServersFile {
             OverrideCheck::Invalid => false,
         }
     }
+
+    /// Records a successful bearer sign-in: adds the server and the profile
+    /// if they are new, and selects the profile.
+    pub fn remember_profile(&mut self, server_url: &str, identifier: &str) {
+        if !self
+            .servers
+            .iter()
+            .any(|server| server.base_url == server_url)
+        {
+            self.servers.push(Server {
+                base_url: server_url.to_string(),
+                label: server_url.to_string(),
+            });
+        }
+
+        let profile = self.profiles.iter_mut().find(|profile| {
+            profile.server_base_url == server_url && profile.identifier == identifier
+        });
+        if let Some(profile) = profile {
+            profile.auth_method = AuthMethod::BearerToken;
+            profile.remembered = true;
+        } else {
+            self.profiles.push(Profile {
+                server_base_url: server_url.to_string(),
+                identifier: identifier.to_string(),
+                auth_method: AuthMethod::BearerToken,
+                remembered: true,
+            });
+        }
+        self.selected_profile_identifier = Some(identifier.to_string());
+    }
 }
 
 /// Error returned when reading or writing a persistence file fails.
@@ -379,15 +410,12 @@ impl From<serde_json::Error> for PersistenceError {
 enum Platform {
     Linux,
     Windows,
-    MacOs,
 }
 
 impl Platform {
     fn current() -> Self {
         if cfg!(windows) {
             Platform::Windows
-        } else if cfg!(target_os = "macos") {
-            Platform::MacOs
         } else {
             Platform::Linux
         }
@@ -398,7 +426,7 @@ impl Platform {
     fn app_folder(self) -> &'static str {
         match self {
             Platform::Linux => "cordiale",
-            Platform::Windows | Platform::MacOs => "Cordiale",
+            Platform::Windows => "Cordiale",
         }
     }
 }
@@ -409,10 +437,10 @@ impl Platform {
 struct Bases {
     home: PathBuf,
     /// Settings and servers: `$XDG_CONFIG_HOME` on Linux, `%APPDATA%` on
-    /// Windows, `~/Library/Application Support` on macOS.
+    /// Windows.
     config: PathBuf,
     /// Per-machine data that must not roam: `$XDG_DATA_HOME` on Linux,
-    /// `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS.
+    /// `%LOCALAPPDATA%` on Windows.
     data_local: PathBuf,
     /// `$XDG_STATE_HOME`; only Linux has one.
     state: Option<PathBuf>,
@@ -456,16 +484,12 @@ impl Layout {
     /// |-|-|-|-|
     /// | Linux | `~/.config/cordiale` | `~/.local/share/cordiale` | `~/.local/state/cordiale` |
     /// | Windows | `%APPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` |
-    /// | macOS | `~/Library/Application Support/Cordiale` | same | `~/Library/Logs/Cordiale` |
     fn standard(platform: Platform, bases: &Bases) -> Self {
         let folder = platform.app_folder();
-        let log_base = match platform {
-            Platform::MacOs => bases.home.join("Library").join("Logs"),
-            Platform::Linux | Platform::Windows => bases
-                .state
-                .clone()
-                .unwrap_or_else(|| bases.data_local.clone()),
-        };
+        let log_base = bases
+            .state
+            .clone()
+            .unwrap_or_else(|| bases.data_local.clone());
         Layout {
             config: bases.config.join(folder),
             data: bases.data_local.join(folder),
@@ -722,8 +746,8 @@ pub fn config_dir() -> Option<PathBuf> {
     storage().map(|storage| storage.layout.config.clone())
 }
 
-/// The host's standard Downloads folder (Windows known folder, macOS
-/// Downloads, Linux XDG user directory), when the host has one.
+/// The host's standard Downloads folder (Windows known folder, Linux XDG
+/// user directory), when the host has one.
 pub fn downloads_dir() -> Option<PathBuf> {
     dirs::download_dir()
 }
@@ -943,7 +967,7 @@ fn load_json<T: Default + for<'de> Deserialize<'de>>(
 
 /// Sets a file that failed to parse aside and logs the outcome. Returns
 /// `true` when the file was moved.
-fn set_aside_corrupt(path: &Path, file_name: &str, err: &serde_json::Error) -> bool {
+pub(crate) fn set_aside_corrupt(path: &Path, file_name: &str, err: &serde_json::Error) -> bool {
     // Only where the parse failed: the message could quote the content.
     let (line, column) = (err.line(), err.column());
     match quarantine_corrupt(path) {
@@ -977,13 +1001,22 @@ fn load_json_for_update_from<T: Default + for<'de> Deserialize<'de>>(
     }
 }
 
-fn load_settings_for_update() -> Result<Settings, PersistenceError> {
+/// `read_path` for a read that will be saved over. An access error is not a
+/// missing file: it must not select the older file, whose content would then
+/// replace the current one.
+fn read_path_for_update(primary: &Path, fallback: Option<&Path>) -> io::Result<PathBuf> {
+    match fallback {
+        Some(old) if !primary.try_exists()? && old.try_exists()? => Ok(old.to_path_buf()),
+        _ => Ok(primary.to_path_buf()),
+    }
+}
+
+fn load_for_update<T: Default + for<'de> Deserialize<'de>>(
+    file_name: &str,
+) -> Result<T, PersistenceError> {
     let dir = config_dir().ok_or(PersistenceError::NoConfigDir)?;
-    let path = read_path(
-        &dir.join(SETTINGS_FILE_NAME),
-        legacy_file(SETTINGS_FILE_NAME).as_deref(),
-    );
-    load_json_for_update_from(&path, SETTINGS_FILE_NAME)
+    let path = read_path_for_update(&dir.join(file_name), legacy_file(file_name).as_deref())?;
+    load_json_for_update_from(&path, file_name)
 }
 
 fn save_json<T: Serialize>(file_name: &str, value: &T) -> Result<(), PersistenceError> {
@@ -1010,7 +1043,11 @@ static SETTINGS_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 /// only the fields `change` touches differ from the file. Use it instead of
 /// `load_settings` then `save_settings`, above all after an `await`.
 pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Result<(), PersistenceError> {
-    update_settings_with(load_settings_for_update, save_settings, change)
+    update_settings_with(
+        || load_for_update(SETTINGS_FILE_NAME),
+        save_settings,
+        change,
+    )
 }
 
 /// The locked read-modify-write behind `update_settings`. It starts from the
@@ -1030,12 +1067,51 @@ fn update_settings_with(
     save(&settings)
 }
 
+/// Orders every access to the servers file in this process. Loads take it
+/// too, because a load can move a damaged file aside.
+static SERVERS_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_servers_file() -> MutexGuard<'static, ()> {
+    SERVERS_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn load_servers_file() -> Result<ServersFile, PersistenceError> {
+    let _guard = lock_servers_file();
     load_json(SERVERS_FILE_NAME)
 }
 
-pub fn save_servers_file(servers_file: &ServersFile) -> Result<(), PersistenceError> {
+fn save_servers_file(servers_file: &ServersFile) -> Result<(), PersistenceError> {
     save_json(SERVERS_FILE_NAME, servers_file)
+}
+
+/// The only way to change `servers.json`: reads the latest file, lets
+/// `change` edit it and saves the result, all while holding one lock. It
+/// starts from the default only for a missing file or after a damaged file
+/// was set aside. Any other load error stops the update and the file stays
+/// as it is. Nothing is written when `change` changes nothing.
+pub fn update_servers_file(change: impl FnOnce(&mut ServersFile)) -> Result<(), PersistenceError> {
+    update_servers_file_with(
+        || load_for_update(SERVERS_FILE_NAME),
+        save_servers_file,
+        change,
+    )
+}
+
+fn update_servers_file_with(
+    load: impl FnOnce() -> Result<ServersFile, PersistenceError>,
+    save: impl FnOnce(&ServersFile) -> Result<(), PersistenceError>,
+    change: impl FnOnce(&mut ServersFile),
+) -> Result<(), PersistenceError> {
+    let _guard = lock_servers_file();
+    let mut file = load()?;
+    let before = file.clone();
+    change(&mut file);
+    if file == before {
+        return Ok(());
+    }
+    save(&file)
 }
 
 /// The passkey origin override saved for `server_url`.
@@ -1062,12 +1138,9 @@ pub fn save_passkey_origin_override(
     server_url: &str,
     check: &OverrideCheck,
 ) -> Result<(), PersistenceError> {
-    let mut file = load_servers_file()?;
-    let before = file.passkey_origins.clone();
-    if file.set_passkey_origin_override(server_url, check) && file.passkey_origins != before {
-        save_servers_file(&file)?;
-    }
-    Ok(())
+    update_servers_file(|file| {
+        file.set_passkey_origin_override(server_url, check);
+    })
 }
 
 /// Appends one line to `cordiale.log` in the log folder, prefixed with a Unix
@@ -1709,6 +1782,169 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `update_servers_file_with` on `path`, with the loader and the writer
+    /// used for real updates.
+    fn update_servers_at(
+        path: &Path,
+        change: impl FnOnce(&mut ServersFile),
+    ) -> Result<(), PersistenceError> {
+        update_servers_file_with(
+            || load_json_for_update_from(path, "servers.json"),
+            |file| {
+                let contents = serde_json::to_string_pretty(file)?;
+                write_atomic(path, contents.as_bytes())?;
+                Ok(())
+            },
+            change,
+        )
+    }
+
+    fn remember_one(path: &Path, identifier: &str) -> Result<(), PersistenceError> {
+        update_servers_at(path, |file| {
+            file.remember_profile("https://irc.example.com", identifier);
+        })
+    }
+
+    #[test]
+    fn a_profile_update_with_no_servers_file_creates_a_valid_one() {
+        let dir = scratch_dir("servers-missing");
+        let path = dir.join("servers.json");
+
+        remember_one(&path, "alice").expect("update");
+
+        let saved: ServersFile = load_json_from(&path).expect("reload");
+        assert_eq!(saved.schema_version, 1);
+        assert_eq!(saved.servers.len(), 1);
+        assert_eq!(saved.profiles.len(), 1);
+        assert_eq!(saved.selected_profile_identifier.as_deref(), Some("alice"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_error_stops_the_profile_update_and_keeps_the_file() {
+        let dir = scratch_dir("servers-read-error");
+        let path = dir.join("servers.json");
+        remember_one(&path, "alice").expect("seed");
+        let original = fs::read(&path).expect("original");
+
+        let result = update_servers_file_with(
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+            |_| {
+                fs::write(&path, "replaced")?;
+                Ok(())
+            },
+            |file| file.remember_profile("https://irc.example.com", "bob"),
+        );
+
+        assert!(matches!(result, Err(PersistenceError::Io(_))));
+        assert_eq!(fs::read(&path).expect("kept"), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_servers_file_stops_the_profile_update() {
+        let dir = scratch_dir("servers-unreadable");
+        let path = dir.join("servers.json");
+        // A folder in place of the file: reading it fails, it is not missing.
+        fs::create_dir(&path).expect("seed folder");
+        fs::write(path.join("keep"), "x").expect("seed content");
+
+        let result = remember_one(&path, "alice");
+
+        assert!(matches!(result, Err(PersistenceError::Io(_))));
+        assert_eq!(fs::read_to_string(path.join("keep")).expect("kept"), "x");
+        assert_eq!(entry_names(&dir), vec!["servers.json".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_servers_file_that_cannot_be_set_aside_stays_unchanged() {
+        let dir = scratch_dir("servers-recovery-fails");
+        let path = dir.join("servers.json");
+        fs::write(&path, "{\"servers\": [").expect("seed");
+        // A full folder blocks the move to `servers.json.corrupt`.
+        let blocker = dir.join("servers.json.corrupt");
+        fs::create_dir(&blocker).expect("seed blocker");
+        fs::write(blocker.join("keep"), "x").expect("seed content");
+
+        let result = remember_one(&path, "alice");
+
+        assert!(matches!(result, Err(PersistenceError::Json(_))));
+        assert_eq!(fs::read_to_string(&path).expect("kept"), "{\"servers\": [");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_servers_file_is_set_aside_before_the_update() {
+        let dir = scratch_dir("servers-set-aside");
+        let path = dir.join("servers.json");
+        fs::write(&path, "{\"servers\": [").expect("seed");
+
+        remember_one(&path, "alice").expect("recovered update");
+
+        assert_eq!(
+            fs::read_to_string(dir.join("servers.json.corrupt")).expect("kept"),
+            "{\"servers\": ["
+        );
+        let saved: ServersFile = load_json_from(&path).expect("reload");
+        assert_eq!(saved.profiles.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_profile_updates_do_not_lose_each_other() {
+        let dir = scratch_dir("servers-threads");
+        let path = dir.join("servers.json");
+
+        let threads: Vec<_> = (0..8)
+            .map(|index| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    remember_one(&path, &format!("user{index}")).expect("update");
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("thread");
+        }
+
+        let saved: ServersFile = load_json_from(&path).expect("reload");
+        assert_eq!(saved.profiles.len(), 8);
+        assert_eq!(saved.servers.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_update_that_changes_nothing_writes_nothing() {
+        let dir = scratch_dir("servers-no-change");
+        let path = dir.join("servers.json");
+
+        update_servers_at(&path, |_| {}).expect("update");
+
+        assert!(entry_names(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_update_reads_the_old_file_only_when_the_current_one_is_missing() {
+        let dir = scratch_dir("update-read-path");
+        let primary = dir.join("servers.json");
+        let old = dir.join("old-servers.json");
+        fs::write(&old, "old").expect("seed old");
+
+        let path = read_path_for_update(&primary, Some(&old)).expect("missing");
+        assert_eq!(path, old);
+
+        fs::write(&primary, "new").expect("seed primary");
+        let path = read_path_for_update(&primary, Some(&old)).expect("present");
+        assert_eq!(path, primary);
+
+        // A file used as a folder: an access error, not a missing file.
+        #[cfg(unix)]
+        assert!(read_path_for_update(&primary.join("x"), Some(&old)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// An empty, uniquely named folder under the system temp dir.
     fn scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cordiale-test-{name}-{}", std::process::id()));
@@ -1887,15 +2123,6 @@ mod tests {
         }
     }
 
-    fn macos_bases() -> Bases {
-        Bases {
-            home: PathBuf::from("/home/alice"),
-            config: PathBuf::from("/home/alice/Library/Application Support"),
-            data_local: PathBuf::from("/home/alice/Library/Application Support"),
-            state: None,
-        }
-    }
-
     #[test]
     fn linux_keeps_config_data_and_state_apart_in_lowercase_folders() {
         let layout = Layout::standard(Platform::Linux, &linux_bases());
@@ -1944,18 +2171,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_logs_go_to_library_logs() {
-        let layout = Layout::standard(Platform::MacOs, &macos_bases());
-        let support = PathBuf::from("/home/alice/Library/Application Support/Cordiale");
-        assert_eq!(layout.config, support);
-        assert_eq!(layout.data, support);
-        assert_eq!(
-            layout.log,
-            PathBuf::from("/home/alice/Library/Logs/Cordiale")
-        );
-    }
-
-    #[test]
     fn displayed_locations_hide_the_user_name_on_every_platform() {
         let cases = [
             (
@@ -1969,12 +2184,6 @@ mod tests {
                 windows_bases(),
                 "%APPDATA%\\Cordiale",
                 "%LOCALAPPDATA%\\Cordiale\\cordiale.log",
-            ),
-            (
-                Platform::MacOs,
-                macos_bases(),
-                "~/Library/Application Support/Cordiale",
-                "~/Library/Logs/Cordiale/cordiale.log",
             ),
         ];
         for (platform, bases, config, log) in cases {
