@@ -166,8 +166,13 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
             assert!(ui.get_upload_confirm_open());
             assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
             assert!(!ui.get_upload_confirm_ready());
-            // No event loop runs here: hand over the private copy directly.
+            // No event loop runs here: hand over the size and the private
+            // copy directly.
             let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+            finish_preflight(&ui, path.clone(), generation, attach_file_len(&path));
+            // An encrypted video without the encoder gets no copy.
+            let copying = ATTACH_REQUEST.with(|request| request.borrow().copying.is_some());
+            assert_eq!(copying, !encrypted || encoder);
             let captured = reviewed_file::ReviewedFile::capture(path.clone());
             finish_capture(&ui, path.clone(), generation, captured);
             assert!(ui.get_upload_confirm_ready());
@@ -21646,16 +21651,44 @@ fn a_refused_file_gets_no_copy() {
     });
     ui.set_server_upload_limits_known(true);
     let dir = tempfile::tempdir().expect("test folder");
-    for (name, kind) in [
-        ("large.exe", "attach-unsupported-type"),
-        ("large.txt", "attach-too-large"),
-    ] {
-        let path = sized_file(dir.path(), name, 8 * 1024 * 1024);
-        confirm_and_attach(&ui, &tx, path);
+    // The type needs no read of the file: no popup opens.
+    let path = sized_file(dir.path(), "large.exe", 8 * 1024 * 1024);
+    confirm_and_attach(&ui, &tx, path);
+    assert_eq!(ui.get_status_kind(), "attach-unsupported-type");
+    assert!(!ui.get_upload_confirm_open());
+    assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
+    let large = sized_file(dir.path(), "large.txt", 8 * 1024 * 1024);
+    let missing = dir.path().join("missing.txt");
+    for (path, kind) in [(large, "attach-too-large"), (missing, "attach-read-failed")] {
+        confirm_and_attach(&ui, &tx, path.clone());
+        // The popup opens before anything reads the file.
+        assert!(ui.get_upload_confirm_open());
+        // No event loop runs here: hand over the size directly.
+        let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+        let len = attach_file_len(&path);
+        finish_preflight(&ui, path, generation, len);
         assert_eq!(ui.get_status_kind(), kind);
         assert!(!ui.get_upload_confirm_open());
         assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
     }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_size_that_arrives_after_cancel_starts_no_copy() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = sized_file(dir.path(), "a.txt", 8 * 1024 * 1024);
+    confirm_and_attach(&ui, &tx, path.clone());
+    let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+    finish_upload_confirm(&ui, &tx, false);
+    let len = attach_file_len(&path);
+    finish_preflight(&ui, path, generation, len);
+    assert!(!ui.get_upload_confirm_open());
+    assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
     assert!(rx.try_recv().is_err());
 }
 
