@@ -8,9 +8,10 @@ fallback documented in code and never presented as real protection — see
 
 ## Supported versions
 
-Cordiale is pre-1.0 software (0.1.x releases). Only the `main` branch is
-supported: fixes land there and ship in the next tagged release, and older
-releases are not maintained.
+The current version of Cordiale is 1.0.31.
+
+Only the `main` branch is supported. A security fix goes into `main` and ships
+in the next tagged release. The project does not maintain older releases.
 
 ## Reporting a vulnerability
 
