@@ -516,12 +516,10 @@ pub(crate) async fn run_slash_command(
         }
         SlashCommand::AliasDefine { name, expansion } => {
             handle_alias_upsert(state, ui, Some((name, expansion))).await;
-            state.prefs.aliases = None;
             Ok(())
         }
         SlashCommand::Unalias(name) => {
             handle_alias_remove(state, ui, name).await;
-            state.prefs.aliases = None;
             Ok(())
         }
         // One message per joined channel; a failure on one doesn't stop the

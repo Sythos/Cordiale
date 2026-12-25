@@ -1254,6 +1254,8 @@ pub(crate) fn register_view_callbacks(
     ui.on_menu_command(move |body| {
         let _ = tx_for_menu_command.send(WorkerCommand::SendMessage {
             body: body.to_string(),
+            aliases: None,
+            changes_aliases: false,
         });
     });
 
@@ -1335,6 +1337,7 @@ pub(crate) fn register_composer_callbacks(
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
     input_history: &Rc<RefCell<input_history::InputHistory>>,
     command_usage: &Rc<RefCell<command_usage::CommandUsage>>,
+    alias_book: &AliasBook,
 ) {
     // Ctrl+V in the compose box: an image on the clipboard is
     // uploaded like a picked file, and a multi-line text can go up as a .txt
@@ -1399,6 +1402,7 @@ pub(crate) fn register_composer_callbacks(
     let weak_for_send = ui.as_weak();
     let history_for_send = input_history.clone();
     let usage_for_send = command_usage.clone();
+    let aliases_for_send = alias_book.clone();
     ui.on_send_chat_message(move |body| {
         // A message has one line, also in an encrypted query.
         let body = flatten_compose_lines(&body);
@@ -1409,24 +1413,33 @@ pub(crate) fn register_composer_callbacks(
         if let Some(name) = cordiale_core::slash::accepted_command_name(&body) {
             usage_for_send.borrow_mut().record(name);
         }
+        // One snapshot decides the history entry and expands the command.
+        let aliases = aliases_for_send.current();
         if let Some(ui) = weak_for_send.upgrade() {
             ui.set_command_picker_open(false);
             if let Some(key) = input_history_key(&ui) {
-                use slint::Model as _;
                 // An alias expands later and can hide a secret: skip it.
-                let aliases: Vec<String> = ui
-                    .get_settings_aliases()
-                    .iter()
-                    .map(|row| row.command.to_string())
-                    .collect();
-                if !cordiale_core::input_history_store::starts_with_alias(&body, &aliases) {
+                let names: Option<Vec<&String>> =
+                    aliases.as_ref().map(|aliases| aliases.keys().collect());
+                if cordiale_core::input_history_store::aliases_allow_history(
+                    &body,
+                    names.as_deref(),
+                ) {
                     let mut history = history_for_send.borrow_mut();
                     history.bind_account(ui.get_admin_e2e_session().as_str());
                     history.record(&key, &body);
                 }
             }
         }
-        let _ = tx_for_send.send(WorkerCommand::SendMessage { body });
+        let changes_aliases = alias_book::changes_aliases(&body, aliases.as_ref());
+        if changes_aliases {
+            aliases_for_send.begin_change();
+        }
+        let _ = tx_for_send.send(WorkerCommand::SendMessage {
+            body,
+            aliases,
+            changes_aliases,
+        });
         if let Some(ui) = weak_for_send.upgrade() {
             ui.set_compose_text("".into());
             // The Send button takes the focus on a click: put it back in
@@ -2306,6 +2319,7 @@ pub(crate) fn register_admin_settings_callbacks(
 pub(crate) fn register_settings_callbacks(
     ui: &AppWindow,
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    alias_book: &AliasBook,
 ) {
     let tx_for_network_selected = worker_tx.clone();
     let weak_for_network_selected = ui.as_weak();
@@ -2441,7 +2455,9 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_alias_add = worker_tx.clone();
+    let aliases_for_add = alias_book.clone();
     ui.on_alias_add_requested(move |command, expansion| {
+        aliases_for_add.begin_change();
         let _ = tx_for_alias_add.send(WorkerCommand::AliasAdd {
             command: command.to_string(),
             expansion: expansion.to_string(),
@@ -2449,7 +2465,9 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_alias_remove = worker_tx.clone();
+    let aliases_for_remove = alias_book.clone();
     ui.on_alias_remove_requested(move |command| {
+        aliases_for_remove.begin_change();
         let _ = tx_for_alias_remove.send(WorkerCommand::AliasRemove(command.to_string()));
     });
 
