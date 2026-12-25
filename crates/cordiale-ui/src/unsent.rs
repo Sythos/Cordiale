@@ -1,0 +1,139 @@
+//! Messages that did not go out. Each one stays in memory with its reply,
+//! tied to its window, until it is the draft again or the user discards it.
+//! Nothing here reaches the disk, and a new session drops it all.
+
+use super::*;
+
+/// What became of a line sent from the compose field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendOutcome {
+    /// The line was sent or handled. Its pending copy is not needed.
+    Done,
+    /// The line was not sent, or the server did not confirm it.
+    Failed,
+}
+
+/// The pending copy of a line and of the reply it carries.
+pub(crate) struct Unsent {
+    text: String,
+    reply: Option<reply_presence::ReplyContext>,
+}
+
+/// Sends a line of the compose field. The draft and the reply of the window
+/// are set aside first, and a failure keeps them. The restore is a command of
+/// its own: the edits made during the send are handled before it.
+pub(crate) async fn send_composed(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    worker: &mpsc::UnboundedSender<WorkerCommand>,
+    body: String,
+) {
+    let pending = state.windows.current_channel.clone().map(|key| {
+        state.transcript.drafts.remove(&key);
+        let unsent = Unsent {
+            text: body.clone(),
+            reply: state.transcript.reply_contexts.remove(&key),
+        };
+        (key, unsent)
+    });
+    let outcome = handle_send_message(state, ui, body).await;
+    if let (SendOutcome::Failed, Some((key, unsent))) = (outcome, pending) {
+        state
+            .transcript
+            .unsent
+            .entry(key.clone())
+            .or_default()
+            .push_back(unsent);
+        let _ = worker.send(WorkerCommand::RestoreUnsent(Some(key)));
+    }
+}
+
+/// Makes the oldest held line of a window (`None` is the open one) its draft
+/// again, with its reply. A window with a newer draft keeps that draft, and
+/// the line stays held.
+pub(crate) fn restore(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    key: Option<(String, String)>,
+) {
+    let Some(key) = key.or_else(|| state.windows.current_channel.clone()) else {
+        return;
+    };
+    if state.transcript.drafts.contains_key(&key) {
+        return;
+    }
+    let Some(Unsent { text, reply }) = take_oldest(state, &key) else {
+        return;
+    };
+    state.transcript.drafts.insert(key.clone(), text.clone());
+    if let Some(reply) = reply {
+        state.transcript.reply_contexts.insert(key.clone(), reply);
+        // Members can leave while the reply is set aside.
+        reply_presence::refresh_roster(state, &key);
+    }
+    if state.windows.current_channel.as_ref() != Some(&key) {
+        return;
+    }
+    reply_presence::push_reply_presence(state, ui);
+    let worker = state.conn.chat_rebuild_tx.clone();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        if ui.get_window_source_network() != key.0.as_str()
+            || ui.get_window_source_target() != key.1.as_str()
+        {
+            return;
+        }
+        if ui.get_compose_text().is_empty() {
+            ui.set_compose_text(text.into());
+            ui.set_compose_focus_request(ui.get_compose_focus_request() + 1);
+        } else if let Some(worker) = worker {
+            // The user typed since the restore: hold the line again.
+            let _ = worker.send(WorkerCommand::KeepUnsent { key, text });
+        }
+    });
+}
+
+/// Holds `text` again, ahead of the other lines of the window.
+pub(crate) fn keep(state: &mut WorkerState, key: (String, String), text: String) {
+    let reply = state.transcript.reply_contexts.remove(&key);
+    state
+        .transcript
+        .unsent
+        .entry(key)
+        .or_default()
+        .push_front(Unsent { text, reply });
+}
+
+/// The user gives up the oldest held line of the open window.
+pub(crate) fn discard(state: &mut WorkerState) {
+    if let Some(key) = state.windows.current_channel.clone() {
+        take_oldest(state, &key);
+    }
+}
+
+fn take_oldest(state: &mut WorkerState, key: &(String, String)) -> Option<Unsent> {
+    let held = state.transcript.unsent.get_mut(key)?;
+    let oldest = held.pop_front();
+    if held.is_empty() {
+        state.transcript.unsent.remove(key);
+    }
+    oldest
+}
+
+/// Whether the open window holds a line that was not sent.
+pub(crate) fn held_in_open_window(state: &WorkerState) -> bool {
+    state
+        .windows
+        .current_channel
+        .as_ref()
+        .is_some_and(|key| state.transcript.unsent.contains_key(key))
+}
+
+/// Whether a failed post can still have reached the server: the request went
+/// out and no clear answer came back.
+pub(crate) fn is_uncertain(err: &GrappaClientError) -> bool {
+    match err {
+        GrappaClientError::Http(err) => !err.is_connect() && !err.is_builder(),
+        GrappaClientError::Rejected { status, .. } => matches!(status.as_u16(), 408 | 502 | 504),
+        GrappaClientError::InvalidUrl(_) | GrappaClientError::TooLarge { .. } => false,
+    }
+}

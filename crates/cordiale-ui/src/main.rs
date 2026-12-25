@@ -82,6 +82,7 @@ mod temp_files;
 mod totp;
 mod ui_callbacks;
 mod unread_divider;
+mod unsent;
 mod upload_prefs;
 mod watchlist;
 #[cfg(windows)]
@@ -152,6 +153,7 @@ use reconnect_join::{JoinOrigin, PendingReconnectJoin, ReconnectJoinOutcome};
 use side_whois::*;
 use slash::*;
 use ui_callbacks::*;
+use unsent::SendOutcome;
 use watchlist::*;
 use worker_commands::*;
 
@@ -361,6 +363,18 @@ enum WorkerCommand {
     SendMessage {
         body: String,
     },
+    /// A command of the Actions menu. It leaves the draft alone.
+    MenuCommand(String),
+    /// Makes a line that was not sent the draft again (`None` is the open
+    /// window).
+    RestoreUnsent(Option<(String, String)>),
+    /// Holds a restored line again: the compose field was not empty.
+    KeepUnsent {
+        key: (String, String),
+        text: String,
+    },
+    /// The user gives up a line that was not sent.
+    DiscardUnsent,
     /// Sends a command from the centered Services console.
     ServiceConsoleSend(String),
     /// Stops mirroring notices into the Services console.
@@ -1676,6 +1690,9 @@ struct TranscriptState {
     /// Grappa/Cicchetto maintainer) so switching channels doesn't lose or
     /// leak what's half-typed.
     drafts: HashMap<(String, String), String>,
+    /// Keyed by `(network, channel)`; the lines that were not sent, oldest
+    /// first, see `unsent`.
+    unsent: HashMap<(String, String), VecDeque<unsent::Unsent>>,
     /// Keyed by `(network, channel)`; the channel topic, as pushed on the
     /// channel's Phoenix topic — see `handle_frame`.
     topics: HashMap<(String, String), String>,
@@ -2078,6 +2095,7 @@ impl WorkerState {
                 catch_up_attempts: std::collections::BTreeMap::new(),
                 messages: HashMap::new(),
                 drafts: HashMap::new(),
+                unsent: HashMap::new(),
                 topics: HashMap::new(),
                 channel_modes: HashMap::new(),
                 members: HashMap::new(),
@@ -2238,7 +2256,14 @@ async fn run_worker(
         }
     });
 
+    let mut shown_unsent = false;
     loop {
+        // A window switch, a failure or a restore changes the notice.
+        let held = unsent::held_in_open_window(&state);
+        if held != shown_unsent {
+            shown_unsent = held;
+            let _ = ui.upgrade_in_event_loop(move |ui| ui.set_unsent_message_held(held));
+        }
         let next_event = async {
             match &mut session_events {
                 Some(rx) => rx.recv().await,
@@ -2667,12 +2692,20 @@ async fn run_worker(
                         run_reload_upload_prefs(&state, &ui, session, ttl, confirm);
                     }
                     Some(WorkerCommand::SendMessage { body }) => {
-                        handle_send_message(&mut state, &ui, body).await;
-                        if let Some(key) = state.windows.current_channel.clone() {
-                            state.transcript.drafts.remove(&key);
-                            state.transcript.reply_contexts.remove(&key);
-                        }
+                        unsent::send_composed(&mut state, &ui, &worker_self, body).await;
                         reply_presence::push_reply_presence(&state, &ui);
+                    }
+                    Some(WorkerCommand::MenuCommand(body)) => {
+                        handle_send_message(&mut state, &ui, body).await;
+                    }
+                    Some(WorkerCommand::RestoreUnsent(key)) => {
+                        unsent::restore(&mut state, &ui, key);
+                    }
+                    Some(WorkerCommand::KeepUnsent { key, text }) => {
+                        unsent::keep(&mut state, key, text);
+                    }
+                    Some(WorkerCommand::DiscardUnsent) => {
+                        unsent::discard(&mut state);
                     }
                     Some(WorkerCommand::ServiceConsoleSend(command)) => {
                         send_service_console_command(&mut state, &ui, command, true).await;
@@ -3799,6 +3832,7 @@ async fn finish_connect(
             state.transcript.members.clear();
             state.transcript.presence_log.clear();
             state.transcript.reply_contexts.clear();
+            state.transcript.unsent.clear();
             reply_presence::push_reply_presence(state, ui);
             state.transcript.messages = messages_from_boot(&outcome);
             state.networks.network_ids = network_ids_from_boot(&outcome);
@@ -5141,17 +5175,21 @@ fn alias_target(state: &WorkerState) -> Option<String> {
     }
 }
 
-async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, body: String) {
+async fn handle_send_message(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    body: String,
+) -> unsent::SendOutcome {
+    use unsent::SendOutcome::{Done, Failed};
     // A locked window sends text through the E2E engine only, never as plain
     // text. A line with a slash goes on as a command of the real peer.
     let locked = open_locked_window(state);
     if let Some((network, nick)) = &locked {
         if !body.trim_start().starts_with('/') {
-            handle_send_locked(state, ui, network.clone(), nick.clone(), body).await;
-            return;
+            return handle_send_locked(state, ui, network.clone(), nick.clone(), body).await;
         }
     } else if state.windows.current_query && !state.windows.current_query_ready {
-        return;
+        return Failed;
     }
     let body = if body.trim_start().starts_with('/') {
         let aliases = user_aliases(state).await;
@@ -5160,11 +5198,11 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
             Ok(line) => line,
             Err(AliasError::TooDeep(chain)) => {
                 set_command_status(ui, "alias-too-deep", chain);
-                return;
+                return Failed;
             }
             Err(AliasError::NoTarget(alias)) => {
                 set_command_status(ui, "alias-no-target", alias);
-                return;
+                return Failed;
             }
         }
     } else {
@@ -5176,7 +5214,7 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
         &state.windows.current_channel,
     ) else {
         let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("no-active-network".into()));
-        return;
+        return Failed;
     };
     // The network context of a command in a locked window is the real peer,
     // never the display name with the lock label. A command for the window
@@ -5188,30 +5226,29 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
         if let Some(words) =
             locked_ctcp_action(&body, &nick, network_casemapping(state, &locked_network))
         {
-            handle_send_locked_action(state, ui, locked_network, nick, words).await;
-            return;
+            return handle_send_locked_action(state, ui, locked_network, nick, words).await;
         }
         match classify_locked_input(&body) {
             LockedInput::Text(text) => {
-                handle_send_locked(state, ui, locked_network, nick, text).await;
-                return;
+                return handle_send_locked(state, ui, locked_network, nick, text).await;
             }
             LockedInput::Action(words) => {
-                handle_send_locked_action(state, ui, locked_network, nick, words).await;
-                return;
+                return handle_send_locked_action(state, ui, locked_network, nick, words).await;
             }
             LockedInput::NowPlaying => {
-                match now_playing_text(&radio_now_playing(), std::time::Instant::now()) {
+                return match now_playing_text(&radio_now_playing(), std::time::Instant::now()) {
                     Ok(line) => {
-                        handle_send_locked_action(state, ui, locked_network, nick, line).await;
+                        handle_send_locked_action(state, ui, locked_network, nick, line).await
                     }
-                    Err((kind, station)) => set_command_status(ui, kind, station),
-                }
-                return;
+                    Err((kind, station)) => {
+                        set_command_status(ui, kind, station);
+                        Failed
+                    }
+                };
             }
             LockedInput::Reject => {
                 let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("e2e-text-only".into()));
-                return;
+                return Failed;
             }
             LockedInput::Command => {}
         }
@@ -5220,7 +5257,7 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
         let _ = ui.upgrade_in_event_loop(|ui| {
             ui.set_status_kind("server-window-commands-only".into());
         });
-        return;
+        return Failed;
     }
 
     // `/links` isn't a chat message: it asks for the active server's
@@ -5229,14 +5266,14 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
     // doesn't scale (the user may have a dozen networks joined at once).
     if body.trim() == "/links" {
         handle_request_links(state, network.clone());
-        return;
+        return Done;
     }
     // `/recover` starts Grappa's guided NickServ identity recovery on the
     // active network; progress arrives only as `recover_progress` pushes,
     // which open the panel — nothing is shown optimistically, like Cicchetto.
     if body.trim() == "/recover" {
         send_user_network_verb(state, network, "recover");
-        return;
+        return Done;
     }
     // `/mentions` reopens the last away summary of the active network.
     if body.trim().eq_ignore_ascii_case("/mentions") {
@@ -5250,19 +5287,19 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
                 });
             }
         }
-        return;
+        return Done;
     }
     // `/archive` lists the active network's archived windows.
     if body.trim().eq_ignore_ascii_case("/archive") {
         let network = network.clone();
         open_archive(state, ui, network).await;
-        return;
+        return Done;
     }
     // `/list [search]` opens the channel directory of the active network.
     if let Some(query) = parse_list_command(&body) {
         let network = network.clone();
         open_directory(state, ui, network, query).await;
-        return;
+        return Done;
     }
     // Commands answered by a requester reply (shown on the reply screen,
     // never as a chat line) are pushed on the user topic, not sent as text.
@@ -5279,9 +5316,10 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
                 let _ = ui.upgrade_in_event_loop(|ui| {
                     ui.set_status_kind("command-usage".into());
                 });
+                return Failed;
             }
         }
-        return;
+        return Done;
     }
     let chantypes = network_chantypes(&state.networks.isupport_by_network, network);
     if let Some(command) = cordiale_core::slash::parse_for_network(&body, chantypes) {
@@ -5291,14 +5329,13 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
             .unwrap_or_default()
             .to_string();
         let (network, channel) = (network.clone(), channel.clone());
-        run_slash_command(state, ui, network, channel, command, label).await;
-        return;
+        return run_slash_command(state, ui, network, channel, command, label).await;
     }
 
     // A locked window never sends plain text.
     if locked.is_some() {
         let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("e2e-text-only".into()));
-        return;
+        return Failed;
     }
     let request = SendMessageRequest::plain(body);
     let target = if state.windows.current_query {
@@ -5307,8 +5344,14 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
         channel.clone()
     };
     match client.send_message(token, network, &target, &request).await {
-        Ok(_) => set_chat_follow_bottom(state, ui),
-        Err(err) => set_send_failed_status(ui, &err),
+        Ok(_) => {
+            set_chat_follow_bottom(state, ui);
+            Done
+        }
+        Err(err) => {
+            set_send_failed_status(ui, &err);
+            Failed
+        }
     }
 }
 
@@ -5334,12 +5377,20 @@ fn set_network_connecting_status(ui: &slint::Weak<AppWindow>) {
     let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind(NETWORK_CONNECTING.into()));
 }
 
+/// The server did not confirm a post: it can have gone out.
+fn set_send_uncertain_status(ui: &slint::Weak<AppWindow>) {
+    let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("send-uncertain".into()));
+}
+
 /// Reports a message post that failed: the network that is still
 /// connecting, the wait a throttle (`429`) asked for when it gave one, the
 /// generic failure otherwise.
 fn set_send_failed_status(ui: &slint::Weak<AppWindow>, err: &GrappaClientError) {
     if err.is_not_registered() {
         return set_network_connecting_status(ui);
+    }
+    if unsent::is_uncertain(err) {
+        return set_send_uncertain_status(ui);
     }
     match err.retry_after() {
         Some(wait) if err.status().is_some_and(|status| status.as_u16() == 429) => {

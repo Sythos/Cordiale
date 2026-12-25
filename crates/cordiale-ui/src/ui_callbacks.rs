@@ -1256,9 +1256,7 @@ pub(crate) fn register_view_callbacks(
     // leaving the composer's draft alone.
     let tx_for_menu_command = worker_tx.clone();
     ui.on_menu_command(move |body| {
-        let _ = tx_for_menu_command.send(WorkerCommand::SendMessage {
-            body: body.to_string(),
-        });
+        let _ = tx_for_menu_command.send(WorkerCommand::MenuCommand(body.to_string()));
     });
 
     let tx_for_peer_away_dismiss = worker_tx.clone();
@@ -1430,13 +1428,28 @@ pub(crate) fn register_composer_callbacks(
                 }
             }
         }
-        let _ = tx_for_send.send(WorkerCommand::SendMessage { body });
+        // A line that cannot be queued stays in the field.
+        if tx_for_send
+            .send(WorkerCommand::SendMessage { body })
+            .is_err()
+        {
+            return;
+        }
         if let Some(ui) = weak_for_send.upgrade() {
             ui.set_compose_text("".into());
             // The Send button takes the focus on a click: put it back in
             // the field so the next message can be typed at once.
             ui.set_compose_focus_request(ui.get_compose_focus_request() + 1);
         }
+    });
+
+    let tx_for_unsent_restore = worker_tx.clone();
+    ui.on_unsent_restore_requested(move || {
+        let _ = tx_for_unsent_restore.send(WorkerCommand::RestoreUnsent(None));
+    });
+    let tx_for_unsent_discard = worker_tx.clone();
+    ui.on_unsent_discard_requested(move || {
+        let _ = tx_for_unsent_discard.send(WorkerCommand::DiscardUnsent);
     });
 
     let tx_for_history = worker_tx.clone();

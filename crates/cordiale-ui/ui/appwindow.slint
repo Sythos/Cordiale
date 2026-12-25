@@ -2088,6 +2088,10 @@ export component AppWindow inherits Window {
     // The pending Reply quotes someone who left the channel: red border
     // plus a text hint, never part of the sent text.
     in-out property <bool> reply-target-left: false;
+    // The open window holds a message that was not sent.
+    in property <bool> unsent-message-held: false;
+    callback unsent-restore-requested();
+    callback unsent-discard-requested();
     // A counter lets the compose field react to every Reply, including
     // repeated replies to the same message from the scrollback's scope.
     in-out property <int> compose-focus-request: 0;
@@ -4222,6 +4226,8 @@ export component AppWindow inherits Window {
             return @tr("Caps must be whole numbers, or empty for unlimited.");
         } else if status-kind == "send-failed" {
             return @tr("Couldn't send that message.");
+        } else if status-kind == "send-uncertain" {
+            return @tr("The server did not confirm the message. Check the chat before you send it again.");
         } else if status-kind == "rate-limited" {
             return @tr("Too many requests. Try again in about {} s.", status-retry-secs);
         } else if status-kind == "part-failed" {
@@ -6938,6 +6944,30 @@ export component AppWindow inherits Window {
                             clicked => { accept-emoji-suggestion(index); }
                         }
                     }
+                }
+            }
+
+            // A message of this window was not sent and waits here. The
+            // field takes it back when it is empty; nothing is sent again.
+            if has-selected-channel && unsent-message-held : HorizontalLayout {
+                spacing: 8px;
+                padding-left: 6px;
+                padding-right: 6px;
+
+                Text {
+                    text: @tr("A message that was not sent is saved.");
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                CompactButton {
+                    text: @tr("Restore");
+                    enabled: compose-text == "";
+                    clicked => { unsent-restore-requested(); }
+                }
+                CompactButton {
+                    text: @tr("Discard");
+                    clicked => { unsent-discard-requested(); }
                 }
             }
 
