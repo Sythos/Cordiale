@@ -379,15 +379,12 @@ impl From<serde_json::Error> for PersistenceError {
 enum Platform {
     Linux,
     Windows,
-    MacOs,
 }
 
 impl Platform {
     fn current() -> Self {
         if cfg!(windows) {
             Platform::Windows
-        } else if cfg!(target_os = "macos") {
-            Platform::MacOs
         } else {
             Platform::Linux
         }
@@ -398,7 +395,7 @@ impl Platform {
     fn app_folder(self) -> &'static str {
         match self {
             Platform::Linux => "cordiale",
-            Platform::Windows | Platform::MacOs => "Cordiale",
+            Platform::Windows => "Cordiale",
         }
     }
 }
@@ -409,10 +406,10 @@ impl Platform {
 struct Bases {
     home: PathBuf,
     /// Settings and servers: `$XDG_CONFIG_HOME` on Linux, `%APPDATA%` on
-    /// Windows, `~/Library/Application Support` on macOS.
+    /// Windows.
     config: PathBuf,
     /// Per-machine data that must not roam: `$XDG_DATA_HOME` on Linux,
-    /// `%LOCALAPPDATA%` on Windows, `~/Library/Application Support` on macOS.
+    /// `%LOCALAPPDATA%` on Windows.
     data_local: PathBuf,
     /// `$XDG_STATE_HOME`; only Linux has one.
     state: Option<PathBuf>,
@@ -456,16 +453,12 @@ impl Layout {
     /// |-|-|-|-|
     /// | Linux | `~/.config/cordiale` | `~/.local/share/cordiale` | `~/.local/state/cordiale` |
     /// | Windows | `%APPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` |
-    /// | macOS | `~/Library/Application Support/Cordiale` | same | `~/Library/Logs/Cordiale` |
     fn standard(platform: Platform, bases: &Bases) -> Self {
         let folder = platform.app_folder();
-        let log_base = match platform {
-            Platform::MacOs => bases.home.join("Library").join("Logs"),
-            Platform::Linux | Platform::Windows => bases
-                .state
-                .clone()
-                .unwrap_or_else(|| bases.data_local.clone()),
-        };
+        let log_base = bases
+            .state
+            .clone()
+            .unwrap_or_else(|| bases.data_local.clone());
         Layout {
             config: bases.config.join(folder),
             data: bases.data_local.join(folder),
@@ -722,8 +715,8 @@ pub fn config_dir() -> Option<PathBuf> {
     storage().map(|storage| storage.layout.config.clone())
 }
 
-/// The host's standard Downloads folder (Windows known folder, macOS
-/// Downloads, Linux XDG user directory), when the host has one.
+/// The host's standard Downloads folder (Windows known folder, Linux XDG
+/// user directory), when the host has one.
 pub fn downloads_dir() -> Option<PathBuf> {
     dirs::download_dir()
 }
@@ -1887,15 +1880,6 @@ mod tests {
         }
     }
 
-    fn macos_bases() -> Bases {
-        Bases {
-            home: PathBuf::from("/home/alice"),
-            config: PathBuf::from("/home/alice/Library/Application Support"),
-            data_local: PathBuf::from("/home/alice/Library/Application Support"),
-            state: None,
-        }
-    }
-
     #[test]
     fn linux_keeps_config_data_and_state_apart_in_lowercase_folders() {
         let layout = Layout::standard(Platform::Linux, &linux_bases());
@@ -1944,18 +1928,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_logs_go_to_library_logs() {
-        let layout = Layout::standard(Platform::MacOs, &macos_bases());
-        let support = PathBuf::from("/home/alice/Library/Application Support/Cordiale");
-        assert_eq!(layout.config, support);
-        assert_eq!(layout.data, support);
-        assert_eq!(
-            layout.log,
-            PathBuf::from("/home/alice/Library/Logs/Cordiale")
-        );
-    }
-
-    #[test]
     fn displayed_locations_hide_the_user_name_on_every_platform() {
         let cases = [
             (
@@ -1969,12 +1941,6 @@ mod tests {
                 windows_bases(),
                 "%APPDATA%\\Cordiale",
                 "%LOCALAPPDATA%\\Cordiale\\cordiale.log",
-            ),
-            (
-                Platform::MacOs,
-                macos_bases(),
-                "~/Library/Application Support/Cordiale",
-                "~/Library/Logs/Cordiale/cordiale.log",
             ),
         ];
         for (platform, bases, config, log) in cases {
