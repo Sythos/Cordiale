@@ -12505,11 +12505,7 @@ fn link_refused(ui: &slint::Weak<AppWindow>, refusal: cordiale_core::media::Link
     persistence::log_line(&format!("link not opened: {refusal}"));
     let reason = refusal.to_string();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        media_player::end();
-        media_save::forget();
-        ui.set_media_saveable(false);
-        ui.set_media_url("".into());
-        ui.set_media_title("".into());
+        release_media_viewer(&ui);
         ui.set_media_error(reason.into());
         ui.set_media_kind("failed".into());
         ui.set_media_audio_note("".into());
@@ -12610,18 +12606,16 @@ async fn show_media(
         if !media_player::link_allowed(link, ui.get_screen().as_str()) {
             return;
         }
-        media_player::end();
+        release_media_viewer(&ui);
         opened.store(
             media_player::current(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        media_save::forget();
         ui.set_media_url(url.into());
         ui.set_media_title(title.into());
         ui.set_media_kind("loading".into());
         ui.set_media_audio_note("".into());
         ui.set_media_audio_note_detail("".into());
-        ui.set_media_saveable(false);
         ui.set_media_playing(false);
         ui.set_media_zoom(false);
         ui.set_media_open(true);

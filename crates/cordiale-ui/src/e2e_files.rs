@@ -536,9 +536,7 @@ fn show_decrypted(
                 if drop_if_stale(&session, written.as_deref().ok()) {
                     return;
                 }
-                media_player::end();
-                media_save::forget();
-                ui.set_media_saveable(false);
+                release_media_viewer(&ui);
                 ui.set_media_url(url.into());
                 ui.set_media_title(name.into());
                 ui.set_media_zoom(false);
@@ -571,9 +569,7 @@ fn show_decrypted(
                 if drop_if_stale(&session, None) {
                     return;
                 }
-                media_player::end();
-                media_save::forget();
-                ui.set_media_saveable(false);
+                release_media_viewer(&ui);
                 ui.set_media_url(url.into());
                 ui.set_media_title(name.into());
                 ui.set_media_zoom(false);
