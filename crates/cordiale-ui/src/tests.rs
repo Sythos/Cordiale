@@ -19016,7 +19016,7 @@ fn saved_input_history_keeps_sixteen_entries() {
     }
     drop(history);
     let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
-    let saved = store.entries("account", "libera", "#rust");
+    let saved = store.entries("account", "libera", "#rust").unwrap();
     assert_eq!(saved.len(), 16);
     assert_eq!(saved.first().map(String::as_str), Some("entry 1"));
     assert_eq!(saved.last().map(String::as_str), Some("entry 16"));
@@ -19109,10 +19109,56 @@ fn sign_out_keeps_the_history_of_the_next_account_in_the_same_run() {
 
     let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
     assert_eq!(
-        store.entries("account-b", "libera", "#rust"),
+        store.entries("account-b", "libera", "#rust").unwrap(),
         ["one", "two", "three"]
     );
-    assert!(store.entries("account-a", "libera", "#rust").is_empty());
+    assert!(store
+        .entries("account-a", "libera", "#rust")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_failed_history_read_does_not_replace_the_saved_lists() {
+    let path = history_store_path("read-error");
+    let aside = path.with_file_name("saved.json");
+    let key = history_key("libera", "#rust");
+    let mut setup = persistent_history(&path, "account-a");
+    setup.record(&key, "one");
+    setup.bind_account("account-b");
+    setup.record(&key, "theirs");
+    drop(setup);
+    let bytes = std::fs::read(&path).unwrap();
+
+    // A folder at the path of the file makes every read fail.
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut history = persistent_history(&path, "account-a");
+    let mut console = ServiceCommandHistory::default();
+    console.open_with(
+        cordiale_core::input_history_store::InputHistoryStore::at(path.clone()),
+        "account-a",
+        "libera",
+        "NickServ",
+    );
+    history.record(&key, "two");
+    history.sign_out("account-c");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    console.record("info alice");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // The next read succeeds: the saved entries stay before the new ones.
+    history.record(&key, "three");
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path);
+    assert_eq!(
+        store.entries("account-a", "libera", "#rust").unwrap(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(
+        store.entries("account-b", "libera", "#rust").unwrap(),
+        ["theirs"]
+    );
 }
 
 #[test]
