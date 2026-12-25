@@ -637,6 +637,7 @@ pub(crate) fn register_navigation_callbacks(
             // This also removes the share link.
             reset_security_page(&ui);
             reset_identity_view(&ui, "");
+            reset_dcc_auto_accept_view(&ui, "");
             // A reply of this account that is still queued is dropped.
             reset_admin_view(&ui);
             // A copy that is still running must not open the popup later.
@@ -2317,6 +2318,8 @@ pub(crate) fn register_settings_callbacks(
         let leaving = weak_for_network_selected.upgrade().and_then(|ui| {
             if ui.get_settings_network() != network {
                 ui.set_settings_network(network.clone());
+                // The value of the earlier network must not stay on screen.
+                apply_dcc_view(&ui, DccView::LOADING);
             }
             let shown = ui.get_identity_network().to_string();
             (!shown.is_empty()).then(|| {
@@ -2415,8 +2418,25 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_dcc_auto = worker_tx.clone();
+    let weak_for_dcc_auto = ui.as_weak();
     ui.on_dcc_auto_accept_toggled(move |enabled| {
-        let _ = tx_for_dcc_auto.send(WorkerCommand::DccAutoAcceptToggle(enabled));
+        let Some(ui) = weak_for_dcc_auto.upgrade() else {
+            return;
+        };
+        let session = ui.get_dcc_auto_accept_session().to_string();
+        let network = ui.get_settings_network().to_string();
+        // Hide the checkbox until the server confirms a value.
+        apply_dcc_view(&ui, DccView::LOADING);
+        let _ = tx_for_dcc_auto.send(WorkerCommand::DccAutoAcceptToggle {
+            session,
+            network,
+            enabled,
+        });
+    });
+
+    let tx_for_dcc_reload = worker_tx.clone();
+    ui.on_dcc_auto_accept_reload(move || {
+        let _ = tx_for_dcc_reload.send(WorkerCommand::DccAutoAcceptReload);
     });
 
     let tx_for_ignore_add = worker_tx.clone();

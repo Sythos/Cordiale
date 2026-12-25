@@ -414,17 +414,53 @@ pub(crate) async fn run_personal_prefs_save(
     .await;
 }
 
-/// Body of the `WorkerCommand::DccAutoAcceptToggle` arm of `run_worker`.
-pub(crate) async fn run_dcc_auto_accept_toggle(state: &mut WorkerState, enabled: bool) {
-    if let (Some(client), Some(token), Some(network)) = (
+/// Reads the DCC auto-accept value of the settings network. The page shows
+/// "loading" until the server answers.
+pub(crate) async fn load_dcc_auto_accept(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
+    let (Some(client), Some(token), Some(network)) = (
         &state.conn.client,
         &state.conn.token,
-        &state.prefs.settings_network,
-    ) {
-        if let Err(err) = client.set_dcc_auto_accept(token, network, enabled).await {
-            persistence::log_line(&format!("dcc auto-accept save failed: {err:?}"));
-        }
+        state.prefs.settings_network.clone(),
+    ) else {
+        return;
+    };
+    let session = current_identity_session(state);
+    publish_dcc_view(ui, &session, &network, DccView::LOADING);
+    let reply = client.fetch_dcc_auto_accept(token, &network).await;
+    if let Err(err) = &reply {
+        persistence::log_line(&format!("dcc auto-accept read failed: {err:?}"));
     }
+    let view = state
+        .prefs
+        .dcc_auto_accept
+        .read(&session, &network, reply.ok());
+    publish_dcc_view(ui, &session, &network, view);
+}
+
+/// Body of the `WorkerCommand::DccAutoAcceptToggle` arm of `run_worker`.
+pub(crate) async fn run_dcc_auto_accept_toggle(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    session: String,
+    network: String,
+    enabled: bool,
+) {
+    // A request of an earlier account changes nothing.
+    if session != current_identity_session(state) {
+        return;
+    }
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
+        return;
+    };
+    let reply = client.set_dcc_auto_accept(token, &network, enabled).await;
+    if let Err(err) = &reply {
+        persistence::log_line(&format!("dcc auto-accept save failed: {err:?}"));
+    }
+    let view = state
+        .prefs
+        .dcc_auto_accept
+        .saved(&session, &network, reply.ok());
+    publish_dcc_view(ui, &session, &network, view);
 }
 
 /// Body of the `WorkerCommand::IgnoreAdd` arm of `run_worker`.
