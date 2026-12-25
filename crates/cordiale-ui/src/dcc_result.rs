@@ -31,7 +31,7 @@ use crate::{AppWindow, ChatLine, DccResult};
 
 /// A value of the event as the text the sentence shows. Control characters
 /// would break the one line of the row.
-fn text(event: &Value, key: &str) -> Option<slint::SharedString> {
+pub(crate) fn text(event: &Value, key: &str) -> Option<slint::SharedString> {
     let value = event.get(key)?.as_str()?;
     Some(value.replace(char::is_control, " ").into())
 }

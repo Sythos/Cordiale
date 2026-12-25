@@ -224,8 +224,9 @@ struct HomeNetworkRow {
     featured-error: string,
 }
 
-// The structured result of a failed DCC transfer (`meta.event`). `code` is
-// empty for every other row. A value that the code does not have is empty.
+// The structured result of a failed DCC transfer (`meta.event`) or of a failed
+// connection (`meta.link_failure`). `code` is empty for every other row. A
+// value that the code does not have is empty.
 struct DccResult {
     code: string,
     nick: string,
@@ -2572,6 +2573,11 @@ export component AppWindow inherits Window {
         if r.code == "dcc_daily" {
             return @tr("DCC from {0}: you reached the daily limit of transfers ({1}).", r.nick, r.count);
         }
+        // A `link_failure` of a `$server` row, with the same codes and
+        // messages as the home page. The server reason goes in unchanged.
+        if root.home-reason-message(r.code) != "" {
+            return root.home-reason-text("", r.code, r.reason);
+        }
         return "";
     }
 
@@ -3266,7 +3272,7 @@ export component AppWindow inherits Window {
     // ("connecting", "reconnecting", "paused", "connection failed").
     // A known `connection_state_code` as a translated message. `home.rs`
     // sends an empty code for any other, and the row shows the reason.
-    function home-reason-message(code: string) -> string {
+    pure function home-reason-message(code: string) -> string {
         if code == "k_line" {
             return @tr("The IRC server banned you (K-line)");
         } else if code == "sasl" {
@@ -3302,7 +3308,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    function home-reason-text(reason: string, code: string, detail: string) -> string {
+    pure function home-reason-text(reason: string, code: string, detail: string) -> string {
         if code == "" {
             return reason;
         } else if detail == "" {

@@ -2324,8 +2324,10 @@ Refusals of `POST /session/networks` and the message of the invite and of the Ho
   translates the codes that it knows. For an unknown code, Cordiale shows the reason of the server.
 - **DCC results (70):** a result row carries `meta.event`. Cordiale translates the codes that it knows. For an
   unknown code or shape, Cordiale shows the body of the row.
-- **Not read:** the code in the `link_failure` of a `$server` row. The row shows the text of the server.
+- **Link failures (70, issue 1135):** a `$server` row carries `meta.link_failure` with `code` and `reason`.
+  Cordiale translates the seven `link_*` codes and keeps the reason. For an unknown code or shape, Cordiale shows
+  the body of the row.
 - **Not used:** `event` and `args` of a Web Push payload. Cordiale does not receive Web Push.
-- **Why Cordiale declares 70:** it reads the account language, the connection status and the DCC results. The
-  minimum stays 1, because an older server only omits these fields.
+- **Why Cordiale declares 70:** it reads the account language, the connection status, the DCC results and the
+  link failures. The minimum stays 1, because an older server only omits these fields.
 - **Not verified:** no live Grappa 70 server was available.
