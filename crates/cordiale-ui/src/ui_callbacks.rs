@@ -188,16 +188,16 @@ pub(crate) fn register_connect_callbacks(
     let weak_for_language = ui.as_weak();
     let tx_for_language = worker_tx.clone();
     ui.on_language_selected(move |code| {
-        if let Some(language) = language_from_code(&code) {
+        let language = language_from_code(&code);
+        if let Some(language) = language {
             note_local_choice();
             let _ = tx_for_language.send(WorkerCommand::SaveAccountLanguage(language));
             let _ = persistence::update_settings(|settings| settings.language = Some(language));
-            let _ = slint::select_bundled_translation(language_code(language));
-            dates::set_language(Some(language));
         }
         if let Some(ui) = weak_for_language.upgrade() {
-            push_date_format_examples(&ui);
-            dcc_result::relocalize(&ui);
+            if let Some(language) = language {
+                apply_language(&ui, language);
+            }
             if language_choice_opens_connect(&ui.get_screen()) {
                 ui.set_screen("connect".into());
             }

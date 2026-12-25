@@ -5796,9 +5796,15 @@ fn response_after_logout_is_ignored() {
     assert!(prefs_session_is_current(2, 2));
 }
 
-/// One test owns the global counters, so parallel tests cannot change them.
+/// Each test that starts a preference session holds this lock, so parallel
+/// tests cannot change the global counter.
+static PREFS_SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn prefs_session_counter_and_loaded_session_follow_login_and_logout() {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let first = begin_prefs_session();
     assert!(prefs_session_matches(first));
     // Account A answers fast: its values are loaded and Save is allowed.
@@ -22514,6 +22520,52 @@ fn the_security_page_of_one_session_never_reaches_the_next() {
     });
     assert_eq!(ui.get_security_totp_state(), "second-account");
     assert_eq!(ui.get_security_totp_secret(), "");
+}
+
+#[test]
+fn a_late_account_language_reply_translates_the_shown_dcc_row() {
+    use cordiale_core::persistence::Language;
+    use cordiale_core::rest::AccountLanguage;
+    use slint::Model as _;
+
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    // The translation is local to this thread. The reply is English, so the
+    // date language of the parallel tests does not change.
+    slint::select_bundled_translation("it").unwrap();
+    let old_session = begin_prefs_session();
+    let session = begin_prefs_session();
+
+    // The history row is on screen before the account reply arrives.
+    let row =
+        dcc_result_row(serde_json::json!({"code": "dcc_expired", "nick": "bob", "file": "a.zip"}));
+    let italian = "DCC da bob, a.zip: l’offerta è scaduta.";
+    assert_eq!(shown_dcc_row(&ui, &row).selectable_body, italian);
+    let shown = || ui.get_chat_lines().row_data(0).expect("one row");
+    let reply = |session| {
+        apply_account_language(
+            &ui,
+            AccountLanguage::Known(Language::En),
+            None,
+            session,
+            local_choices(),
+        )
+    };
+
+    assert_eq!(reply(old_session), None);
+    assert_eq!(shown().selectable_body, italian);
+
+    assert_eq!(reply(session), Some(Language::En));
+    let english = "DCC from bob, a.zip: the offer expired.";
+    let line = shown();
+    assert_eq!(line.selectable_body, english);
+    assert_eq!(line.dcc_result.text, english);
+    assert!(chat_row_text(&line).ends_with(english));
+    assert_eq!(line.dcc_result.file, "a.zip");
+    assert_eq!(line.reply_body, "Server body");
 }
 
 #[test]
