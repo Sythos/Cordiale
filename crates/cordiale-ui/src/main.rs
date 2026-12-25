@@ -5973,6 +5973,57 @@ thread_local! {
     /// The file the upload confirmation is showing (UI thread only).
     static PENDING_UPLOAD: RefCell<Option<reviewed_file::ReviewedFile>> =
         const { RefCell::new(None) };
+    /// The background work of the open confirmation (UI thread only).
+    static ATTACH_REQUEST: RefCell<AttachRequest> = RefCell::new(AttachRequest::default());
+    /// The upload limits of the server, for the check before a copy. They
+    /// count only while `server-upload-limits-known` is set.
+    static UI_UPLOAD_LIMITS: RefCell<Option<UploadLimits>> = const { RefCell::new(None) };
+}
+
+/// Runs the private copies and the previews of the attachments.
+static COPY_QUEUE: reviewed_file::CopyQueue = reviewed_file::CopyQueue::new();
+
+#[derive(Default)]
+struct AttachRequest {
+    /// Stops the copy and the preview.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The file whose copy is not ready yet.
+    copying: Option<std::path::PathBuf>,
+}
+
+/// Stops the background work of the confirmation that ends. A generated file
+/// whose copy is not ready is removed: nothing reads it any more.
+fn cancel_attach_request() {
+    let request = ATTACH_REQUEST.with(|request| std::mem::take(&mut *request.borrow_mut()));
+    request
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(path) = request.copying {
+        temp_files::discard_generated(&path);
+    }
+}
+
+/// The status key that says why a file cannot go up, `None` when it can have
+/// its private copy. A video that can be shrunk may be over the cap: the
+/// size of the result is checked at upload time.
+fn attach_refusal(
+    category: Option<UploadCategory>,
+    len: u64,
+    cap: Option<u64>,
+    shrink_available: bool,
+    queue_full: bool,
+) -> Option<&'static str> {
+    let Some(category) = category else {
+        return Some("attach-unsupported-type");
+    };
+    if queue_full {
+        return Some("attach-failed");
+    }
+    let can_shrink = category == UploadCategory::Video && shrink_available;
+    if !can_shrink && cap.is_some_and(|cap| len > cap) {
+        return Some("attach-too-large");
+    }
+    None
 }
 
 /// Largest image the confirmation decodes for its thumbnail.
@@ -6072,7 +6123,11 @@ fn start_preview(
     prepare: PreparePreview,
 ) {
     let weak = ui.as_weak();
-    std::thread::spawn(move || {
+    let cancel = ATTACH_REQUEST.with(|request| Arc::clone(&request.borrow().cancel));
+    COPY_QUEUE.submit(move || {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let pixels = prepare(&path);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
@@ -6122,6 +6177,37 @@ fn confirm_and_attach(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let category = mime_for_filename(&name).map(|(_, category)| category);
+        // Check the file before the copy. A refused file leaves an open
+        // confirmation as it is.
+        let meta = std::fs::metadata(&path)
+            .ok()
+            .filter(std::fs::Metadata::is_file);
+        let cap = UI_UPLOAD_LIMITS.with(|limits| {
+            limits
+                .borrow()
+                .as_ref()
+                .filter(|_| ui.get_server_upload_limits_known())
+                .zip(category)
+                .map(|(limits, category)| upload_cap(limits, category))
+        });
+        let refusal = match &meta {
+            None => Some("attach-read-failed"),
+            Some(meta) => attach_refusal(
+                category,
+                meta.len(),
+                cap,
+                ui.get_video_shrink_available(),
+                UPLOAD_QUEUE.available_permits() == 0,
+            ),
+        };
+        if let Some(kind) = refusal {
+            ui.set_status_attach_name(name.into());
+            ui.set_status_kind(kind.into());
+            temp_files::discard_generated(&path);
+            return;
+        }
+        let len = meta.map_or(0, |meta| meta.len());
+        cancel_attach_request();
         let generation = next_preview_generation();
         // A new file replaces the one still waiting: remove that one.
         let replaced = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
@@ -6141,19 +6227,34 @@ fn confirm_and_attach(
             Some(UploadCategory::Document) => "document",
             None => "",
         };
+        // The locked flag keeps its value after the user leaves a query.
+        let e2e = ui.get_current_query() && ui.get_current_query_locked();
+        let blocked = upload_confirm_blocked(kind, e2e, ui.get_video_shrink_available());
         ui.set_upload_confirm_kind(kind.into());
         ui.set_upload_confirm_name(name.into());
         ui.set_upload_confirm_size("…".into());
         ui.set_upload_confirm_ttl_index(ui.get_pref_upload_ttl_index());
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
-        // The locked flag keeps its value after the user leaves a query.
-        ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
+        ui.set_upload_confirm_e2e(e2e);
         ui.set_upload_confirm_open(true);
+        // The popup says why this file cannot go up: make no copy of it.
+        if blocked {
+            ui.set_upload_confirm_size(format_file_size(len).into());
+            ui.set_upload_confirm_loading(false);
+            temp_files::discard_generated(&path);
+            return;
+        }
         // Capture the file before anything reads it: the preview and the
         // upload must describe the same version.
         let weak = ui.as_weak();
-        std::thread::spawn(move || {
-            let captured = reviewed_file::ReviewedFile::capture(path.clone());
+        let cancel = ATTACH_REQUEST.with(|request| {
+            let mut request = request.borrow_mut();
+            request.copying = Some(path.clone());
+            Arc::clone(&request.cancel)
+        });
+        COPY_QUEUE.submit(move || {
+            let captured =
+                reviewed_file::ReviewedFile::capture_unless_cancelled(path.clone(), &cancel);
             let _ = slint::invoke_from_event_loop(move || match weak.upgrade() {
                 Some(ui) => finish_capture(&ui, path, generation, captured),
                 None => temp_files::discard_generated(&path),
@@ -6180,6 +6281,7 @@ fn finish_capture(
         temp_files::discard_generated(&path);
         return;
     }
+    ATTACH_REQUEST.with(|request| request.borrow_mut().copying = None);
     let reviewed = match captured {
         Ok(reviewed) => reviewed,
         Err(err) => {
@@ -6222,8 +6324,9 @@ fn finish_capture(
 }
 
 /// Forgets the file that waits for the confirmation and removes it when the
-/// app generated it. A copy that is still running is dropped when it ends.
+/// app generated it. A copy that is still running stops.
 fn discard_pending_upload() {
+    cancel_attach_request();
     next_preview_generation();
     let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
     if let Some(file) = file {
@@ -6250,6 +6353,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
         ui.get_upload_confirm_ttl_index(),
         ui.get_upload_confirm_shrink(),
     );
+    cancel_attach_request();
     next_preview_generation();
     ui.set_upload_confirm_open(false);
     ui.set_upload_confirm_loading(false);

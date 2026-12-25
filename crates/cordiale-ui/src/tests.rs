@@ -21594,6 +21594,91 @@ fn the_lifetime_picked_during_the_copy_stays() {
     assert_eq!(ui.get_upload_confirm_ttl_index(), 2);
 }
 
+/// A file of `len` bytes, without the cost of writing them.
+fn sized_file(dir: &std::path::Path, name: &str, len: u64) -> std::path::PathBuf {
+    let path = dir.join(name);
+    let file = std::fs::File::create(&path).expect("create");
+    file.set_len(len).expect("size");
+    path
+}
+
+fn attach_cancel_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    ATTACH_REQUEST.with(|request| std::sync::Arc::clone(&request.borrow().cancel))
+}
+
+#[test]
+fn replace_and_cancel_stop_the_copy_that_nobody_waits_for() {
+    use std::sync::atomic::Ordering;
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    let mut flags = Vec::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let path = sized_file(dir.path(), name, 8 * 1024 * 1024);
+        confirm_and_attach(&ui, &tx, path);
+        flags.push(attach_cancel_flag());
+    }
+    assert!(flags[0].load(Ordering::Relaxed));
+    assert!(flags[1].load(Ordering::Relaxed));
+    assert!(!flags[2].load(Ordering::Relaxed));
+    finish_upload_confirm(&ui, &tx, false);
+    assert!(flags[2].load(Ordering::Relaxed));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_refused_file_gets_no_copy() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    UI_UPLOAD_LIMITS.with(|limits| {
+        *limits.borrow_mut() = Some(UploadLimits {
+            host: "embedded".into(),
+            image_bytes: 10,
+            video_bytes: 10,
+            video_seconds: None,
+            document_bytes: 10,
+            audio_bytes: 10,
+        });
+    });
+    ui.set_server_upload_limits_known(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    for (name, kind) in [
+        ("large.exe", "attach-unsupported-type"),
+        ("large.txt", "attach-too-large"),
+    ] {
+        let path = sized_file(dir.path(), name, 8 * 1024 * 1024);
+        confirm_and_attach(&ui, &tx, path);
+        assert_eq!(ui.get_status_kind(), kind);
+        assert!(!ui.get_upload_confirm_open());
+        assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn the_check_before_a_copy_keeps_the_shrink_path() {
+    let video = Some(UploadCategory::Video);
+    assert_eq!(attach_refusal(video, 11, Some(10), true, false), None);
+    assert_eq!(
+        attach_refusal(video, 11, Some(10), false, false),
+        Some("attach-too-large")
+    );
+    assert_eq!(attach_refusal(video, 10, Some(10), false, false), None);
+    assert_eq!(attach_refusal(video, 11, None, false, false), None);
+    assert_eq!(
+        attach_refusal(video, 1, None, true, true),
+        Some("attach-failed")
+    );
+    assert_eq!(
+        attach_refusal(None, 1, None, true, false),
+        Some("attach-unsupported-type")
+    );
+}
+
 /// A history row of a failed DCC transfer with `event` as `meta.event`.
 fn dcc_result_row(event: Value) -> Value {
     serde_json::json!({
