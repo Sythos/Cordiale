@@ -1,18 +1,23 @@
-//! Private temporary files for media, avatars, wallpapers and pasted uploads.
+//! Private temporary files for media, avatars, wallpapers and uploads.
 //!
 //! The shared OS temporary folder is not safe for predictable names: another
 //! local process can plant a symbolic link there. Every file goes into one
 //! folder that this process creates itself, with access limited to the
 //! current user on Unix, and gets a unique name that is created exclusively.
+//!
+//! At exit, [`Scratch::close`] refuses new files and tasks, waits for the
+//! active tasks and removes the folder.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
-static PRIVATE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// The private folder of this process.
+pub(crate) static SCRATCH: Scratch = Scratch::new();
 
 /// A name part that differs between calls and between processes.
 fn unique_token() -> String {
@@ -55,13 +60,6 @@ fn create_private_dir(parent: &Path) -> std::io::Result<PathBuf> {
     Err(last_error.unwrap_or_else(|| std::io::Error::other("no free folder name")))
 }
 
-/// The private folder of this process, created on first use.
-pub fn private_dir() -> Option<&'static Path> {
-    PRIVATE_DIR
-        .get_or_init(|| create_private_dir(&std::env::temp_dir()).ok())
-        .as_deref()
-}
-
 /// Opens a new file in `dir` for writing. The name starts with `prefix` and
 /// ends with `suffix`. The exclusive open fails if the path exists, also when
 /// it is a symbolic link, so it never follows a link. A taken name gets a new try.
@@ -96,16 +94,171 @@ fn write_in(dir: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -> std::io::Re
     Ok(path)
 }
 
+struct State {
+    dir: Option<PathBuf>,
+    tasks: usize,
+    closing: bool,
+}
+
+/// A private folder, with the tasks that write files in it.
+pub(crate) struct Scratch {
+    /// Where the folder goes, `None` for the system temporary folder.
+    parent: Option<PathBuf>,
+    state: Mutex<State>,
+    idle: Condvar,
+}
+
+/// A running file task. [`Scratch::close`] waits until it drops.
+pub(crate) struct Task<'a>(&'a Scratch);
+
+impl Drop for Task<'_> {
+    fn drop(&mut self) {
+        self.0.state().tasks -= 1;
+        self.0.idle.notify_all();
+    }
+}
+
+impl Scratch {
+    const fn new() -> Self {
+        Self {
+            parent: None,
+            state: Mutex::new(State {
+                dir: None,
+                tasks: 0,
+                closing: false,
+            }),
+            idle: Condvar::new(),
+        }
+    }
+
+    /// A separate folder under `parent`, for a test.
+    #[cfg(test)]
+    fn under(parent: &Path) -> Self {
+        Self {
+            parent: Some(parent.to_path_buf()),
+            ..Self::new()
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `true` after the exit started.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.state().closing
+    }
+
+    /// Refuses new tasks and new files. Running copies stop.
+    pub(crate) fn stop(&self) {
+        self.state().closing = true;
+    }
+
+    /// Registers a file task. `None` after the exit started.
+    pub(crate) fn begin_task(&self) -> Option<Task<'_>> {
+        let mut state = self.state();
+        if state.closing {
+            return None;
+        }
+        state.tasks += 1;
+        Some(Task(self))
+    }
+
+    /// Runs `make` in the private folder, which is created on first use and
+    /// again if the system removed it. The lock stays held, so that `close`
+    /// cannot remove the folder while a file appears in it.
+    pub(crate) fn create<T>(
+        &self,
+        make: impl FnOnce(&Path) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut state = self.state();
+        if state.closing {
+            return Err(closing_error());
+        }
+        let dir = match &state.dir {
+            Some(dir) if dir.is_dir() => dir.clone(),
+            _ => {
+                let parent = self.parent.clone().unwrap_or_else(std::env::temp_dir);
+                let dir = create_private_dir(&parent)?;
+                state.dir = Some(dir.clone());
+                dir
+            }
+        };
+        make(&dir)
+    }
+
+    /// `std::io::copy` that stops with an error when the exit starts.
+    pub(crate) fn copy(
+        &self,
+        source: &mut impl Read,
+        target: &mut impl Write,
+    ) -> std::io::Result<u64> {
+        let mut buffer = vec![0; 64 * 1024];
+        let mut total = 0;
+        loop {
+            if self.is_closing() {
+                return Err(closing_error());
+            }
+            let read = match source.read(&mut buffer) {
+                Ok(0) => return Ok(total),
+                Ok(read) => read,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            target.write_all(&buffer[..read])?;
+            total += read as u64;
+        }
+    }
+
+    /// Stops, waits at most `limit` for the tasks and removes the folder with
+    /// everything in it. The limit covers a read that never returns, for
+    /// example on a lost network drive. Gives `false` when a task still ran
+    /// or the folder stayed.
+    pub(crate) fn close(&self, limit: Duration) -> bool {
+        self.stop();
+        let (state, timeout) = self
+            .idle
+            .wait_timeout_while(self.state(), limit, |state| state.tasks > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = match &state.dir {
+            Some(dir) => std::fs::remove_dir_all(dir).is_ok() || !dir.exists(),
+            None => true,
+        };
+        removed && !timeout.timed_out()
+    }
+
+    /// Writes `bytes` to a new private file named `<prefix>-<unique><suffix>`.
+    fn write_private(&self, prefix: &str, suffix: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        self.create(|dir| write_in(dir, prefix, suffix, bytes))
+    }
+
+    /// Returns a new empty private sub-folder.
+    fn private_subdir(&self) -> std::io::Result<PathBuf> {
+        self.create(create_private_dir)
+    }
+
+    /// Removes `path` when this folder holds it.
+    fn discard_generated(&self, path: &Path) {
+        if let Some(root) = &self.state().dir {
+            discard_under(root, path);
+        }
+    }
+}
+
+fn closing_error() -> std::io::Error {
+    std::io::Error::other("the application is closing")
+}
+
 /// Writes `bytes` to a new private file named `<prefix>-<unique><suffix>`.
 pub fn write_private(prefix: &str, suffix: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    let dir = private_dir().ok_or_else(|| std::io::Error::other("no private temporary folder"))?;
-    write_in(dir, prefix, suffix, bytes)
+    SCRATCH.write_private(prefix, suffix, bytes)
 }
 
 /// Returns a new empty private sub-folder, for a file that must keep its name.
 pub fn private_subdir() -> std::io::Result<PathBuf> {
-    let dir = private_dir().ok_or_else(|| std::io::Error::other("no private temporary folder"))?;
-    create_private_dir(dir)
+    SCRATCH.private_subdir()
 }
 
 /// Removes a private file once its consumer has released it.
@@ -132,9 +285,7 @@ fn discard_under(root: &Path, path: &Path) {
 /// Removes a generated file and its sub-folder; a file the user picked is
 /// left alone.
 pub fn discard_generated(path: &Path) {
-    if let Some(Some(root)) = PRIVATE_DIR.get() {
-        discard_under(root, path);
-    }
+    SCRATCH.discard_generated(path);
 }
 
 /// Owns a file until the last reader drops it. A generated file is removed
@@ -150,13 +301,6 @@ impl Owned {
 impl Drop for Owned {
     fn drop(&mut self) {
         discard_generated(&self.0);
-    }
-}
-
-/// Removes the private folder and everything in it. Call it when the app quits.
-pub fn cleanup_all() {
-    if let Some(Some(dir)) = PRIVATE_DIR.get() {
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -226,23 +370,86 @@ mod tests {
     }
 
     #[test]
-    fn discard_and_cleanup_remove_files() {
-        let path = write_private("test", ".bin", b"data").unwrap();
-        assert!(path.exists());
+    fn discard_and_close_remove_files() {
+        let parent = scratch();
+        let neighbor = parent.join("neighbor.txt");
+        std::fs::write(&neighbor, b"not ours").unwrap();
+        let files = Scratch::under(&parent);
+        let path = files.write_private("test", ".bin", b"data").unwrap();
         discard(&path);
         assert!(!path.exists());
         // A delayed upload reads the pasted file until its owner drops it.
+        let folder = files.private_subdir().unwrap();
+        let pasted = folder.join("paste.txt");
+        std::fs::write(&pasted, b"line one\nline two").unwrap();
+        files.discard_generated(&pasted);
+        assert!(!pasted.exists());
+        assert!(!folder.exists());
+        let kept = files.write_private("test", ".bin", b"data").unwrap();
+        assert!(files.close(Duration::from_secs(1)));
+        assert!(!kept.exists());
+        assert!(files.write_private("test", ".bin", b"data").is_err());
+        assert!(files.begin_task().is_none());
+        assert_eq!(std::fs::read(&neighbor).unwrap(), b"not ours");
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn owner_removes_a_generated_file_on_drop() {
         let folder = private_subdir().unwrap();
         let pasted = folder.join("paste.txt");
         std::fs::write(&pasted, b"line one\nline two").unwrap();
         let owner = Owned::new(pasted.clone());
-        assert_eq!(std::fs::read(&pasted).unwrap(), b"line one\nline two");
+        assert!(pasted.exists());
         drop(owner);
         assert!(!pasted.exists());
         assert!(!folder.exists());
-        let kept = write_private("test", ".bin", b"data").unwrap();
-        cleanup_all();
-        assert!(!kept.exists());
+    }
+
+    /// A source that never ends and gives one byte at a time.
+    struct SlowSource(std::sync::mpsc::Sender<()>);
+
+    impl Read for SlowSource {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = self.0.send(());
+            buffer[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn close_during_a_slow_copy_leaves_no_file() {
+        let parent = scratch();
+        let files = Scratch::under(&parent);
+        let (started, wait_for_start) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let task = files.begin_task().expect("task");
+            let files = &files;
+            let copy = scope.spawn(move || {
+                let _task = task;
+                let mut target = files.create(|dir| tempfile::NamedTempFile::new_in(dir))?;
+                files.copy(&mut SlowSource(started), &mut target)
+            });
+            wait_for_start.recv().expect("the copy starts");
+            assert!(files.close(Duration::from_secs(30)));
+            assert!(copy.join().expect("copy thread").is_err());
+        });
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn close_does_not_wait_for_a_stalled_task_forever() {
+        let parent = scratch();
+        let files = Scratch::under(&parent);
+        let task = files.begin_task().expect("task");
+        files.write_private("test", ".bin", b"data").unwrap();
+        assert!(!files.close(Duration::from_millis(10)));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        drop(task);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]

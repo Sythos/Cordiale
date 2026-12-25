@@ -109,32 +109,6 @@ pub fn target_size(width: u32, height: u32) -> (u32, u32) {
     (even(u32::try_from(scaled).unwrap_or(width)), MAX_HEIGHT)
 }
 
-/// A new, empty folder under the system temp folder.
-fn fresh_output_dir() -> std::io::Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let dir = std::env::temp_dir().join("cordiale-shrink").join(format!(
-        "{stamp}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Owner-only on Unix, whatever the umask is. On Windows the temp folder
-    // of the user already has a per-user access list.
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir)?;
-    Ok(dir)
-}
-
 /// Creates the empty output file before the encoder opens it, so it is
 /// owner-only (Unix) before any video data is written. Fails if it exists.
 fn create_private_file(path: &Path) -> std::io::Result<()> {
@@ -148,11 +122,13 @@ fn create_private_file(path: &Path) -> std::io::Result<()> {
     options.open(path).map(drop)
 }
 
-/// Re-encodes `input` into a temporary MP4. `cancel` is checked between
-/// packets; `progress` gets whole percents (0 to 99) as they change. Run it
-/// on a blocking thread: it takes as long as the video does.
+/// Re-encodes `input` into a temporary MP4 in `dir`, an empty private folder
+/// of the caller that the result then owns and removes. `cancel` is checked
+/// between packets; `progress` gets whole percents (0 to 99) as they change.
+/// Run it on a blocking thread: it takes as long as the video does.
 pub fn shrink(
     input: &Path,
+    dir: PathBuf,
     cancel: &AtomicBool,
     progress: &dyn Fn(u8),
 ) -> Result<ShrunkVideo, ShrinkError> {
@@ -164,7 +140,6 @@ pub fn shrink(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let filename = shrunk_filename(&original);
-    let dir = fresh_output_dir().map_err(|err| ShrinkError::Failed(err.to_string()))?;
     let path = dir.join(&filename);
     // Dropping this on any early return removes the folder and what is in it.
     // The caller names the upload with `shrunk_filename` and the name the
@@ -478,15 +453,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_output_folder_and_file_are_owner_only() {
+    fn the_output_file_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = fresh_output_dir().unwrap();
-        let file = dir.join("out.mp4");
+        let file =
+            std::env::temp_dir().join(format!("cordiale-test-output-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&file);
         create_private_file(&file).unwrap();
-        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(dir_mode, 0o700);
+        let _ = std::fs::remove_file(&file);
         assert_eq!(file_mode, 0o600);
     }
 
@@ -495,7 +469,8 @@ mod tests {
     fn without_the_encoder_shrinking_says_so() {
         assert!(!is_available());
         let cancel = AtomicBool::new(false);
-        let result = shrink(Path::new("missing.mp4"), &cancel, &|_| {});
+        let dir = PathBuf::from("unused");
+        let result = shrink(Path::new("missing.mp4"), dir, &cancel, &|_| {});
         assert_eq!(result.err(), Some(ShrinkError::Unavailable));
     }
 }

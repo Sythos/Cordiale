@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::temp_files::SCRATCH;
+
 /// What identifies the private snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fingerprint {
@@ -61,8 +63,8 @@ impl ReviewedFile {
         if let Some(suffix) = &suffix {
             builder.suffix(suffix);
         }
-        let mut copy = builder.tempfile()?;
-        std::io::copy(&mut source, &mut copy)?;
+        let mut copy = SCRATCH.create(|dir| builder.tempfile_in(dir))?;
+        SCRATCH.copy(&mut source, &mut copy)?;
         let copy = copy.into_temp_path();
         let fingerprint = Fingerprint::of(&copy)?;
         Ok(Self {

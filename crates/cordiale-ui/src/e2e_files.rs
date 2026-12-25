@@ -95,7 +95,9 @@ fn prepare(
         if !video_processing::is_available() {
             return Err("e2e-file-strip-unavailable");
         }
-        let video = video_processing::shrink(path, cancel, progress).map_err(|error| {
+        let folder = temp_files::private_subdir().map_err(read_failed)?;
+        let shrunk = video_processing::shrink(path, folder, cancel, progress);
+        let video = shrunk.map_err(|error| {
             persistence::log_line(&format!("encrypted video processing stopped: {error:?}"));
             match error {
                 ShrinkError::Unavailable => "e2e-file-strip-unavailable",
@@ -250,7 +252,11 @@ async fn prepare_and_upload(
         let progress_notice = notice.clone();
         let progress_name = filename.clone();
         let task_cancel = cancel.clone();
+        let Some(task) = temp_files::SCRATCH.begin_task() else {
+            return;
+        };
         let prepared = tokio::task::spawn_blocking(move || {
+            let _task = task;
             prepare(
                 &reviewed,
                 mime,
