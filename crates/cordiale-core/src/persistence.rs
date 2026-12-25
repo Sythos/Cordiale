@@ -69,6 +69,23 @@ pub enum Language {
     Es,
 }
 
+impl Language {
+    /// Reads a language code or a locale name such as `it`, `pt-BR` or
+    /// `de_DE.UTF-8`. Only the language part counts. `None` means that
+    /// Cordiale has no translation for it.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let language = tag.split(['-', '_', '.', '@']).next()?;
+        match language.to_ascii_lowercase().as_str() {
+            "en" => Some(Self::En),
+            "it" => Some(Self::It),
+            "fr" => Some(Self::Fr),
+            "de" => Some(Self::De),
+            "es" => Some(Self::Es),
+            _ => None,
+        }
+    }
+}
+
 /// A GUI theme, backed by Slint design tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

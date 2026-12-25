@@ -116,6 +116,15 @@ pub fn restarts_credential_sessions(protocol_version: Option<u32>) -> bool {
     protocol_version.is_some_and(|version| version >= CREDENTIAL_RESTART_MIN_PROTOCOL_VERSION)
 }
 
+/// The first Grappa `protocol_version` that stores `display_prefs.language`.
+pub const ACCOUNT_LANGUAGE_MIN_PROTOCOL_VERSION: u32 = 69;
+
+/// Whether a server that announced `protocol_version` stores the account
+/// language. An unknown version (`None`) counts as no.
+pub fn stores_account_language(protocol_version: Option<u32>) -> bool {
+    protocol_version.is_some_and(|version| version >= ACCOUNT_LANGUAGE_MIN_PROTOCOL_VERSION)
+}
+
 /// The bootstrap compatibility fields from `GET /api/config`, and echoed
 /// again in the WebSocket user-topic join response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
