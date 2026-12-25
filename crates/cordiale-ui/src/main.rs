@@ -3136,6 +3136,8 @@ async fn run_worker(
                     }
                     Some(WorkerCommand::Disconnect) => {
                         persistence::log_line("disconnect requested");
+                        // First: no retry may use the bearer of this account.
+                        stop_read_cursor_sync(&state);
                         cancel_video_shrinks(&mut state);
                         // A manual disconnect is how the user switches
                         // accounts: don't sign back in at the next launch.
@@ -3697,6 +3699,8 @@ async fn finish_connect(
     match result {
         Ok(outcome) => {
             persistence::log_line(&format!("connect succeeded: server={server_url}"));
+            // Before any state of an earlier account is replaced.
+            stop_read_cursor_sync(state);
             let mut connection_states =
                 network_connection_states_from_entries(&outcome.boot.networks);
             match client.fetch_networks(&outcome.token).await {
@@ -3764,9 +3768,6 @@ async fn finish_connect(
             // and account-wide badge; replace prior identity state before
             // opening the new Phoenix session.
             state.windows.read_cursors = read_cursors_from_me(&outcome.me.read_cursors);
-            if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
-                sync.clear();
-            }
             state.windows.badge_count = normalize_badge_count(Some(&outcome.me.badge_count));
             state.transcript.members.clear();
             state.transcript.presence_log.clear();
@@ -9169,7 +9170,7 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
         let sync = Arc::clone(&state.windows.read_cursor_sync);
         let client = client.clone();
         let token = token.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut failures = 0u32;
             while let Some(send) = sync
                 .lock()
@@ -9183,7 +9184,7 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                     Ok(stored) => {
                         failures = 0;
                         if let Ok(mut sync) = sync.lock() {
-                            sync.sent_ok(&key, send.message_id, stored);
+                            sync.sent_ok(&key, ticket, send.message_id, stored);
                         }
                     }
                     Err(err) if read_cursor_sync::is_closed_query_error(&err) => {
@@ -9191,7 +9192,7 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                         // update ends.
                         persistence::log_line("read cursor refused: no query window");
                         if let Ok(mut sync) = sync.lock() {
-                            sync.reject(&key, send.message_id);
+                            sync.reject(&key, ticket, send.message_id);
                         }
                     }
                     Err(err) => {
@@ -9208,6 +9209,17 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                 }
             }
         });
+        if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
+            sync.track(task.abort_handle());
+        }
+    }
+}
+
+/// Stops the send tasks of the session and drops its unconfirmed cursors.
+/// Call it before the state of an account is removed or replaced.
+fn stop_read_cursor_sync(state: &WorkerState) {
+    if let Ok(mut sync) = state.windows.read_cursor_sync.lock() {
+        sync.clear();
     }
 }
 
@@ -14294,6 +14306,7 @@ fn end_revoked_session(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, flo
         }
     }
     state.conn.token = None;
+    stop_read_cursor_sync(state);
     let status = if flood {
         "session-severed-flood"
     } else {

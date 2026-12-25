@@ -21717,3 +21717,32 @@ fn a_row_without_a_known_dcc_event_keeps_the_server_body() {
         assert!(chat_row_text(&line).ends_with("Server body"), "{row}");
     }
 }
+
+#[test]
+fn ending_the_session_stops_the_read_cursor_retry() {
+    let (url, log) = recording_server_with(|_| (503, "{}"));
+    let runtime = network_test_runtime();
+    let _guard = runtime.enter();
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(url));
+    state.conn.token = Some("test-token".to_string());
+    assert!(write_back_read_cursor_through(&mut state, "net", "#a", 10));
+    runtime.block_on(async {
+        for _ in 0..500 {
+            if !log.lock().expect("log").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    assert_eq!(log.lock().expect("log").len(), 1);
+
+    stop_read_cursor_sync(&state);
+    state = WorkerState::new();
+    // Longer than the delay before the first retry.
+    let wait = read_cursor_sync::retry_delay(1) + std::time::Duration::from_millis(500);
+    runtime.block_on(async { tokio::time::sleep(wait).await });
+
+    assert_eq!(log.lock().expect("log").len(), 1);
+    assert!(state.windows.read_cursors.is_empty());
+}
