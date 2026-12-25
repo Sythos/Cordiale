@@ -903,6 +903,8 @@ fn main() -> Result<(), slint::PlatformError> {
         window_state_timer.flush();
     }
     let _ = ui.hide();
+    // The Services console uses the same writer, so this covers it too.
+    input_history.borrow().flush();
 
     // Closing the window quits: tell Grappa the client is leaving, so
     // auto-away doesn't wait for the visibility report to go stale. Bounded,
@@ -1890,7 +1892,7 @@ struct ServiceCommandHistory {
     /// The account, network and service of the saved copy. `None` keeps the
     /// history in memory only.
     scope: Option<(
-        cordiale_core::input_history_store::InputHistoryStore,
+        cordiale_core::input_history_store::InputHistoryWriter,
         String,
         String,
         String,
@@ -1906,10 +1908,8 @@ fn service_history_channel(service: &str) -> String {
 /// open console history.
 pub(crate) fn forget_service_history(account: &str) {
     SERVICE_HISTORY.with(|history| history.borrow_mut().clear());
-    if let Some(store) = cordiale_core::input_history_store::InputHistoryStore::in_data_dir() {
-        if let Err(error) = store.forget_account(account) {
-            persistence::log_line(&format!("service history not removed: {error}"));
-        }
+    if let Some(writer) = input_history::shared_writer() {
+        writer.forget_account(account);
     }
 }
 
@@ -1946,14 +1946,14 @@ impl ServiceCommandHistory {
     /// account, the network and the service.
     fn open(&mut self, account: &str, network: &str, service: &str) {
         *self = Self::default();
-        if let Some(store) = cordiale_core::input_history_store::InputHistoryStore::in_data_dir() {
-            self.open_with(store, account, network, service);
+        if let Some(writer) = input_history::shared_writer() {
+            self.open_with(writer, account, network, service);
         }
     }
 
     fn open_with(
         &mut self,
-        store: cordiale_core::input_history_store::InputHistoryStore,
+        writer: cordiale_core::input_history_store::InputHistoryWriter,
         account: &str,
         network: &str,
         service: &str,
@@ -1963,10 +1963,10 @@ impl ServiceCommandHistory {
             return;
         }
         let channel = service_history_channel(service);
-        match store.entries(account, network, &channel) {
+        match writer.entries(account, network, &channel) {
             Ok(entries) => {
                 self.entries = entries;
-                self.scope = Some((store, account.to_string(), network.to_string(), channel));
+                self.scope = Some((writer, account.to_string(), network.to_string(), channel));
             }
             // This console stays in memory, so the saved list is not replaced.
             Err(error) => persistence::log_line(&format!("service history not read: {error}")),
@@ -1975,12 +1975,10 @@ impl ServiceCommandHistory {
 
     /// Saves the entries of this console on the device.
     fn save(&self) {
-        let Some((store, account, network, channel)) = &self.scope else {
+        let Some((writer, account, network, channel)) = &self.scope else {
             return;
         };
-        if let Err(error) = store.replace_list(account, network, channel, &self.entries) {
-            persistence::log_line(&format!("service history not saved: {error}"));
-        }
+        writer.replace_list(account, network, channel, &self.entries);
     }
 
     /// Forgets the stored commands and the draft.
