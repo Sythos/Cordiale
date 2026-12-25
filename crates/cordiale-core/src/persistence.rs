@@ -967,7 +967,7 @@ fn load_json<T: Default + for<'de> Deserialize<'de>>(
 
 /// Sets a file that failed to parse aside and logs the outcome. Returns
 /// `true` when the file was moved.
-fn set_aside_corrupt(path: &Path, file_name: &str, err: &serde_json::Error) -> bool {
+pub(crate) fn set_aside_corrupt(path: &Path, file_name: &str, err: &serde_json::Error) -> bool {
     // Only where the parse failed: the message could quote the content.
     let (line, column) = (err.line(), err.column());
     match quarantine_corrupt(path) {

@@ -1963,8 +1963,14 @@ impl ServiceCommandHistory {
             return;
         }
         let channel = service_history_channel(service);
-        self.entries = store.entries(account, network, &channel);
-        self.scope = Some((store, account.to_string(), network.to_string(), channel));
+        match store.entries(account, network, &channel) {
+            Ok(entries) => {
+                self.entries = entries;
+                self.scope = Some((store, account.to_string(), network.to_string(), channel));
+            }
+            // This console stays in memory, so the saved list is not replaced.
+            Err(error) => persistence::log_line(&format!("service history not read: {error}")),
+        }
     }
 
     /// Saves the entries of this console on the device.
