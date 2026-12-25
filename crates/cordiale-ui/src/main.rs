@@ -110,7 +110,7 @@ use cordiale_core::client::{
 use cordiale_core::credentials::{
     resolve_credential_store, CredentialStore, KeyringCredentialStore,
 };
-use cordiale_core::domain::{AuthMethod, Profile};
+use cordiale_core::domain::AuthMethod;
 use cordiale_core::isupport::{parse_isupport_changed, IsupportState};
 use cordiale_core::passkey_origin::{check_override, passkey_origin, OverrideCheck};
 use cordiale_core::persistence::{self, Theme};
@@ -15381,9 +15381,17 @@ fn load_remembered_server_url() -> String {
 /// Remembers the last server URL the user tried, regardless of whether the
 /// connection attempt succeeds — so it's pre-filled again next launch.
 fn remember_server_url(server_url: &str) {
-    let mut file = persistence::load_servers_file().unwrap_or_default();
-    file.selected_server_base_url = Some(normalize_server_url(server_url));
-    let _ = persistence::save_servers_file(&file);
+    log_servers_update(persistence::update_servers_file(|file| {
+        file.selected_server_base_url = Some(normalize_server_url(server_url));
+    }));
+}
+
+/// Logs a failed `servers.json` update, without the error: it could quote
+/// the file's content.
+fn log_servers_update(result: Result<(), persistence::PersistenceError>) {
+    if result.is_err() {
+        persistence::log_line("servers.json was not updated");
+    }
 }
 
 /// Shows the passkey origin saved for `server_url` in the origin field.
@@ -15412,36 +15420,9 @@ fn remember_profile(server_url: &str, identifier: &str, bearer: &str) {
         let _ = store.set_secret(server_url, identifier, bearer);
     }
 
-    let mut file = persistence::load_servers_file().unwrap_or_default();
-
-    if !file
-        .servers
-        .iter()
-        .any(|server| server.base_url == server_url)
-    {
-        file.servers.push(cordiale_core::domain::Server {
-            base_url: server_url.to_string(),
-            label: server_url.to_string(),
-        });
-    }
-
-    let profile = file
-        .profiles
-        .iter_mut()
-        .find(|profile| profile.server_base_url == server_url && profile.identifier == identifier);
-    if let Some(profile) = profile {
-        profile.auth_method = AuthMethod::BearerToken;
-        profile.remembered = true;
-    } else {
-        file.profiles.push(Profile {
-            server_base_url: server_url.to_string(),
-            identifier: identifier.to_string(),
-            auth_method: AuthMethod::BearerToken,
-            remembered: true,
-        });
-    }
-    file.selected_profile_identifier = Some(identifier.to_string());
-    let _ = persistence::save_servers_file(&file);
+    log_servers_update(persistence::update_servers_file(|file| {
+        file.remember_profile(server_url, identifier);
+    }));
 }
 
 /// Anonymous visitor bearers are kept apart from account profiles. This
