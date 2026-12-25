@@ -72,6 +72,7 @@ mod reconnect_join;
 mod reply;
 mod reply_presence;
 mod reviewed_file;
+mod safe_save;
 mod side_whois;
 mod slash;
 mod startup;

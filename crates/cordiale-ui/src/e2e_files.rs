@@ -14,6 +14,8 @@
 //! comes from the sealed history of a locked entry, and it is checked against
 //! the configured server before the download starts.
 
+use std::io::Write;
+
 use super::*;
 
 use cordiale_core::e2e_file::{self, FileDescriptor};
@@ -600,14 +602,53 @@ fn show_decrypted(
                 let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else {
                     return;
                 };
-                if let Err(err) = std::fs::write(&path, &plain) {
-                    persistence::log_line(&format!("encrypted file not saved: {err}"));
-                    ui.set_status_attach_name(name.into());
-                    ui.set_status_kind("e2e-file-open-failed".into());
-                }
+                let ui = ui.as_weak();
+                start_save(
+                    path,
+                    plain,
+                    session,
+                    |file, bytes| file.write_all(bytes),
+                    safe_save::publish,
+                    move |session| {
+                        let _ = ui.upgrade_in_event_loop(move |ui| {
+                            if drop_if_stale(&session, None) {
+                                return;
+                            }
+                            ui.set_status_attach_name(name.into());
+                            ui.set_status_kind("e2e-file-save-failed".into());
+                        });
+                    },
+                );
             });
         }
     }
+}
+
+/// Saves a decrypted file at the picked path on a worker thread, so a slow
+/// folder does not block the window. An ended session does not replace the
+/// file and gets no result. `failed` runs on the worker thread.
+///
+/// The exit waits for this task, so that the temporary file does not stay.
+/// `None` when the exit already started.
+fn start_save(
+    path: std::path::PathBuf,
+    plain: Vec<u8>,
+    session: Arc<FileRequest>,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()> + Send + 'static,
+    rename: impl FnOnce(tempfile::TempPath, &std::path::Path) -> std::io::Result<()> + Send + 'static,
+    failed: impl FnOnce(Arc<FileRequest>) + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    let task = temp_files::SCRATCH.begin_task()?;
+    Some(std::thread::spawn(move || {
+        let _task = task;
+        let wanted = || !session.is_cancelled();
+        if let Err(err) = safe_save::replace_file(&path, &plain, wanted, write, rename) {
+            persistence::log_line(&format!("encrypted file not saved: {err}"));
+            if !session.is_cancelled() {
+                failed(session);
+            }
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -671,6 +712,113 @@ mod tests {
         // A request of the next session is valid.
         let next = FileRequest::with_counter(Arc::default(), counter);
         assert!(!drop_if_stale(&next, None));
+    }
+
+    /// A save of "content" over a file that holds "earlier".
+    struct SaveCase {
+        dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        counter: &'static std::sync::atomic::AtomicU64,
+        session: Arc<FileRequest>,
+    }
+
+    impl SaveCase {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("notes.pdf");
+            std::fs::write(&path, b"earlier").expect("earlier file");
+            // Own counter: the global one is shared with parallel tests.
+            let counter: &'static std::sync::atomic::AtomicU64 =
+                Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+            let session = Arc::new(FileRequest::with_counter(Arc::default(), counter));
+            SaveCase {
+                dir,
+                path,
+                counter,
+                session,
+            }
+        }
+
+        /// Starts a save whose write waits until the returned sender is used.
+        /// The second receiver gets a message for a reported failure.
+        fn start_held(
+            &self,
+            fail: bool,
+        ) -> (
+            std::sync::mpsc::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let (release, held) = std::sync::mpsc::channel();
+            let (report, reported) = std::sync::mpsc::channel();
+            let save = start_save(
+                self.path.clone(),
+                b"content".to_vec(),
+                Arc::clone(&self.session),
+                move |file, bytes| {
+                    held.recv().expect("release");
+                    file.write_all(bytes)?;
+                    if fail {
+                        return Err(std::io::Error::other("disk full"));
+                    }
+                    Ok(())
+                },
+                safe_save::publish,
+                move |_| report.send(()).expect("report"),
+            )
+            .expect("save task");
+            (release, reported, save)
+        }
+
+        fn assert_only_file_holds(&self, content: &[u8]) {
+            assert_eq!(std::fs::read(&self.path).expect("read"), content);
+            assert_eq!(std::fs::read_dir(self.dir.path()).expect("list").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_slow_save_does_not_block_the_caller() {
+        let case = SaveCase::new();
+        // The call returns while the write still waits.
+        let (release, reported, save) = case.start_held(false);
+        assert_eq!(std::fs::read(&case.path).expect("read"), b"earlier");
+        release.send(()).expect("release");
+        save.join().expect("save thread");
+        case.assert_only_file_holds(b"content");
+        assert!(reported.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_failed_save_of_the_active_session_is_reported() {
+        let case = SaveCase::new();
+        let (release, reported, save) = case.start_held(true);
+        release.send(()).expect("release");
+        save.join().expect("save thread");
+        case.assert_only_file_holds(b"earlier");
+        assert!(reported.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_cancelled_session_does_not_replace_the_file() {
+        let case = SaveCase::new();
+        let (release, reported, save) = case.start_held(false);
+        case.session.flag.cancel();
+        release.send(()).expect("release");
+        save.join().expect("save thread");
+        case.assert_only_file_holds(b"earlier");
+        assert!(reported.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_logout_during_a_failing_save_reports_nothing() {
+        let case = SaveCase::new();
+        let (release, reported, save) = case.start_held(true);
+        case.counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        release.send(()).expect("release");
+        save.join().expect("save thread");
+        case.assert_only_file_holds(b"earlier");
+        assert!(reported.try_recv().is_err());
     }
 
     #[test]
