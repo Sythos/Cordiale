@@ -6176,6 +6176,19 @@ fn start_preview(
     });
 }
 
+/// Refuses a file for the locked window of a channel, which takes text only.
+/// Call it before a dialog, a copy or a request. True when refused: the
+/// status bar then gives the reason.
+fn refuse_text_only_upload(ui: &AppWindow) -> bool {
+    let refused = ui.get_current_query()
+        && ui.get_current_query_locked()
+        && cordiale_core::slash::is_channel(&ui.get_current_query_peer_nick());
+    if refused {
+        ui.set_status_kind("e2e-file-text-only".into());
+    }
+    refused
+}
+
 /// Asks for the upload when Settings says so, then hands `path` to the
 /// worker with the chosen lifetime: the paperclip, a dropped file and a
 /// paste all end here, as in Cicchetto. With the question on, the popup
@@ -6187,6 +6200,10 @@ fn confirm_and_attach(
     tx: &mpsc::UnboundedSender<WorkerCommand>,
     path: std::path::PathBuf,
 ) {
+    if refuse_text_only_upload(ui) {
+        temp_files::discard_generated(&path);
+        return;
+    }
     if ui.get_pref_upload_confirm() {
         let name = path
             .file_name()
@@ -6471,6 +6488,9 @@ const PASTE_UPLOAD_LINES: usize = 2;
 fn clipboard_upload(ui: &AppWindow) -> Option<std::path::PathBuf> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     if let Ok(image) = clipboard.get_image() {
+        if refuse_text_only_upload(ui) {
+            return None;
+        }
         let width = u32::try_from(image.width).ok()?;
         let height = u32::try_from(image.height).ok()?;
         let pixels = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())?;
@@ -6483,7 +6503,8 @@ fn clipboard_upload(ui: &AppWindow) -> Option<std::path::PathBuf> {
         return Some(path);
     }
     let text = clipboard.get_text().ok()?;
-    if text.lines().count() < PASTE_UPLOAD_LINES {
+    // A refused text is pasted as usual: only the .txt upload is off.
+    if text.lines().count() < PASTE_UPLOAD_LINES || refuse_text_only_upload(ui) {
         return None;
     }
     let answer = rfd::MessageDialog::new()
