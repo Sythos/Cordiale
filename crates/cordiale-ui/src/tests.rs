@@ -10789,6 +10789,137 @@ fn sound_edit_fails_and_keeps_the_stored_value_when_the_save_fails() {
     );
 }
 
+/// The stored map of an account with private data in each list.
+fn private_notification_prefs() -> serde_json::Map<String, Value> {
+    serde_json::json!({
+        "channel_mentions": false,
+        "channel_messages_all": true,
+        "private_messages_all": false,
+        "presence_online": true,
+        "presence_offline": true,
+        "channel_messages_only": ["#secret"],
+        "private_messages_only": ["alice"],
+        "muted_targets": {"libera bob": {"until": null}},
+        "notification_sound": "chime"
+    })
+    .as_object()
+    .cloned()
+    .expect("object")
+}
+
+/// Puts a loaded reply of `session` on the window, as the worker does.
+fn deliver_notification_prefs(
+    ui: &AppWindow,
+    session: u64,
+    prefs: &serde_json::Map<String, Value>,
+) {
+    apply_notification_reply(ui, session, |ui| {
+        apply_notification_lists(ui, prefs);
+        apply_notification_toggles(ui, NotificationToggles::from_prefs(prefs));
+    });
+}
+
+fn assert_notification_view_is_empty(ui: &AppWindow) {
+    use slint::Model as _;
+    assert!(!ui.get_notify_prefs_loaded());
+    assert!(!ui.get_notify_prefs_failed());
+    assert!(ui.get_notify_channel_mentions());
+    assert!(!ui.get_notify_channel_all());
+    assert!(ui.get_notify_private_all());
+    assert!(!ui.get_notify_presence_online());
+    assert!(!ui.get_notify_presence_offline());
+    assert_eq!(ui.get_notify_only_channels().row_count(), 0);
+    assert_eq!(ui.get_notify_only_privates().row_count(), 0);
+    assert_eq!(ui.get_notify_muted().row_count(), 0);
+    assert_eq!(ui.get_notify_sound_index(), 0);
+    assert_eq!(ui.get_notify_new_channel(), "");
+    assert_eq!(ui.get_notify_new_private(), "");
+    assert!(!ui.get_current_mute_active());
+    assert_eq!(ui.get_current_mute_key(), "");
+}
+
+#[test]
+fn notification_prefs_of_one_account_never_reach_the_next() {
+    use slint::Model as _;
+
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    let prefs = private_notification_prefs();
+    let account_a = begin_prefs_session();
+    deliver_notification_prefs(&ui, account_a, &prefs);
+    ui.set_notify_new_channel("#draft".into());
+    ui.set_notify_new_private("draft".into());
+    ui.set_current_mute_key("libera bob".into());
+    ui.set_current_mute_active(true);
+    assert!(ui.get_notify_prefs_loaded());
+    assert_eq!(ui.get_notify_only_channels().row_count(), 1);
+    assert_eq!(ui.get_notify_only_privates().row_count(), 1);
+    assert_eq!(ui.get_notify_muted().row_count(), 1);
+
+    ui.invoke_disconnect_requested();
+    assert_notification_view_is_empty(&ui);
+    // A late reply of A, before B signs in.
+    deliver_notification_prefs(&ui, account_a, &prefs);
+    assert_notification_view_is_empty(&ui);
+
+    let account_b = begin_prefs_session();
+    // A late reply of A, after B signs in.
+    deliver_notification_prefs(&ui, account_a, &prefs);
+    assert_notification_view_is_empty(&ui);
+
+    // The load of B fails: an error, and no data.
+    apply_notification_reply(&ui, account_b, |ui| ui.set_notify_prefs_failed(true));
+    assert!(ui.get_notify_prefs_failed());
+    assert!(!ui.get_notify_prefs_loaded());
+    assert_eq!(ui.get_notify_only_privates().row_count(), 0);
+
+    // The retry returns a map with empty lists.
+    deliver_notification_prefs(&ui, account_b, &serde_json::Map::new());
+    assert!(ui.get_notify_prefs_loaded());
+    assert!(!ui.get_notify_prefs_failed());
+    assert_eq!(ui.get_notify_only_channels().row_count(), 0);
+    assert_eq!(ui.get_notify_only_privates().row_count(), 0);
+    assert_eq!(ui.get_notify_muted().row_count(), 0);
+}
+
+#[test]
+fn a_failed_notification_load_keeps_the_values_of_its_session() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+
+    // A refresh of the same account fails: the last good map stays.
+    let mut state = sound_edit_state(&one_shot_server(500));
+    // No "muted at" record of this device: the test writes no settings.
+    state.prefs.mute_since.clear();
+    runtime.block_on(handle_load_notification_prefs(&mut state, &ui));
+    assert_eq!(
+        state.prefs.notification_prefs.as_ref().unwrap()["notification_sound"],
+        "none"
+    );
+
+    // A first load fails: there is no map. A retry then gets one.
+    state.prefs.notification_prefs = None;
+    state.conn.client = Some(GrappaClient::new(one_shot_server(500)));
+    runtime.block_on(handle_load_notification_prefs(&mut state, &ui));
+    assert!(state.prefs.notification_prefs.is_none());
+    state.conn.client = Some(GrappaClient::new(one_shot_server_with_body(
+        200,
+        r#"{"notification_prefs":{"private_messages_only":["carol"]}}"#,
+    )));
+    runtime.block_on(handle_load_notification_prefs(&mut state, &ui));
+    assert_eq!(
+        state.prefs.notification_prefs.as_ref().unwrap()["private_messages_only"],
+        serde_json::json!(["carol"])
+    );
+}
+
 #[test]
 fn sound_edit_fails_when_the_prefs_cannot_be_loaded() {
     let ui = slint::Weak::<AppWindow>::default();
