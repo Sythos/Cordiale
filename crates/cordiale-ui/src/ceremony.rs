@@ -23,7 +23,7 @@
 //! The WebAuthn ceremony behind a platform-neutral seam: `available`,
 //! `get_assertion` and `make_credential` dispatch to the platform's
 //! backend (`webauthn.dll` on Windows, issue #160; USB security keys over
-//! CTAP2 on Linux and macOS with the `ctap-hid` cargo feature, issue #161);
+//! CTAP2 on Linux with the `ctap-hid` cargo feature, issue #161);
 //! elsewhere they answer `Unsupported`.
 //!
 //! `ctap-hid` is optional and the release packages don't enable it, so only
@@ -154,15 +154,12 @@ pub fn available() -> bool {
     crate::webauthn_windows::available()
 }
 
-#[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ctap-hid", target_os = "linux"))]
 pub fn available() -> bool {
     true
 }
 
-#[cfg(not(any(
-    windows,
-    all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos"))
-)))]
+#[cfg(not(any(windows, all(feature = "ctap-hid", target_os = "linux"))))]
 pub fn available() -> bool {
     false
 }
@@ -177,7 +174,7 @@ pub fn get_assertion(
     crate::webauthn_windows::get_assertion(request, parent)
 }
 
-#[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ctap-hid", target_os = "linux"))]
 pub fn get_assertion(
     request: &AssertionRequest,
     _parent: Option<ParentWindow>,
@@ -185,10 +182,7 @@ pub fn get_assertion(
     crate::ceremony_ctap::get_assertion(request)
 }
 
-#[cfg(not(any(
-    windows,
-    all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos"))
-)))]
+#[cfg(not(any(windows, all(feature = "ctap-hid", target_os = "linux"))))]
 pub fn get_assertion(
     _request: &AssertionRequest,
     _parent: Option<ParentWindow>,
@@ -206,7 +200,7 @@ pub fn make_credential(
     crate::webauthn_windows::make_credential(request, parent)
 }
 
-#[cfg(all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "ctap-hid", target_os = "linux"))]
 pub fn make_credential(
     request: &CredentialRequest,
     _parent: Option<ParentWindow>,
@@ -214,10 +208,7 @@ pub fn make_credential(
     crate::ceremony_ctap::make_credential(request)
 }
 
-#[cfg(not(any(
-    windows,
-    all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos"))
-)))]
+#[cfg(not(any(windows, all(feature = "ctap-hid", target_os = "linux"))))]
 pub fn make_credential(
     _request: &CredentialRequest,
     _parent: Option<ParentWindow>,
@@ -681,10 +672,7 @@ mod tests {
         assert_eq!(body.transports, vec!["internal".to_string()]);
     }
 
-    #[cfg(not(any(
-        windows,
-        all(feature = "ctap-hid", any(target_os = "linux", target_os = "macos"))
-    )))]
+    #[cfg(not(any(windows, all(feature = "ctap-hid", target_os = "linux"))))]
     #[test]
     fn without_a_backend_every_ceremony_is_unsupported() {
         assert!(!available());

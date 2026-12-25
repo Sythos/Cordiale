@@ -249,6 +249,12 @@ pub(crate) fn register_connect_callbacks(
             return;
         };
         if let Some(ui) = weak_for_connect.upgrade() {
+            if !password.is_empty() && !password_belongs_to(&ui, &server_url, &identifier) {
+                clear_password_field(&ui);
+                ui.set_status_kind("reauthentication-required".into());
+                ui.set_status_message("".into());
+                return;
+            }
             save_passkey_origin_field(&ui, &server_url);
             ui.set_server_url(server_url.clone().into());
             ui.set_connecting(true);
@@ -1231,9 +1237,8 @@ pub(crate) fn register_attach_callbacks(
         let Some(ui) = weak_for_attach.upgrade() else {
             return;
         };
-        // The native file picker and the confirmation are modal and must run
-        // on the UI thread (a requirement on macOS); the upload itself
-        // happens in the worker.
+        // The native file picker and the confirmation are modal and run on
+        // the UI thread; the upload itself happens in the worker.
         let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
@@ -1256,7 +1261,7 @@ pub(crate) fn register_attach_callbacks(
     });
 
     // Files dropped on the window go through the paperclip's flow, like
-    // Cicchetto's drop zone. Winit reports them (Windows, macOS, X11);
+    // Cicchetto's drop zone. Winit reports them (Windows, X11);
     // the confirmation runs once the event has been handled.
     {
         use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
@@ -1286,7 +1291,7 @@ pub(crate) fn register_composer_callbacks(
     input_history: &Rc<RefCell<input_history::InputHistory>>,
     command_usage: &Rc<RefCell<command_usage::CommandUsage>>,
 ) {
-    // Ctrl+V (Cmd+V) in the compose box: an image on the clipboard is
+    // Ctrl+V in the compose box: an image on the clipboard is
     // uploaded like a picked file, and a multi-line text can go up as a .txt
     // instead of being flattened into one message. Plain text pastes as
     // usual.

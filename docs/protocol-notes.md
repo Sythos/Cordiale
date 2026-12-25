@@ -117,7 +117,7 @@ Molti endpoint sono citati per nome/scopo senza schema JSON integrale.
     senza, spiega che serve un token per-client o Cicchetto. Con passkey e
     `totp_available: false` il `challenge_token` accetta solo recovery code,
     e il passo codice lo dice (issue #147). Su Windows `passkey_options`
-    apre la ceremonia (issue #160), e così su Linux e macOS nei build con
+    apre la ceremonia (issue #160), e così su Linux nei build con
     la feature opzionale `ctap-hid` (chiavette USB, issue #161; non
     abilitata nei pacchetti di rilascio); la risposta va a
     `POST /auth/passkeys/second-factor`, anche senza `challenge_token`;
@@ -297,7 +297,7 @@ richiedono un autenticatore:
   passwordless, quindi la schermata di connessione offre sempre l'entrata.
 - Registrazione, cambio modo, attivazione passwordless e le porte di login
   passkey richiedono una ceremonia WebAuthn: su Windows Cordiale le fa via
-  `webauthn.dll` (issue #160), su Linux e macOS con una chiavetta USB nei
+  `webauthn.dll` (issue #160), su Linux con una chiavetta USB nei
   build con la feature opzionale `ctap-hid` (issue #161). Nei pacchetti di
   rilascio la cerimonia c'è solo su Windows. Nessuna piattaforma è verificata
   con un autenticatore reale. Senza cerimonia queste operazioni restano in
@@ -318,7 +318,7 @@ Sicurezza resta in Cicchetto:
   `clientDataJSON` con la sua origine esatta (`GRAPPA_PASSKEY_ORIGIN` o
   l'URL pubblico) e l'hash dell'RP ID. Un client nativo può presentare
   quella stessa origine solo tramite un'API che gli lasci costruire il
-  `clientDataJSON` (su Windows `webauthn.dll`; su Linux e macOS parlando
+  `clientDataJSON` (su Windows `webauthn.dll`; su Linux parlando
   CTAP2 direttamente con una chiavetta, con la feature opzionale
   `ctap-hid`), ma le opzioni non la includono e
   va ricostruita.
@@ -824,11 +824,9 @@ canale già joined sia per uno solo in autojoin.
 |-|-|-|-|
 | Linux | `~/.config/cordiale` | `~/.local/share/cordiale` | `~/.local/state/cordiale` |
 | Windows | `%APPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` |
-| macOS | `~/Library/Application Support/Cordiale` | `~/Library/Application Support/Cordiale` | `~/Library/Logs/Cordiale` |
 
 Le credenziali stanno nella cartella dati *locale* perché non devono mai
-roamare su un dominio Windows; su macOS non esiste una cartella di stato, il
-log va in `~/Library/Logs`. Nei report (pagina Debug) la home è scritta `~`,
+roamare su un dominio Windows. Nei report (pagina Debug) la home è scritta `~`,
 come `%APPDATA%` e `%LOCALAPPDATA%` su Windows, così il nome utente non compare
 mai.
 
@@ -1277,7 +1275,7 @@ letto in una spec:
    sono lette dal sorgente server e da Cicchetto. Il perimetro è andato oltre
    la Fase 1: TOTP con recovery code (issue #118), upload e admin sono
    implementati (§1, §4ter). Delle passkey ci sono elenco, eliminazione e la
-   ceremonia WebAuthn (Windows; Linux e macOS con la feature opzionale
+   ceremonia WebAuthn (Windows; Linux con la feature opzionale
    `ctap-hid`, non abilitata nei pacchetti di rilascio), non verificata con un
    autenticatore reale: vedi [`passkey-spike.md`](./passkey-spike.md).
 

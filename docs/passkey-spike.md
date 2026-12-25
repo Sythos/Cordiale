@@ -1,5 +1,11 @@
 # Spike passkey (WebAuthn) — issue #147
 
+**Il supporto per macOS è terminato il 25 dicembre 2026.** I runner macOS
+disponibili con il piano GitHub Free attuale sono difficili da mantenere. I
+futuri pacchetti di rilascio e i job CI non supportano macOS. Le release già
+pubblicate e i loro file per macOS restano invariati. Le parti di questo studio
+su macOS sono state rimosse.
+
 Obiettivo: capire se e come Cordiale, client nativo e non browser, può
 produrre ceremonie WebAuthn che Grappa accetta, e cosa si può implementare
 subito senza un autenticatore fisico per provarlo.
@@ -25,19 +31,16 @@ autenticatore reale, quindi il comportamento su hardware è **non verificato**.
 |---|---|---|---|---|
 | Windows | `webauthn.dll` | nessuna | cerimonia inclusa | non verificato |
 | Linux | chiavetta USB (CTAP2 su HID) con PIN | `ctap-hid`, opzionale | `ctap-hid` non abilitata: nessuna cerimonia | non verificato |
-| macOS | chiavetta USB (CTAP2 su HID) con PIN | `ctap-hid`, opzionale | `ctap-hid` non abilitata: nessuna cerimonia | non verificato |
 
 La CI (`ci.yml`) compila e prova il codice senza autenticatori: il codice
-Windows nel job `verify`, la feature `ctap-hid` nel job `ctap-hid` (Linux e
-macOS). Un job verde non è una prova su hardware.
+Windows nel job `verify`, la feature `ctap-hid` nel job `ctap-hid` (Linux).
+Un job verde non è una prova su hardware.
 
 ## Verdetti in breve
 
 | Piattaforma | Meccanismo | Verdetto |
 |---|---|---|
 | Windows 10 1903+ / 11 | API client di `webauthn.dll` (`WebAuthNAuthenticatorGetAssertion` / `MakeCredential`) | **Implementata (issue #160), non provata**: strutture del crate `windows` 0.62, DLL caricata a runtime, il chiamante fornisce il `clientDataJSON` (vedi "Windows: com'è implementata") |
-| macOS, passkey di piattaforma/iCloud | AuthenticationServices | **Non fattibile**: richiede app firmata con Team ID Apple, entitlement `webcredentials:` e un file `apple-app-site-association` su **ogni** server Grappa |
-| macOS, chiavette USB | CTAP2 su HID diretto | **Implementata dietro la feature cargo `ctap-hid` (issue #161), non provata**: solo chiavi fisiche con PIN; il CI compila e prova la feature su macOS (vedi "Linux e macOS: chiavette USB") |
 | Linux | CTAP2 su hidraw (nessuna API di sistema) | **Implementata dietro la feature cargo `ctap-hid` (issue #161), non provata**: solo chiavi fisiche USB con PIN; passkey sincronizzate e telefono (hybrid) irraggiungibili |
 | Tutte | Gestione senza autenticatore (elenco, eliminazione) e contratto tipizzato | **Fatto** |
 
@@ -191,28 +194,6 @@ controller].** Tutti i binari in base64url senza padding:
   Edge/Chrome.
 - Rischio residuo: l'origine va indovinata (§a).
 
-### macOS — AuthenticationServices non fattibile, chiavette USB con riserva
-
-- **[verificato]** `ASAuthorizationPlatformPublicKeyCredentialProvider` e
-  `ASAuthorizationSecurityKeyPublicKeyCredentialProvider` richiedono
-  l'entitlement `com.apple.developer.associated-domains` con
-  `webcredentials:<dominio>`, un'app firmata con un Team ID (con firma ad-hoc
-  gli entitlement non vengono applicati) e un file
-  `apple-app-site-association` sul dominio che elenca `TEAMID.bundle-id`.
-  Cordiale è distribuita non firmata, e ogni Grappa è self-hosted: servirebbe
-  che ogni operatore pubblichi quel file per un ID app di cui il progetto non
-  dispone. L'entitlement per i browser
-  (`com.apple.developer.web-browser.public-key-credential`) è concesso da
-  Apple solo ai browser. **Non fattibile**, e con questo restano fuori le
-  passkey iCloud.
-- **[dedotto]** Un'app non sandboxed può aprire le chiavi FIDO via IOKit HID
-  senza entitlement (così facevano Chrome e Firefox prima dell'API di
-  sistema; `ctap-hid-fido2` dichiara "nothing in particular" per macOS).
-  Stesse condizioni di Linux: solo chiavi fisiche, PIN obbligatorio (UV
-  richiesto), attestazione da ricodificare. Il job `ctap-hid` del CI compila
-  e prova la feature anche su macOS, senza autenticatore.
-  **Fattibile con riserva.**
-
 ### Linux — fattibile con riserva, solo chiavi fisiche
 
 - **[verificato]** Non esiste un'API di piattaforma per WebAuthn: l'unica
@@ -330,7 +311,7 @@ fa il CI su `windows-latest`) e **mai provata con un autenticatore reale**:
   messaggio (Windows non li distingue in modo affidabile); il codice
   `HRESULT` va nel log. Un `401 invalid_two_factor` resta opaco (§a).
 
-## Linux e macOS: chiavette USB (issue #161)
+## Linux: chiavette USB (issue #161)
 
 Scritta senza compilatore locale e **mai provata con una chiave reale**;
 il job `verify` del CI non la compila: lo fa il job `ctap-hid` (vedi sotto).
@@ -340,16 +321,15 @@ il job `verify` del CI non la compila: lo fa il job `ctap-hid` (vedi sotto).
   list e resident key; riceve i byte del `clientDataJSON` della cucitura e
   ne firma lo SHA-256; restituisce `auth_data` grezzo, firma, id della
   credenziale e `user.id`. Crea chiavi ES256 (-7), che Grappa accetta.
-- **Feature spenta di default.** Dipendenza **opzionale**, solo per Linux e
-  macOS, dietro la feature cargo `ctap-hid`: il build normale, il job `verify`
+- **Feature spenta di default.** Dipendenza **opzionale**, solo per Linux,
+  dietro la feature cargo `ctap-hid`: il build normale, il job `verify`
   del CI e i pacchetti di rilascio non cambiano; il job `ctap-hid` del CI
-  (Linux con `libudev-dev`, macOS) esegue clippy e i test con la feature. Nel `Cargo.lock` entrano 22
+  (Linux con `libudev-dev`) esegue clippy e i test con la feature. Nel `Cargo.lock` entrano 22
   pacchetti nuovi senza che cambi la versione di quelli esistenti; l'advisory DB di
   RustSec non ha avvisi aperti per quelle versioni (`anyhow` 1.0.104 e
   `time` 0.3.55 sono già oltre le correzioni). Per compilarla serve il C di
   `hidapi`: su Linux gli header di libudev (`libudev-dev`, via
-  `pkg-config`) e a runtime `libudev.so.1`; su macOS i framework IOKit e
-  CoreFoundation. Si attiva con
+  `pkg-config`) e a runtime `libudev.so.1`. Si attiva con
   `cargo build --release --package cordiale-ui --features ctap-hid`.
 - **Aggancio.** Il backend (`ceremony_ctap.rs`) si innesta in
   `ceremony.rs` come terzo ramo del `cfg`: `available()` diventa vero e i
@@ -384,11 +364,11 @@ il job `verify` del CI non la compila: lo fa il job `ctap-hid` (vedi sotto).
    registrazione, cambio modo, attivazione passwordless; vedi "Windows: com'è
    implementata") contro un'istanza Grappa di prova con
    `GRAPPA_PASSKEY_ORIGIN` noto, con Windows Hello e con una chiavetta USB.
-2. **Chiavette USB su Linux/macOS** (#161): fatte dietro la feature
-   `ctap-hid` (vedi "Linux e macOS: chiavette USB"); resta la prova con
+2. **Chiavette USB su Linux** (#161): fatte dietro la feature
+   `ctap-hid` (vedi "Linux: chiavette USB"); resta la prova con
    una chiave reale con PIN contro un Grappa con origine nota, prima di
    accenderla nei pacchetti (il job CI `ctap-hid` compila e prova già la
-   feature su Linux con `libudev-dev` e su macOS).
+   feature su Linux con `libudev-dev`).
 3. **Origine**: regola di ricostruzione e override per server fatti (§a);
    resta da chiedere a Grappa di esporla, così l'override non servirebbe.
 4. Rinomina: servirebbe un endpoint lato Grappa.
