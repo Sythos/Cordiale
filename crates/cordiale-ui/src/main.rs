@@ -2581,14 +2581,7 @@ async fn run_worker(
                         tick_pairing(&mut state, &ui).await;
                     }
                     Some(WorkerCommand::RadioTrack { generation, track }) => {
-                        if let Some(tuned) = radio_state
-                            .tuned
-                            .as_mut()
-                            .filter(|_| radio_state.generation == generation)
-                        {
-                            if let Some(track) = track {
-                                tuned.track = Some((track, std::time::Instant::now()));
-                            }
+                        if radio_state.apply_track(generation, track) {
                             push_radio_now(&ui, &radio_state);
                         }
                     }
@@ -6811,9 +6804,19 @@ struct TunedRadio {
     upload: bool,
 }
 
+impl TunedRadio {
+    /// The playback is over: it failed, or the stream or file ended.
+    fn is_over(&self) -> bool {
+        matches!(self.status, "failed" | "ended" | "finished")
+    }
+}
+
 #[derive(Default)]
 struct RadioState {
+    /// Names the tune that player events belong to.
     generation: u64,
+    /// Names the feed poll that track replies belong to.
+    feed_generation: u64,
     tuned: Option<TunedRadio>,
     poll: Option<tokio::task::JoinHandle<()>>,
 }
@@ -6822,9 +6825,79 @@ impl RadioState {
     fn stop(&mut self) {
         self.generation += 1;
         self.tuned = None;
+        self.end_feed();
+    }
+
+    /// Stops the feed poll. A reply that is already on its way is dropped.
+    fn end_feed(&mut self) {
+        self.feed_generation += 1;
         if let Some(poll) = self.poll.take() {
             poll.abort();
         }
+    }
+
+    /// Applies a player event to the station on air. `false` when nothing
+    /// changes: an old tune, or a station whose playback is over.
+    fn apply_event(&mut self, generation: u64, event: player::PlayerEvent) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        let Some(tuned) = self.tuned.as_mut() else {
+            return false;
+        };
+        // The first failure reason stays. A very short stream can end
+        // before the decoder reports that it can't read it.
+        let late_failure = matches!(tuned.status, "ended" | "finished")
+            && matches!(event, player::PlayerEvent::Failed(_));
+        if tuned.is_over() && !late_failure {
+            return false;
+        }
+        match event {
+            player::PlayerEvent::Playing => tuned.status = "playing",
+            player::PlayerEvent::Title(title) => tuned.stream_title = Some(title),
+            player::PlayerEvent::Failed(error) => mark_radio_failed(tuned, error),
+            player::PlayerEvent::Ended => {
+                tuned.status = if tuned.upload { "finished" } else { "ended" };
+            }
+            player::PlayerEvent::OutputNotMoved(_) => return false,
+        }
+        if tuned.is_over() {
+            tuned.track = None;
+            tuned.stream_title = None;
+            self.end_feed();
+        }
+        true
+    }
+
+    /// Applies a feed reply. `false` for a reply of a stopped poll.
+    fn apply_track(
+        &mut self,
+        feed_generation: u64,
+        track: Option<cordiale_core::radio::Track>,
+    ) -> bool {
+        if self.feed_generation != feed_generation {
+            return false;
+        }
+        let Some(tuned) = self.tuned.as_mut() else {
+            return false;
+        };
+        if let Some(track) = track {
+            tuned.track = Some((track, std::time::Instant::now()));
+        }
+        true
+    }
+
+    /// What `/np` reads: nothing for an audio link or a playback that is over.
+    fn now_playing(&self) -> Option<RadioNowPlaying> {
+        self.tuned
+            .as_ref()
+            .filter(|tuned| !tuned.upload && !tuned.is_over())
+            .map(|tuned| RadioNowPlaying {
+                station: Some(tuned.title.clone()),
+                has_feed: tuned.source.is_some(),
+                track: tuned.track.clone(),
+                stream_title: tuned.stream_title.clone(),
+            })
     }
 }
 
@@ -6860,6 +6933,7 @@ fn tune_radio(
     radio.play(&station.url, false, station.hint, generation);
     if let Some(source) = station.source {
         let tx = worker_self.clone();
+        let generation = radio_state.feed_generation;
         radio_state.poll = Some(tokio::spawn(async move {
             loop {
                 let track = cordiale_core::radio::fetch_now_playing(source).await;
@@ -6895,30 +6969,25 @@ fn handle_radio_event(
     generation: u64,
     event: player::PlayerEvent,
 ) {
-    if radio_state.generation != generation {
+    if radio_state.generation != generation || radio_state.tuned.is_none() {
         return;
     }
-    let Some(tuned) = radio_state.tuned.as_mut() else {
-        return;
-    };
-    match event {
-        player::PlayerEvent::Playing => tuned.status = "playing",
-        player::PlayerEvent::Title(title) => tuned.stream_title = Some(title),
+    match &event {
         player::PlayerEvent::Failed(error) => {
             persistence::log_line(&format!("radio stream failed: {error}"));
-            mark_radio_failed(tuned, error);
         }
-        player::PlayerEvent::Ended => {
-            tuned.status = if tuned.upload { "finished" } else { "ended" };
-        }
+        // About the output, not the station: it counts after the end too.
         player::PlayerEvent::OutputNotMoved(error) => {
             persistence::log_line(&format!("radio stays on the old audio output: {error}"));
             let _ = ui.upgrade_in_event_loop(|ui| {
                 ui.set_audio_output_status(audio_output::NOT_MOVED_KEY.into());
             });
         }
+        _ => {}
     }
-    push_radio_now(ui, radio_state);
+    if radio_state.apply_event(generation, event) {
+        push_radio_now(ui, radio_state);
+    }
 }
 
 /// Keeps the reason a stream or playlist failed, for the player bar. The
@@ -6930,16 +6999,7 @@ fn mark_radio_failed(tuned: &mut TunedRadio, error: String) {
 
 /// Mirrors the station on air into the player bar and `/np`.
 fn push_radio_now(ui: &slint::Weak<AppWindow>, radio_state: &RadioState) {
-    let now = radio_state
-        .tuned
-        .as_ref()
-        .filter(|tuned| !tuned.upload)
-        .map(|tuned| RadioNowPlaying {
-            station: Some(tuned.title.clone()),
-            has_feed: tuned.source.is_some(),
-            track: tuned.track.clone(),
-            stream_title: tuned.stream_title.clone(),
-        });
+    let now = radio_state.now_playing();
     let upload = radio_state.tuned.as_ref().is_some_and(|tuned| tuned.upload);
     let label = now
         .as_ref()
