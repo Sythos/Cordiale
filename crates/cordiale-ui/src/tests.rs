@@ -8929,7 +8929,7 @@ fn plain_query_e2e_actions_are_available_in_the_right_pane() {
     }
 }
 
-fn set_headless_software_platform() {
+pub(crate) fn set_headless_software_platform() {
     std::thread_local! {
         static SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
