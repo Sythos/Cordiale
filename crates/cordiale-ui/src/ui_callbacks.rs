@@ -14,8 +14,8 @@ pub(crate) fn flatten_compose_lines(text: &str) -> String {
 }
 
 /// Stops the player and drops the data of the item in the viewer: the file
-/// bytes, the picture, the text, the link and the names. A save holds the
-/// media slot until it ends, so this never cuts a save short.
+/// bytes, the picture, the text, the link and the names. A save keeps its own
+/// reference to the bytes, so this never cuts a save short.
 pub(crate) fn release_media_viewer(ui: &AppWindow) {
     media_player::end();
     media_save::forget();
@@ -1127,12 +1127,27 @@ pub(crate) fn register_link_callbacks(
     let weak_for_media_download = ui.as_weak();
     ui.on_media_download(move || {
         if let Some(ui) = weak_for_media_download.upgrade() {
-            let outcome = media_save::download(ui.get_media_title().as_str());
-            if outcome == media_save::Outcome::Done {
-                ui.set_media_downloaded(true);
-            }
-            if let Some(key) = media_save::status_key(&outcome, true) {
-                ui.set_status_kind(key.into());
+            let weak = ui.as_weak();
+            let started = media_save::start_download(
+                ui.get_media_title().as_str(),
+                persistence::downloads_dir,
+                media_save::save_file,
+                move |saved| {
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        let Some(outcome) = media_save::finish(saved, ui.get_media_open()) else {
+                            return;
+                        };
+                        if outcome == media_save::Outcome::Done {
+                            ui.set_media_downloaded(true);
+                        }
+                        if let Some(key) = media_save::status_key(&outcome, true) {
+                            ui.set_status_kind(key.into());
+                        }
+                    });
+                },
+            );
+            if !started {
+                ui.set_status_kind("media-save-failed".into());
             }
         }
     });

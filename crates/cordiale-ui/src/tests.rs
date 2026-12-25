@@ -18498,10 +18498,10 @@ fn media_save_writes_the_open_image_and_reports_outcomes() {
     assert!(dir.join("audio.mp3").is_file());
 
     // A failed write reports a failure and the saved folder resets on a new item.
-    let missing = dir.join("no-such-folder");
+    let not_a_folder = dir.join("photo.png");
     media_save::remember("png", vec![1]);
     assert_eq!(
-        media_save::save_to_dir(&missing, "media.png"),
+        media_save::save_to_dir(&not_a_folder, "media.png"),
         media_save::Outcome::Failed
     );
     assert!(media_save::saved_dir().is_none());
@@ -18676,6 +18676,70 @@ fn media_open_download_folder_uses_the_saved_folder_only() {
         media_save::open_download_folder(|_| true),
         media_save::Outcome::Failed
     );
+}
+
+#[test]
+fn media_download_drops_a_late_result_and_does_not_block() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _guard = MEDIA_SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let folder = tempfile::tempdir().expect("test folder");
+    let dir = folder.path().join("Downloads");
+
+    // First the viewer gets another item, then the viewer closes.
+    for viewer_open in [true, false] {
+        media_save::remember("png", vec![1, 2, 3]);
+        let (release, gate) = mpsc::channel::<()>();
+        let (done, result) = mpsc::channel();
+        let target = dir.clone();
+        let caller = std::thread::current().id();
+        let started = media_save::start_download(
+            "photo.png",
+            move || Some(target),
+            move |dir, name, bytes| {
+                assert_ne!(std::thread::current().id(), caller);
+                gate.recv_timeout(Duration::from_secs(10))
+                    .map_err(std::io::Error::other)?;
+                media_save::save_file(dir, name, bytes)
+            },
+            move |saved| done.send(saved).expect("test waits for the result"),
+        );
+        assert!(started);
+
+        // The writer still waits, and the media lock is free.
+        assert!(result.try_recv().is_err());
+        if viewer_open {
+            media_save::remember("png", vec![4]);
+        }
+        release.send(()).expect("writer waits");
+        let saved = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("save result");
+        assert_eq!(media_save::finish(saved, viewer_open), None);
+        assert!(media_save::saved_dir().is_none());
+    }
+    assert_eq!(
+        std::fs::read(dir.join("photo.png")).expect("saved file"),
+        vec![1, 2, 3]
+    );
+
+    // A host without a Downloads folder, then no open item.
+    let job = media_save::prepare("photo.png").expect("open item");
+    let saved = job.save(|| None, media_save::save_file);
+    assert_eq!(
+        media_save::finish(saved, true),
+        Some(media_save::Outcome::NoFolder)
+    );
+    media_save::forget();
+    assert!(!media_save::start_download(
+        "photo.png",
+        || None,
+        media_save::save_file,
+        |_| {},
+    ));
 }
 
 #[test]

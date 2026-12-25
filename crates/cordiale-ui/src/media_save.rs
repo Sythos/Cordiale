@@ -7,10 +7,13 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The media file that the viewer shows now.
 struct OpenImage {
+    /// A number that no other item gets, to recognise a late save result.
+    item: u64,
     extension: String,
     bytes: Arc<[u8]>,
     /// The folder of the last successful download of this item.
@@ -18,6 +21,8 @@ struct OpenImage {
 }
 
 static OPEN_IMAGE: Mutex<Option<OpenImage>> = Mutex::new(None);
+
+static NEXT_ITEM: AtomicU64 = AtomicU64::new(0);
 
 /// How a Download, Share or folder request ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +40,7 @@ pub fn remember(extension: &str, bytes: impl Into<Arc<[u8]>>) {
     let bytes = bytes.into();
     if let Ok(mut open) = OPEN_IMAGE.lock() {
         *open = Some(OpenImage {
+            item: NEXT_ITEM.fetch_add(1, Ordering::Relaxed),
             extension,
             bytes,
             saved_dir: None,
@@ -180,45 +186,122 @@ fn write_unique(
     ))
 }
 
-/// Saves the open media file in `dir` and remembers the folder.
+/// An owned copy of the open item, so a save needs no lock. The bytes are
+/// shared, not copied.
+pub struct Job {
+    item: u64,
+    name: String,
+    bytes: Arc<[u8]>,
+}
+
+/// The result of a save, for [`finish`].
+pub struct Saved {
+    item: u64,
+    /// The folder that got the file, or why there is no file.
+    folder: Result<PathBuf, Outcome>,
+}
+
+/// Copies the open item. Holds the lock only for the copy.
+pub fn prepare(title: &str) -> Option<Job> {
+    let open = OPEN_IMAGE.lock().ok()?;
+    let item = open.as_ref()?;
+    let mut name = file_name(title, &item.extension);
+    if name == format!("image.{}", item.extension) {
+        name = format!("{}.{}", fallback_stem(&item.extension), item.extension);
+    }
+    Some(Job {
+        item: item.item,
+        name,
+        bytes: Arc::clone(&item.bytes),
+    })
+}
+
+impl Job {
+    /// Finds the folder with `locate` and writes the file with `write`. Both
+    /// can be slow, so the UI thread must not call this.
+    pub fn save(
+        self,
+        locate: impl FnOnce() -> Option<PathBuf>,
+        write: impl FnOnce(&Path, &str, &[u8]) -> std::io::Result<()>,
+    ) -> Saved {
+        let folder = match locate() {
+            None => Err(Outcome::NoFolder),
+            Some(dir) => match write(&dir, &self.name, &self.bytes) {
+                Ok(()) => Ok(dir),
+                Err(err) => {
+                    cordiale_core::persistence::log_line(&format!("media not saved: {err}"));
+                    Err(Outcome::Failed)
+                }
+            },
+        };
+        Saved {
+            item: self.item,
+            folder,
+        }
+    }
+}
+
+/// Creates `dir` when it is missing and writes a new file in it.
+pub fn save_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    save_file_with(dir, name, bytes, |file, bytes| file.write_all(bytes))
+}
+
+/// [`save_file`] with a chosen way to write the content.
+fn save_file_with(dir: &Path, name: &str, bytes: &[u8], write: WriteBytes) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    write_unique(dir, name, bytes, write).map(drop)
+}
+
+/// Saves the open media file on a worker thread, which then calls `done`.
+/// Returns false, and never calls `done`, when no file is open.
+pub fn start_download(
+    title: &str,
+    locate: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    write: impl FnOnce(&Path, &str, &[u8]) -> std::io::Result<()> + Send + 'static,
+    done: impl FnOnce(Saved) + Send + 'static,
+) -> bool {
+    let Some(job) = prepare(title) else {
+        return false;
+    };
+    std::thread::spawn(move || done(job.save(locate, write)));
+    true
+}
+
+/// Records a save result. Returns the outcome to show, or `None` when the
+/// viewer is closed or its item changed after the save started.
+pub fn finish(saved: Saved, viewer_open: bool) -> Option<Outcome> {
+    let mut open = OPEN_IMAGE.lock().ok()?;
+    let item = open
+        .as_mut()
+        .filter(|item| viewer_open && item.item == saved.item)?;
+    match saved.folder {
+        Ok(dir) => {
+            item.saved_dir = Some(dir);
+            Some(Outcome::Done)
+        }
+        Err(outcome) => Some(outcome),
+    }
+}
+
+/// Runs all the save steps on the calling thread, with `dir` as the folder.
+#[cfg(test)]
 pub fn save_to_dir(dir: &Path, title: &str) -> Outcome {
     save_to_dir_with(dir, title, |file, bytes| file.write_all(bytes))
 }
 
 /// [`save_to_dir`] with a chosen way to write the content.
+#[cfg(test)]
 pub fn save_to_dir_with(dir: &Path, title: &str, write: WriteBytes) -> Outcome {
-    let Ok(mut open) = OPEN_IMAGE.lock() else {
-        return Outcome::Failed;
-    };
-    let Some(item) = open.as_mut() else {
-        return Outcome::Failed;
-    };
-    let mut name = file_name(title, &item.extension);
-    if name == format!("image.{}", item.extension) {
-        name = format!("{}.{}", fallback_stem(&item.extension), item.extension);
-    }
-    match write_unique(dir, &name, &item.bytes, write) {
-        Ok(_) => {
-            item.saved_dir = Some(dir.to_path_buf());
-            Outcome::Done
-        }
-        Err(err) => {
-            cordiale_core::persistence::log_line(&format!("media not saved: {err}"));
-            Outcome::Failed
-        }
-    }
-}
-
-/// Saves the open media file in the host's Downloads folder, without a dialog.
-pub fn download(title: &str) -> Outcome {
-    let Some(dir) = cordiale_core::persistence::downloads_dir() else {
-        return Outcome::NoFolder;
-    };
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        cordiale_core::persistence::log_line(&format!("downloads folder not created: {err}"));
-        return Outcome::Failed;
-    }
-    save_to_dir(&dir, title)
+    let dir = dir.to_path_buf();
+    prepare(title)
+        .and_then(|job| {
+            let saved = job.save(
+                move || Some(dir),
+                |dir, name, bytes| save_file_with(dir, name, bytes, write),
+            );
+            finish(saved, true)
+        })
+        .unwrap_or(Outcome::Failed)
 }
 
 /// The folder of the last successful download of the open item.
