@@ -22989,6 +22989,123 @@ fn a_revoked_session_empties_the_admin_view() {
     end_admin_session(|ui| show_revoked_session(ui, "reauthentication-required"));
 }
 
+/// Opens the Services console of `session` with a reply and an unsent command.
+fn fill_service_console(ui: &AppWindow, session: &str) {
+    reset_identity_view(ui, session);
+    ui.set_screen("connected".into());
+    ui.set_service_console_service("NickServ".into());
+    ui.set_service_console_output("private reply".into());
+    ui.set_service_console_command("unsent command".into());
+    ui.set_service_console_send_failed(true);
+    ui.set_service_console_open(true);
+}
+
+fn assert_service_console_is_reset(ui: &AppWindow) {
+    assert!(!ui.get_service_console_open());
+    assert_eq!(ui.get_service_console_service(), "");
+    assert_eq!(ui.get_service_console_output(), "");
+    assert_eq!(ui.get_service_console_command(), "");
+    assert!(!ui.get_service_console_send_failed());
+}
+
+/// A reply that was queued in `session` and arrives now.
+fn deliver_late_service_reply(ui: &AppWindow, session: &str) {
+    apply_service_console_reply(ui, session, |ui| {
+        ui.set_service_console_output("late reply".into());
+        ui.set_service_console_send_failed(true);
+    });
+}
+
+/// Runs `end` on a window with an open Services console, after the callbacks
+/// of the sign-out are in place.
+fn end_service_console_session(end: impl FnOnce(&AppWindow)) {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    fill_service_console(&ui, "first");
+
+    end(&ui);
+
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::Disconnect)
+    ));
+    assert_eq!(ui.get_screen(), "connect");
+    assert_service_console_is_reset(&ui);
+    deliver_late_service_reply(&ui, "first");
+    assert_service_console_is_reset(&ui);
+}
+
+#[test]
+fn signing_out_closes_the_services_console() {
+    end_service_console_session(|ui| ui.invoke_disconnect_requested());
+}
+
+#[test]
+fn a_revoked_session_closes_the_services_console() {
+    end_service_console_session(|ui| show_revoked_session(ui, "reauthentication-required"));
+}
+
+#[test]
+fn a_revoked_session_drops_the_worker_services_console() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let mut state = WorkerState::new();
+    state.service_console = Some(ServiceConsoleState {
+        network: "libera".into(),
+        service: "NickServ".into(),
+        since_id: None,
+        seen_ids: std::collections::HashSet::new(),
+        lines: Vec::new(),
+    });
+
+    end_revoked_session(&mut state, &ui.as_weak(), false);
+
+    assert!(state.service_console.is_none());
+}
+
+#[test]
+fn a_late_services_reply_never_reaches_a_second_sign_in() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    fill_service_console(&ui, "first");
+    deliver_late_service_reply(&ui, "first");
+    assert_eq!(ui.get_service_console_output(), "late reply");
+
+    reset_service_console(&ui);
+    reset_identity_view(&ui, "second");
+    ui.set_service_console_open(true);
+    deliver_late_service_reply(&ui, "first");
+    assert_eq!(ui.get_service_console_output(), "");
+    assert!(!ui.get_service_console_send_failed());
+
+    // The console of the new session still receives its own replies.
+    deliver_late_service_reply(&ui, "second");
+    assert_eq!(ui.get_service_console_output(), "late reply");
+}
+
+#[test]
+fn the_services_console_shows_only_on_the_connected_screen() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(900., 600.));
+    for (screen, shown) in [("connect", false), ("connected", true)] {
+        ui.set_screen(screen.into());
+        ui.set_service_console_open(false);
+        let closed = ui.window().take_snapshot().unwrap();
+        ui.set_service_console_open(true);
+        let open = ui.window().take_snapshot().unwrap();
+        assert_eq!(closed.as_bytes() != open.as_bytes(), shown, "{screen}");
+    }
+}
+
 /// Answers the users request and refuses all the other Admin requests.
 fn admin_users_route(request: &str) -> (u16, &'static str) {
     if request.contains("/admin/users") {

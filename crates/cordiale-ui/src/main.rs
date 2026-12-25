@@ -10260,7 +10260,12 @@ fn capture_service_console_notice(
     let Some(output) = record_service_console_line(console, id, body) else {
         return;
     };
-    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_service_console_output(output.into()));
+    let session = current_identity_session(state);
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        apply_service_console_reply(&ui, &session, |ui| {
+            ui.set_service_console_output(output.into())
+        });
+    });
 }
 
 /// Adds one reply once and keeps the visible transcript bounded.
@@ -14727,6 +14732,8 @@ fn end_revoked_session(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, flo
         }
     }
     state.conn.token = None;
+    // A late notice of this session must not reach the console.
+    state.service_console = None;
     stop_read_cursor_sync(state);
     let status = if flood {
         "session-severed-flood"

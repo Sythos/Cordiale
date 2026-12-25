@@ -565,6 +565,30 @@ pub(crate) async fn run_slash_command(
     }
 }
 
+/// Closes the Services console and removes all its data from the window. Call
+/// it when a session ends. It does not add the unsent command to the history.
+pub(crate) fn reset_service_console(ui: &AppWindow) {
+    ui.set_service_console_open(false);
+    ui.set_service_console_service("".into());
+    ui.set_service_console_output("".into());
+    ui.set_service_console_command("".into());
+    ui.set_service_console_send_failed(false);
+}
+
+/// Applies a result to the Services console only if `session` is still the
+/// current one and the console is still open.
+pub(crate) fn apply_service_console_reply(
+    ui: &AppWindow,
+    session: &str,
+    apply: impl FnOnce(&AppWindow),
+) {
+    if identity_reply_applies(session, ui.get_admin_e2e_session().as_str())
+        && ui.get_service_console_open()
+    {
+        apply(ui);
+    }
+}
+
 /// Opens one centered Services console, records the current message high
 /// water mark, and asks the selected service for its help text.
 async fn open_service_console(
@@ -589,8 +613,13 @@ async fn open_service_console(
     });
     let service_for_ui = service.clone();
     let network_for_ui = network.to_string();
+    let session = current_identity_session(state);
     let _ = ui.upgrade_in_event_loop(move |ui| {
+        // The session can end before the window handles this request.
         let account = ui.get_admin_e2e_session().to_string();
+        if !identity_reply_applies(&session, &account) {
+            return;
+        }
         crate::SERVICE_HISTORY.with(|history| {
             history
                 .borrow_mut()
@@ -623,11 +652,21 @@ pub(crate) async fn send_service_console_command(
     }
     let network = console.network.clone();
     let service = console.service.clone();
+    let session = current_identity_session(state);
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
-        let _ = ui.upgrade_in_event_loop(|ui| ui.set_service_console_send_failed(true));
+        let _ = ui.upgrade_in_event_loop(move |ui| {
+            apply_service_console_reply(&ui, &session, |ui| {
+                ui.set_service_console_send_failed(true)
+            });
+        });
         return;
     };
-    let _ = ui.upgrade_in_event_loop(|ui| ui.set_service_console_send_failed(false));
+    let session_for_start = session.clone();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        apply_service_console_reply(&ui, &session_for_start, |ui| {
+            ui.set_service_console_send_failed(false)
+        });
+    });
     let command_for_history = command.clone();
     match post_message(
         &client,
@@ -647,23 +686,29 @@ pub(crate) async fn send_service_console_command(
                 .is_some_and(|console| console.network == network && console.service == service);
             let record = clear_after_success && same_console;
             let _ = ui.upgrade_in_event_loop(move |ui| {
-                if record && ui.get_service_console_open() {
-                    crate::SERVICE_HISTORY
-                        .with(|history| history.borrow_mut().record(&command_for_history));
-                }
-                let current_draft = ui.get_service_console_command().to_string();
-                if crate::should_clear_service_console_draft(
-                    &current_draft,
-                    &command_for_clear,
-                    clear_after_success,
-                ) {
-                    ui.set_service_console_command("".into());
-                }
-                ui.set_service_console_send_failed(false);
+                apply_service_console_reply(&ui, &session, |ui| {
+                    if record {
+                        crate::SERVICE_HISTORY
+                            .with(|history| history.borrow_mut().record(&command_for_history));
+                    }
+                    let current_draft = ui.get_service_console_command().to_string();
+                    if crate::should_clear_service_console_draft(
+                        &current_draft,
+                        &command_for_clear,
+                        clear_after_success,
+                    ) {
+                        ui.set_service_console_command("".into());
+                    }
+                    ui.set_service_console_send_failed(false);
+                });
             });
         }
         Err(_) => {
-            let _ = ui.upgrade_in_event_loop(|ui| ui.set_service_console_send_failed(true));
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                apply_service_console_reply(&ui, &session, |ui| {
+                    ui.set_service_console_send_failed(true)
+                });
+            });
         }
     }
 }

@@ -615,6 +615,10 @@ pub(crate) fn register_navigation_callbacks(
         let _ = tx_for_disconnect.send(WorkerCommand::Disconnect);
         // A preference response of the closing session must not apply.
         begin_prefs_session();
+        // Before the sign-in screen shows: the console lies over every screen.
+        if let Some(ui) = weak_for_disconnect.upgrade() {
+            reset_service_console(&ui);
+        }
         // A pasted file that waits for the confirmation is not sent after
         // logout: remove it.
         discard_pending_upload();
