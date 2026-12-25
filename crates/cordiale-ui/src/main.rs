@@ -9181,10 +9181,14 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                     .await
                 {
                     Ok(stored) => {
-                        failures = 0;
-                        if let Ok(mut sync) = sync.lock() {
-                            sync.sent_ok(&key, send.message_id, stored);
+                        let confirmed = sync
+                            .lock()
+                            .is_ok_and(|mut sync| sync.sent_ok(&key, send.message_id, stored));
+                        if confirmed {
+                            failures = 0;
+                            continue;
                         }
+                        persistence::log_line("read cursor write-back not confirmed");
                     }
                     Err(err) if read_cursor_sync::is_closed_query_error(&err) => {
                         // The query is gone: no retry, and only the matching
@@ -9193,19 +9197,20 @@ fn flush_read_cursor_sync(state: &mut WorkerState) {
                         if let Ok(mut sync) = sync.lock() {
                             sync.reject(&key, send.message_id);
                         }
+                        continue;
                     }
                     Err(err) => {
                         persistence::log_line(&format!("read cursor write-back failed: {err:?}"));
-                        failures += 1;
-                        if failures >= read_cursor_sync::MAX_SEND_ATTEMPTS {
-                            if let Ok(mut sync) = sync.lock() {
-                                sync.release(&key, ticket);
-                            }
-                            break;
-                        }
-                        tokio::time::sleep(read_cursor_sync::retry_delay(failures)).await;
                     }
                 }
+                let delay = sync
+                    .lock()
+                    .ok()
+                    .and_then(|mut sync| sync.send_failed(&key, ticket, &mut failures));
+                let Some(delay) = delay else {
+                    break;
+                };
+                tokio::time::sleep(delay).await;
             }
         });
     }
