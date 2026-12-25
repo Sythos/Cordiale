@@ -46,19 +46,50 @@ pub(crate) async fn run_directory_open(
     }
 }
 
-/// Body of the `WorkerCommand::UploadPrefsChanged` arm of `run_worker`.
-pub(crate) async fn run_upload_prefs_changed(
+/// Body of the `WorkerCommand::UploadPrefChanged` arm of `run_worker`.
+pub(crate) async fn run_upload_pref_changed(
     state: &mut WorkerState,
-    ttl: Option<i64>,
+    session: u64,
+    change: upload_prefs::UploadPrefChange,
+) {
+    // The value belongs to the session that showed it.
+    if !prefs_session_matches(session) {
+        return;
+    }
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
+        return;
+    };
+    let saved = match change {
+        upload_prefs::UploadPrefChange::Ttl(ttl) => client.set_upload_ttl(token, ttl).await,
+        upload_prefs::UploadPrefChange::Confirm(confirm) => {
+            client.set_upload_confirm(token, confirm).await
+        }
+    };
+    if let Err(err) = saved {
+        persistence::log_line(&format!("upload preference save failed: {err:?}"));
+    }
+}
+
+/// Body of the `WorkerCommand::ReloadUploadPrefs` arm of `run_worker`.
+pub(crate) fn run_reload_upload_prefs(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+    ttl: bool,
     confirm: bool,
 ) {
+    if !prefs_session_matches(session) {
+        return;
+    }
     if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
-        if let Err(err) = client.set_upload_ttl(token, ttl).await {
-            persistence::log_line(&format!("upload ttl save failed: {err:?}"));
-        }
-        if let Err(err) = client.set_upload_confirm(token, confirm).await {
-            persistence::log_line(&format!("upload confirm save failed: {err:?}"));
-        }
+        tokio::spawn(upload_prefs::load(
+            client.clone(),
+            token.clone(),
+            ui.clone(),
+            session,
+            ttl,
+            confirm,
+        ));
     }
 }
 

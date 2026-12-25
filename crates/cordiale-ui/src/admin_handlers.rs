@@ -2,6 +2,129 @@ use super::*;
 use cordiale_core::admin::CredentialSessionOutcome;
 use cordiale_core::protocol::restarts_credential_sessions;
 
+/// Writes an Admin result only while `session`, the sign-in that made the
+/// request, still owns the Admin data.
+pub(crate) fn apply_admin_reply(ui: &AppWindow, session: i32, reply: impl FnOnce(&AppWindow)) {
+    if ui.get_admin_session() == session {
+        reply(ui);
+    }
+}
+
+/// `apply_admin_reply` from the worker.
+pub(crate) fn post_admin_reply(
+    ui: &slint::Weak<AppWindow>,
+    session: i32,
+    reply: impl FnOnce(&AppWindow) + Send + 'static,
+) {
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_admin_reply(&ui, session, reply));
+}
+
+/// Empties every value of Settings > Admin, hides the panel and ends its
+/// session, so a late reply can't fill it again. The E2E Identity page has
+/// its own reset, `reset_identity_view`.
+pub(crate) fn reset_admin_view(ui: &AppWindow) {
+    ui.set_admin_session(0);
+    ui.set_is_admin(false);
+    // The next account loads the panel when it selects it.
+    if ui.get_settings_section() == "admin" {
+        ui.set_settings_section("general".into());
+    }
+    ui.set_admin_section("sessions".into());
+    ui.set_admin_loading(false);
+    ui.set_admin_refresh_error("".into());
+    ui.set_admin_overview_text("".into());
+    ui.set_admin_events(slint::ModelRc::default());
+
+    // Sessions, users, networks, visitors and the session log.
+    ui.set_admin_sessions(slint::ModelRc::default());
+    ui.set_admin_session_confirm_id("".into());
+    ui.set_admin_session_confirm_label("".into());
+    ui.set_admin_users(slint::ModelRc::default());
+    ui.set_admin_user_names(slint::ModelRc::default());
+    ui.set_admin_new_user_name("".into());
+    ui.set_admin_new_user_password("".into());
+    ui.set_admin_new_user_is_admin(false);
+    ui.set_admin_networks(slint::ModelRc::default());
+    ui.set_admin_network_names(slint::ModelRc::default());
+    ui.set_admin_new_network_slug("".into());
+    ui.set_admin_network_confirm_id("".into());
+    ui.set_admin_network_confirm_slug("".into());
+    ui.set_admin_network_count_state("counting".into());
+    ui.set_admin_network_count("".into());
+    ui.set_admin_visitors(slint::ModelRc::default());
+    ui.set_admin_visitor_sessions(slint::ModelRc::default());
+    ui.set_admin_session_log(slint::ModelRc::default());
+
+    // The network editor, its servers and its featured channels.
+    ui.set_admin_edit_network("".into());
+    ui.set_admin_edit_network_id("".into());
+    ui.set_admin_edit_visitor_enabled(false);
+    ui.set_admin_edit_visitor_cap("".into());
+    ui.set_admin_edit_user_cap("".into());
+    ui.set_admin_edit_ip_cap("".into());
+    ui.set_admin_servers(slint::ModelRc::default());
+    ui.set_admin_new_server_host("".into());
+    ui.set_admin_new_server_port("6697".into());
+    ui.set_admin_new_server_tls(true);
+    ui.set_admin_edit_server_id("".into());
+    ui.set_admin_edit_server_host("".into());
+    ui.set_admin_edit_server_port("".into());
+    ui.set_admin_edit_server_tls(true);
+    ui.set_admin_edit_server_enabled(true);
+    ui.set_admin_featured(slint::ModelRc::default());
+    ui.set_admin_new_featured_name("".into());
+    ui.set_admin_new_featured_description("".into());
+
+    // Uploads.
+    ui.set_admin_uploads(slint::ModelRc::default());
+    ui.set_admin_uploads_loaded(false);
+    ui.set_admin_uploads_used("".into());
+    ui.set_admin_uploads_cap("".into());
+    ui.set_admin_uploads_share(-1);
+    ui.set_admin_uploads_error("".into());
+    ui.set_admin_upload_confirm_id("".into());
+    ui.set_admin_upload_confirm_name("".into());
+
+    // Server settings.
+    ui.set_admin_settings_loaded(false);
+    ui.set_admin_setting_host_index(0);
+    ui.set_admin_setting_sizes(slint::ModelRc::default());
+    ui.set_admin_setting_video_seconds("".into());
+    ui.set_admin_setting_mode_index(0);
+    ui.set_admin_setting_prefix("".into());
+
+    // Credentials.
+    ui.set_admin_credentials(slint::ModelRc::default());
+    ui.set_admin_cred_user_index(0);
+    ui.set_admin_cred_network_index(0);
+    ui.set_admin_cred_auth_index(0);
+    ui.set_admin_cred_nick("".into());
+    ui.set_admin_cred_password("".into());
+    ui.set_admin_edit_cred_user_id("".into());
+    ui.set_admin_edit_cred_network_id("".into());
+    ui.set_admin_edit_cred_label("".into());
+    ui.set_admin_edit_cred_nick("".into());
+    ui.set_admin_edit_cred_ident("".into());
+    ui.set_admin_edit_cred_realname("".into());
+    ui.set_admin_edit_cred_sasl_user("".into());
+    ui.set_admin_edit_cred_password("".into());
+    ui.set_admin_edit_cred_auth_current("".into());
+    ui.set_admin_edit_cred_auth_methods(slint::ModelRc::default());
+    ui.set_admin_edit_cred_auth_index(-1);
+
+    // Virtual hosts and their grants.
+    ui.set_admin_vhosts(slint::ModelRc::default());
+    ui.set_admin_vhost_names(slint::ModelRc::default());
+    ui.set_admin_grants(slint::ModelRc::default());
+    ui.set_admin_new_vhost_address("".into());
+    ui.set_admin_new_vhost_in_pool(true);
+    ui.set_admin_grant_vhost_index(0);
+    ui.set_admin_grant_user_index(0);
+    ui.set_admin_subject_query("".into());
+    ui.set_admin_subject_results(slint::ModelRc::default());
+    ui.set_admin_subject_searched(false);
+}
+
 /// The status kind and hint for a saved credential edit, one kind for each
 /// session outcome. A saved edit never claims that the session is online.
 /// A `stopped` reply only means a failed restart on a server that restarts
@@ -74,11 +197,12 @@ pub(crate) async fn handle_admin_subject_search(
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
+    let session = state.conn.security_session;
     match client.search_admin_subjects(token, query).await {
         Ok(rows) => {
             let rows: Vec<(String, String, String, String)> =
                 rows.iter().filter_map(admin_subject_row).collect();
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_admin_reply(ui, session, move |ui| {
                 let rows: Vec<AdminSubjectRow> = rows
                     .into_iter()
                     .map(|(kind, id, network, nick)| AdminSubjectRow {
@@ -98,7 +222,7 @@ pub(crate) async fn handle_admin_subject_search(
                 .map(|status| status.as_u16().to_string())
                 .unwrap_or_else(|| "network error".to_string());
             persistence::log_line(&format!("admin subject search failed: {status}"));
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_admin_reply(ui, session, move |ui| {
                 ui.set_status_command_hint(status.into());
                 ui.set_status_kind("admin-action-failed".into());
             });
@@ -301,9 +425,10 @@ pub(crate) async fn handle_admin_write(
         },
     };
     let server_protocol_version = state.conn.server_protocol_version;
+    let session = state.conn.security_session;
     match result {
         Ok(()) => {
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_admin_reply(ui, session, move |ui| {
                 match clears {
                     "user" => {
                         ui.set_admin_new_user_name("".into());
@@ -347,7 +472,7 @@ pub(crate) async fn handle_admin_write(
         Err(err) => {
             let (status, kind) = admin_write_failure(&write, &err);
             persistence::log_line(&format!("admin write failed: {status}"));
-            let _ = ui.upgrade_in_event_loop(move |ui| {
+            post_admin_reply(ui, session, move |ui| {
                 ui.set_status_command_hint(status.into());
                 ui.set_status_kind(kind.into());
             });
@@ -473,7 +598,7 @@ pub(crate) async fn handle_admin_settings_load(
     };
     let form = admin_settings_form(&settings);
     state.panels.admin_settings = Some(settings);
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    post_admin_reply(ui, state.conn.security_session, move |ui| {
         let sizes: Vec<slint::SharedString> = form.sizes.into_iter().map(Into::into).collect();
         ui.set_admin_setting_host_index(form.host_index);
         ui.set_admin_setting_sizes(Rc::new(slint::VecModel::from(sizes)).into());
@@ -578,7 +703,7 @@ pub(crate) async fn push_admin_servers(
             }
         })
         .collect();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    post_admin_reply(ui, state.conn.security_session, move |ui| {
         ui.set_admin_servers(Rc::new(slint::VecModel::from(rows)).into());
     });
 }
@@ -613,7 +738,7 @@ pub(crate) async fn push_admin_featured(
             })
         })
         .collect();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    post_admin_reply(ui, state.conn.security_session, move |ui| {
         ui.set_admin_featured(Rc::new(slint::VecModel::from(rows)).into());
     });
 }
@@ -643,7 +768,7 @@ pub(crate) async fn handle_admin_network_count(
     if count.is_some() {
         state.panels.admin_network_count_for = Some(network_id.clone());
     }
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    post_admin_reply(ui, state.conn.security_session, move |ui| {
         if ui.get_admin_network_confirm_id() != network_id.as_str() {
             return;
         }
@@ -679,9 +804,18 @@ pub(crate) async fn handle_admin_refresh(state: &WorkerState, ui: &slint::Weak<A
         return;
     };
 
-    let ui_for_loading = ui.clone();
-    let _ = ui_for_loading.upgrade_in_event_loop(|ui| ui.set_admin_loading(true));
+    let session = state.conn.security_session;
+    post_admin_reply(ui, session, |ui| ui.set_admin_loading(true));
+    let reply = admin_refresh_reply(client, token).await;
+    post_admin_reply(ui, session, reply);
+}
 
+/// Sends the requests of an Admin refresh and returns what writes their
+/// answers on the window.
+pub(crate) async fn admin_refresh_reply(
+    client: &GrappaClient,
+    token: &str,
+) -> impl FnOnce(&AppWindow) + Send + 'static {
     // A failed request keeps the last good data of its section: only a
     // successful answer (an empty list included) replaces the models.
     let mut failed: Vec<&'static str> = Vec::new();
@@ -858,8 +992,7 @@ pub(crate) async fn handle_admin_refresh(state: &WorkerState, ui: &slint::Weak<A
         .map(|entry| cordiale_core::admin::admin_session_log_line(entry).into())
         .collect();
 
-    let ui = ui.clone();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    move |ui: &AppWindow| {
         ui.set_admin_loading(false);
         ui.set_admin_refresh_error(refresh_error.into());
         if let Some(text) = overview_text {
@@ -934,7 +1067,7 @@ pub(crate) async fn handle_admin_refresh(state: &WorkerState, ui: &slint::Weak<A
         if log_ok {
             ui.set_admin_session_log(Rc::new(slint::VecModel::from(session_log_lines)).into());
         }
-    });
+    }
 }
 
 /// Keeps a failed request apart from an empty answer: `None` means the
@@ -970,6 +1103,7 @@ pub(crate) async fn handle_admin_uploads_refresh(
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
+    let session = state.conn.security_session;
     let (view, load_error) = match client.fetch_admin_uploads(&token).await {
         Ok(view) => (Some(view), ""),
         Err(err) => {
@@ -986,7 +1120,7 @@ pub(crate) async fn handle_admin_uploads_refresh(
         .map(|view| admin_uploads::upload_rows(view, format_file_size, format_iso_timestamp))
         .unwrap_or_default();
     let budget = view.as_ref().map(admin_uploads::budget);
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    post_admin_reply(ui, session, move |ui| {
         let rows: Vec<AdminUploadRow> = rows
             .into_iter()
             .map(|row| AdminUploadRow {
