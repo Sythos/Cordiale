@@ -1,10 +1,10 @@
 //! Optional hardware video decoding for the in-app player.
 //!
 //! The player decodes in Rust by default. With the `hw-decode` feature, the
-//! host decoder (VA-API or VDPAU on Linux, D3D11VA or DXVA2 on Windows,
-//! VideoToolbox on macOS) is tried first through FFmpeg. Any failure sends
-//! the player back to the software decoders: the file keeps playing, with no
-//! error shown. A build without the feature has no hardware path at all.
+//! host decoder (VA-API or VDPAU on Linux, D3D11VA or DXVA2 on Windows) is
+//! tried first through FFmpeg. Any failure sends the player back to the
+//! software decoders: the file keeps playing, with no error shown. A build
+//! without the feature has no hardware path at all.
 //!
 //! The environment variable `CORDIALE_VIDEO_DECODE=software` turns the
 //! hardware path off at run time, to compare the two paths on one machine.
@@ -141,8 +141,6 @@ mod ffmpeg_backend {
                 ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
                 ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_DXVA2,
             ]
-        } else if cfg!(target_os = "macos") {
-            &[ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX]
         } else {
             &[
                 ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
@@ -275,7 +273,6 @@ mod ffmpeg_backend {
         match kind {
             ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA => "D3D11VA",
             ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_DXVA2 => "DXVA2",
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX => "VideoToolbox",
             ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => "VA-API",
             ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VDPAU => "VDPAU",
             _ => "hardware",

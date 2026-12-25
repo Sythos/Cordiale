@@ -407,6 +407,19 @@ mod tests {
         assert!(!folder.exists());
     }
 
+    #[test]
+    fn each_operation_gets_its_own_private_folder() {
+        let parent = scratch();
+        let files = Scratch::under(&parent);
+        let first = files.private_subdir().unwrap();
+        let second = files.private_subdir().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), second.parent());
+        let private = first.parent().and_then(Path::parent);
+        assert_eq!(private, Some(parent.as_path()));
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
     /// A source that never ends and gives one byte at a time.
     struct SlowSource(std::sync::mpsc::Sender<()>);
 

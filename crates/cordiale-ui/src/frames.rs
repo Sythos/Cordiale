@@ -5246,9 +5246,10 @@ fn handle_server_settings_changed(
         document: format_file_size(limits.document_bytes).into(),
         audio: format_file_size(limits.audio_bytes).into(),
     };
-    state.prefs.upload_limits = Some(limits);
+    state.prefs.upload_limits = Some(limits.clone());
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
+        UI_UPLOAD_LIMITS.with(|current| *current.borrow_mut() = Some(limits));
         ui.set_server_upload_limits(row);
         ui.set_server_upload_limits_known(true);
     });

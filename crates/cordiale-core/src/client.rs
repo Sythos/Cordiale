@@ -4296,14 +4296,15 @@ impl GrappaClient {
     /// `POST /networks/:slug/channels/:channel/read-cursor` — marks the
     /// window read up to `message_id` (a query window uses the peer's nick
     /// as `channel`). Grappa answers with the stored cursor and broadcasts
-    /// `read_cursor_set` on the window's topic.
+    /// `read_cursor_set` on the window's topic. Returns `None` when the
+    /// answer has no integer cursor, so it confirms nothing.
     pub async fn set_read_cursor(
         &self,
         token: &str,
         network_slug: &str,
         channel: &str,
         message_id: i64,
-    ) -> Result<i64, GrappaClientError> {
+    ) -> Result<Option<i64>, GrappaClientError> {
         let mut url = reqwest::Url::parse(&self.base_url)
             .map_err(|err| GrappaClientError::InvalidUrl(err.to_string()))?;
         url.path_segments_mut()
@@ -4318,10 +4319,7 @@ impl GrappaClient {
             .await?;
         let response = reject_with_code(response).await?;
         let body = response.json::<Value>().await?;
-        Ok(body
-            .get("last_read_message_id")
-            .and_then(Value::as_i64)
-            .unwrap_or(message_id))
+        Ok(body.get("last_read_message_id").and_then(Value::as_i64))
     }
 
     /// `DELETE /networks/:slug/notify/:nick`.
@@ -8753,7 +8751,45 @@ mod tests {
             .set_read_cursor("t", "libera", "#rust", 42)
             .await
             .expect("read cursor");
-        assert_eq!(cursor, 42);
+        assert_eq!(cursor, Some(42));
+    }
+
+    async fn read_cursor_reply(reply: ResponseTemplate) -> Result<Option<i64>, GrappaClientError> {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/networks/libera/channels/%23rust/read-cursor"))
+            .respond_with(reply)
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        GrappaClient::new(mock_server.uri())
+            .set_read_cursor("t", "libera", "#rust", 42)
+            .await
+    }
+
+    #[tokio::test]
+    async fn set_read_cursor_does_not_invent_a_missing_cursor() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "last_read_message_id": null }),
+            serde_json::json!({ "last_read_message_id": "42" }),
+        ] {
+            let reply = ResponseTemplate::new(200).set_body_json(body);
+            assert_eq!(read_cursor_reply(reply).await.expect("reply"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn set_read_cursor_rejects_an_empty_body() {
+        assert!(read_cursor_reply(ResponseTemplate::new(200)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn set_read_cursor_returns_a_lower_cursor_unchanged() {
+        let reply = ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "last_read_message_id": 7 }));
+        assert_eq!(read_cursor_reply(reply).await.expect("reply"), Some(7));
     }
 
     #[tokio::test]

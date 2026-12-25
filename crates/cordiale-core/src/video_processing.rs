@@ -464,6 +464,36 @@ mod tests {
         assert_eq!(file_mode, 0o600);
     }
 
+    /// A result with its own folder and output file, without the encoder.
+    fn shrunk_video() -> ShrunkVideo {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cordiale-test-shrink-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.mp4");
+        let _ = std::fs::remove_file(&path);
+        create_private_file(&path).unwrap();
+        ShrunkVideo {
+            dir,
+            path,
+            mime: SHRUNK_MIME,
+        }
+    }
+
+    #[test]
+    fn dropping_a_result_removes_only_its_own_folder() {
+        let first = shrunk_video();
+        let second = shrunk_video();
+        let first_dir = first.dir.clone();
+        drop(first);
+        assert!(!first_dir.exists());
+        assert!(second.path.exists());
+    }
+
     #[cfg(not(feature = "video-shrink"))]
     #[test]
     fn without_the_encoder_shrinking_says_so() {

@@ -1,12 +1,14 @@
 //! Keeps read-cursor updates that the server has not confirmed yet.
 //!
-//! The local cursor moves at once. The server copy moves only after the POST
-//! succeeds or a matching `read_cursor_set` push arrives. A failed or
-//! ambiguous POST leaves the update pending, and a later flush sends it
-//! again. All updates are forward-only, so a repeated send is safe.
+//! The local cursor moves at once. The update stays pending until the POST
+//! answer or a `read_cursor_set` push gives a cursor that is not lower. A
+//! failed or unclear POST leaves the update pending, and a later flush sends
+//! it again. All updates are forward-only, so a repeated send is safe.
 
 use std::collections::HashMap;
 use std::time::Duration;
+
+use tokio::task::AbortHandle;
 
 /// Sends for one window before the retry task stops. The next flush starts a
 /// new task, so a reconnect or a new read resumes the work.
@@ -42,6 +44,8 @@ pub(crate) struct ReadCursorSync {
     /// for the same window never starts a second task.
     owners: HashMap<WindowKey, u64>,
     next_ticket: u64,
+    /// The running send tasks. The end of the session aborts them.
+    tasks: Vec<AbortHandle>,
 }
 
 /// Whether the server refused a send because the query window is closed
@@ -119,13 +123,31 @@ impl ReadCursorSync {
         })
     }
 
-    /// The server answered the POST with its stored cursor. The pending
-    /// update ends when the stored cursor reaches it. A newer pending ID
-    /// stays. Returns true when the window has no more pending update.
-    pub(crate) fn sent_ok(&mut self, key: &WindowKey, sent_id: i64, stored_id: i64) -> bool {
-        let confirmed = sent_id.max(stored_id);
-        self.confirm(key, confirmed);
-        !self.pending.contains_key(key)
+    /// Keeps the handle of a send task, so that [`Self::clear`] can abort it.
+    pub(crate) fn track(&mut self, task: AbortHandle) {
+        self.tasks.retain(|task| !task.is_finished());
+        self.tasks.push(task);
+    }
+
+    /// The server answered the POST with its stored cursor, or with none.
+    /// Returns true when the stored cursor confirms the sent ID. A pending ID
+    /// that is higher than the stored cursor stays. A reply to a task that
+    /// does not own the window changes nothing.
+    pub(crate) fn sent_ok(
+        &mut self,
+        key: &WindowKey,
+        ticket: u64,
+        sent_id: i64,
+        stored_id: Option<i64>,
+    ) -> bool {
+        if self.owners.get(key) != Some(&ticket) {
+            return false;
+        }
+        let Some(stored_id) = stored_id else {
+            return false;
+        };
+        self.confirm(key, stored_id);
+        stored_id >= sent_id
     }
 
     /// A matching push or response confirms a cursor. The pending update ends
@@ -142,12 +164,14 @@ impl ReadCursorSync {
 
     /// The server refused a send because the query window no longer exists.
     /// The pending update ends only when its ID is not newer than the sent
-    /// ID. A newer pending ID stays. Returns true when an update ended.
-    pub(crate) fn reject(&mut self, key: &WindowKey, sent_id: i64) -> bool {
-        if self
-            .pending
-            .get(key)
-            .is_some_and(|entry| entry.message_id <= sent_id)
+    /// ID. A newer pending ID stays. Returns true when an update ended. A
+    /// reply to a task that does not own the window changes nothing.
+    pub(crate) fn reject(&mut self, key: &WindowKey, ticket: u64, sent_id: i64) -> bool {
+        if self.owners.get(key) == Some(&ticket)
+            && self
+                .pending
+                .get(key)
+                .is_some_and(|entry| entry.message_id <= sent_id)
         {
             self.pending.remove(key);
             return true;
@@ -166,6 +190,23 @@ impl ReadCursorSync {
         if self.owners.get(key) == Some(&ticket) {
             self.owners.remove(key);
         }
+    }
+
+    /// Counts a send that confirmed nothing. Returns the wait before the next
+    /// send. At the limit, the task loses the window and gets `None`. The
+    /// update stays pending.
+    pub(crate) fn send_failed(
+        &mut self,
+        key: &WindowKey,
+        ticket: u64,
+        failures: &mut u32,
+    ) -> Option<Duration> {
+        *failures += 1;
+        if *failures >= MAX_SEND_ATTEMPTS {
+            self.release(key, ticket);
+            return None;
+        }
+        Some(retry_delay(*failures))
     }
 
     /// The pending ID of a window, if any.
@@ -191,9 +232,13 @@ impl ReadCursorSync {
         left
     }
 
-    /// Forgets every pending update and owner (identity change). A task of
-    /// the old identity gets `None` and stops.
+    /// Forgets every pending update and owner (end of the session or identity
+    /// change), and aborts the send tasks. Tickets are never used again, so a
+    /// late reply of the old identity changes nothing.
     pub(crate) fn clear(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
         self.pending.clear();
         self.owners.clear();
     }
@@ -207,6 +252,15 @@ mod tests {
         (network.to_string(), target.to_string())
     }
 
+    /// Starts the owners of the pending windows and returns one ticket.
+    fn ticket_of(sync: &mut ReadCursorSync, window: &WindowKey) -> u64 {
+        sync.take_idle()
+            .into_iter()
+            .find(|(key, _)| key == window)
+            .map(|(_, ticket)| ticket)
+            .expect("ticket")
+    }
+
     #[test]
     fn closed_query_refusal_ends_only_the_matching_update() {
         let mut sync = ReadCursorSync::default();
@@ -216,12 +270,13 @@ mod tests {
         sync.queue(closed.clone(), "alice", 10);
         sync.queue(other.clone(), "bob", 7);
         sync.queue(channel.clone(), "#a", 5);
+        let ticket = ticket_of(&mut sync, &closed);
         // A newer value arrived while the send of 10 was in flight.
         sync.queue(closed.clone(), "alice", 12);
-        assert!(!sync.reject(&closed, 10));
+        assert!(!sync.reject(&closed, ticket, 10));
         assert_eq!(sync.pending_id(&closed), Some(12));
         // The refusal of the newer value ends it.
-        assert!(sync.reject(&closed, 12));
+        assert!(sync.reject(&closed, ticket, 12));
         assert_eq!(sync.pending_id(&closed), None);
         assert_eq!(sync.pending_id(&other), Some(7));
         assert_eq!(sync.pending_id(&channel), Some(5));
@@ -234,7 +289,8 @@ mod tests {
         let other = key("net", "bob");
         sync.queue(closed.clone(), "alice", 10);
         sync.queue(other.clone(), "bob", 7);
-        assert!(sync.reject(&closed, 10));
+        let ticket = ticket_of(&mut sync, &closed);
+        assert!(sync.reject(&closed, ticket, 10));
         // The server snapshot has no cursor for the closed query.
         let server = HashMap::from([(other.clone(), 3)]);
         assert_eq!(sync.reconcile(&server), vec![(other, 7)]);
@@ -290,7 +346,7 @@ mod tests {
         assert_eq!(sync.pending_id(&window), Some(10));
         // The retry succeeds.
         assert!(sync.next_send(&window, ticket).is_some());
-        assert!(sync.sent_ok(&window, 10, 10));
+        assert!(sync.sent_ok(&window, ticket, 10, Some(10)));
         assert_eq!(sync.pending_id(&window), None);
         assert!(sync.next_send(&window, ticket).is_none());
         // The owner ended with the last call, so a new update gets a task.
@@ -334,14 +390,55 @@ mod tests {
         sync.queue(window.clone(), "#a", 9);
         sync.queue(window.clone(), "#a", 4);
         assert_eq!(sync.pending_id(&window), Some(9));
+        let ticket = ticket_of(&mut sync, &window);
         // A late reply for an older ID does not end the newer update.
-        assert!(!sync.sent_ok(&window, 4, 4));
+        assert!(sync.sent_ok(&window, ticket, 4, Some(4)));
         assert_eq!(sync.pending_id(&window), Some(9));
         // A newer ID that arrives during a send stays after the old reply.
         sync.queue(window.clone(), "#a", 12);
-        assert!(!sync.sent_ok(&window, 9, 9));
+        assert!(sync.sent_ok(&window, ticket, 9, Some(9)));
         assert_eq!(sync.pending_id(&window), Some(12));
-        assert!(sync.sent_ok(&window, 12, 12));
+        assert!(sync.sent_ok(&window, ticket, 12, Some(12)));
+    }
+
+    #[test]
+    fn missing_or_lower_reply_keeps_the_update_pending() {
+        let mut sync = ReadCursorSync::default();
+        let window = key("net", "#a");
+        sync.queue(window.clone(), "#a", 10);
+        let ticket = ticket_of(&mut sync, &window);
+        assert!(!sync.sent_ok(&window, ticket, 10, None));
+        assert_eq!(sync.pending_id(&window), Some(10));
+        assert!(!sync.sent_ok(&window, ticket, 10, Some(7)));
+        assert_eq!(sync.pending_id(&window), Some(10));
+    }
+
+    #[test]
+    fn matching_or_higher_reply_confirms_the_update() {
+        for stored in [10, 11] {
+            let mut sync = ReadCursorSync::default();
+            let window = key("net", "#a");
+            sync.queue(window.clone(), "#a", 10);
+            let ticket = ticket_of(&mut sync, &window);
+            assert!(sync.sent_ok(&window, ticket, 10, Some(stored)));
+            assert_eq!(sync.pending_id(&window), None);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_sends_stop_at_the_limit_and_stay_pending() {
+        let mut sync = ReadCursorSync::default();
+        let window = key("net", "#a");
+        sync.queue(window.clone(), "#a", 10);
+        let (_, ticket) = sync.take_idle().remove(0);
+        let mut failures = 0;
+        for _ in 1..MAX_SEND_ATTEMPTS {
+            assert!(sync.send_failed(&window, ticket, &mut failures).is_some());
+            assert!(sync.take_idle().is_empty());
+        }
+        assert_eq!(sync.send_failed(&window, ticket, &mut failures), None);
+        assert_eq!(sync.pending_id(&window), Some(10));
+        assert_eq!(sync.take_idle().len(), 1);
     }
 
     #[test]
@@ -400,6 +497,21 @@ mod tests {
         let (_, ticket) = sync.take_idle().remove(0);
         sync.clear();
         assert!(sync.next_send(&window, ticket).is_none());
+    }
+
+    #[test]
+    fn delayed_reply_of_the_old_identity_changes_nothing() {
+        let mut sync = ReadCursorSync::default();
+        let window = key("net", "#a");
+        sync.queue(window.clone(), "#a", 20);
+        let old = ticket_of(&mut sync, &window);
+        sync.clear();
+        sync.queue(window.clone(), "#a", 5);
+        let new = ticket_of(&mut sync, &window);
+        assert_ne!(old, new);
+        assert!(!sync.sent_ok(&window, old, 20, Some(20)));
+        assert!(!sync.reject(&window, old, 20));
+        assert_eq!(sync.pending_id(&window), Some(5));
     }
 
     #[test]
