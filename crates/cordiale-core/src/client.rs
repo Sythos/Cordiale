@@ -4032,12 +4032,14 @@ impl GrappaClient {
         {
             return Err(too_large);
         }
-        let mut bytes = Vec::with_capacity(expected);
+        // Reserve the whole length only when the server declares it too. A
+        // drop of this future stops the read and frees the buffer.
+        let mut bytes = Vec::with_capacity(response.content_length().map_or(0, |_| expected));
         while let Some(chunk) = response.chunk().await? {
-            bytes.extend_from_slice(&chunk);
-            if bytes.len() > expected {
+            if chunk.len() > expected - bytes.len() {
                 return Err(too_large);
             }
+            bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
     }

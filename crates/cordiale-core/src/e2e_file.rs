@@ -78,6 +78,9 @@ const MIME_MAX_BYTES: usize = 100;
 const SLUG_MAX_BYTES: usize = 128;
 /// The largest plain size a descriptor may claim: 4 GiB.
 pub const MAX_PLAIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// The largest plain file that is downloaded: 256 MiB. The download and the
+/// decryption hold the whole file in memory.
+pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Why a file was not sealed, opened or accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +109,8 @@ pub enum FileError {
     DecryptFailed,
     /// The file was not sealed.
     EncryptFailed,
+    /// The file is over [`MAX_DOWNLOAD_BYTES`].
+    TooLarge,
 }
 
 impl std::fmt::Display for FileError {
@@ -123,6 +128,7 @@ impl std::fmt::Display for FileError {
             Self::HashMismatch => "file hash does not match",
             Self::DecryptFailed => "file could not be decrypted",
             Self::EncryptFailed => "file could not be encrypted",
+            Self::TooLarge => "file is too large to download",
         })
     }
 }
@@ -287,6 +293,9 @@ impl FileDescriptor {
         let decoded = self.check_shape()?;
         if decoded.expires_at <= now {
             return Err(FileError::Expired);
+        }
+        if self.size > MAX_DOWNLOAD_BYTES {
+            return Err(FileError::TooLarge);
         }
         let url = upload_url(&self.url, server_base).ok_or(FileError::BadUrl)?;
         Ok(ValidFile {
@@ -763,6 +772,23 @@ mod tests {
         for case in cases {
             assert_eq!(case.validate(SERVER, NOW).err(), Some(FileError::BadField));
         }
+    }
+
+    #[test]
+    fn a_file_over_the_download_limit_is_refused_before_the_download() {
+        let (good, _) = descriptor_for(b"x");
+        let largest = FileDescriptor {
+            size: MAX_DOWNLOAD_BYTES,
+            ..good.clone()
+        };
+        assert!(largest.validate(SERVER, NOW).is_ok());
+        let over = FileDescriptor {
+            size: MAX_DOWNLOAD_BYTES + 1,
+            ..good
+        };
+        assert_eq!(over.validate(SERVER, NOW).err(), Some(FileError::TooLarge));
+        // The history and the send path still read such a descriptor.
+        assert!(over.check_shape().is_ok());
     }
 
     #[test]
