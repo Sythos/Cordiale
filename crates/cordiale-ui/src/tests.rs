@@ -8204,7 +8204,6 @@ fn chat_row_keyboard_and_mouse_selection_copy_only_the_selected_text() {
             ui.window()
                 .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
         }
-        // Slint reports the Command key on macOS as Control.
         let shortcut = Key::Control;
         let clipboard = Rc::new(RefCell::new(String::new()));
         slint::platform::set_platform(Box::new(Headless(clipboard.clone()))).unwrap();

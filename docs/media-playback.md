@@ -3,6 +3,11 @@
 Il lettore (`crates/cordiale-ui/src/media_player.rs`) decodifica in Rust puro.
 La decodifica hardware è opzionale (`media_hw.rs`, feature `hw-decode`).
 
+**Il supporto per macOS è terminato il 25 dicembre 2026.** I runner macOS
+disponibili con il piano GitHub Free attuale sono difficili da mantenere. I
+futuri pacchetti di rilascio e i job CI non supportano macOS. Le release già
+pubblicate e i loro file per macOS restano invariati.
+
 ## Come è fatta la riproduzione
 
 - **Audio:** un thread di lavoro (`audio_worker`) legge e decodifica i pacchetti e
@@ -68,7 +73,7 @@ Quando suona una traccia audio dopo la prima, il campo `audio_track=<n>` segue
 
 | Campo | Significato |
 |---|---|
-| `decoder` | `software` o il nome del percorso hardware (`VA-API`, `VDPAU`, `D3D11VA`, `DXVA2`, `VideoToolbox`); `(fallback)` se l'hardware si è fermato |
+| `decoder` | `software` o il nome del percorso hardware (`VA-API`, `VDPAU`, `D3D11VA`, `DXVA2`); `(fallback)` se l'hardware si è fermato |
 | `shown` | fotogrammi inviati alla finestra |
 | `late` | fotogrammi mostrati con più di un tempo di fotogramma di ritardo |
 | `dropped` | fotogrammi dovuti ma saltati perché ne era dovuto uno più nuovo |
@@ -116,13 +121,13 @@ zero indica un vuoto nel suono.
 ## Decodifica hardware (opzionale)
 
 - La feature `hw-decode` di `cordiale-ui` usa FFmpeg: VA-API e VDPAU su Linux,
-  D3D11VA e DXVA2 su Windows, VideoToolbox su macOS. Funziona per H.264, HEVC,
+  D3D11VA e DXVA2 su Windows. Funziona per H.264, HEVC,
   VP9 e AV1; VP8 resta in software.
 - È spenta di default, come `video-shrink`: una build che la vuole deve avere
   le librerie di sviluppo di FFmpeg. I job CI `hw-decode` la compilano e la
   provano su Linux, su Windows x64 (FFmpeg statico da vcpkg, come nel
-  pacchetto di rilascio) e su macOS (FFmpeg di Homebrew). Tra i pacchetti di
-  rilascio la includono Windows (x64 e ARM64) e macOS; i pacchetti Linux no
+  pacchetto di rilascio). Tra i pacchetti di rilascio la includono Windows
+  (x64 e ARM64); i pacchetti Linux no
   (sezione «Pacchetti di rilascio»).
 - Senza la feature, senza un decodificatore adatto nel sistema, o con
   `CORDIALE_VIDEO_DECODE=software`, il file si riproduce con i
@@ -148,17 +153,15 @@ frequenza e canali dell'audio, e la riga `media playback:` del registro.
 1. **Windows**, build con `--features hw-decode`: riprodurre i tre file;
    `decoder` deve essere `D3D11VA` o `DXVA2` con una scheda adatta.
    Ripetere con `CORDIALE_VIDEO_DECODE=software`.
-2. **macOS** (ARM64 e x64), build con `--features hw-decode`: `decoder` deve
-   essere `VideoToolbox`. Ripetere in software.
-3. **Linux/X11** e **Linux/Wayland**, build con `--features hw-decode` e un
+2. **Linux/X11** e **Linux/Wayland**, build con `--features hw-decode` e un
    driver VA-API: `decoder` deve essere `VA-API`. Senza driver il file deve
    comunque partire in software.
-4. Su ogni sistema controllare: nessun vuoto ricorrente nel suono
+3. Su ogni sistema controllare: nessun vuoto ricorrente nel suono
    (`audio_underruns` vicino a zero), nessuno scatto ricorrente nel video
    (`late` e `starved` bassi), audio e video allineati dopo play, pausa,
    ripresa e spostamento, e l'interfaccia reattiva durante l'apertura e la
    riproduzione di un file grande.
-5. Con una macchina senza hardware adatto, controllare che la riproduzione
+4. Con una macchina senza hardware adatto, controllare che la riproduzione
    continui in software e senza errori.
 
 Esito (2026-11-15): il responsabile del progetto ha riferito che le prove a
@@ -168,7 +171,7 @@ fondo non contiene misure, e le tarature restano ai valori attuali.
 ## Prova del video senza suono (issue 825)
 
 Prova a mano per trovare la causa di un video senza suono. Ripetere su
-Windows, macOS e Linux, con un'uscita audio reale.
+Windows e Linux, con un'uscita audio reale.
 
 1. Aprire Impostazioni > Debug e copiare il rapporto. La riga `Audio output`
    riporta il dispositivo predefinito e il sistema audio. `Not available`
@@ -206,7 +209,7 @@ Non inserire righe senza una prova reale.
 
 ## Prova della scelta dell'uscita audio (issue 830)
 
-Prova a mano da ripetere su Windows, macOS e Linux, meglio con un computer che
+Prova a mano da ripetere su Windows e Linux, meglio con un computer che
 ha più uscite audio. Radio, file audio e audio dei video usano la stessa
 uscita.
 
@@ -240,9 +243,6 @@ Nessun risultato è stato consegnato finora.
   vcpkg con il triplet `x64-windows-static-md` (libreria statica, runtime C
   dinamico): nessuna DLL di FFmpeg accanto all'eseguibile. Non è un
   installer.
-- **macOS ARM64 e x64:** il job `macos-hw-dev` (un lavoro per architettura)
-  compila con `--features hw-decode` e FFmpeg di Homebrew, e carica un
-  tarball. Il tester installa lo stesso FFmpeg con `brew install ffmpeg`.
 - Windows resta anche il job `windows-x64-dev` (senza `hw-decode`): serve per
   la prova in software.
 - Ogni job del workflow `Dev Build` si avvia a mano. Il tester scarica
@@ -258,13 +258,11 @@ collegamento che non dipende dalle librerie del sistema dell'utente. Dove FFmpeg
 |---|---|---|
 | Windows x64 | D3D11VA, DXVA2 | FFmpeg da vcpkg, triplet `x64-windows-static-md`, feature `hw-decode` |
 | Windows ARM64 | D3D11VA, DXVA2 | FFmpeg da vcpkg, triplet `arm64-windows-static-md` (build incrociata sul runner x64), feature `hw-decode` |
-| macOS ARM64 | VideoToolbox | FFmpeg da vcpkg, triplet `arm64-osx`, statico con pkg-config, feature `hw-decode-static` |
-| macOS x64 | VideoToolbox | FFmpeg da vcpkg, triplet `x64-osx` (build incrociata sul runner ARM64), feature `hw-decode-static` |
 | Linux | nessuno | software |
 
 Regole del workflow `packages.yml`:
 
-- Windows (x64 e ARM64) e macOS hanno un ripiego: se l'installazione di
+- Windows (x64 e ARM64) ha un ripiego: se l'installazione di
   FFmpeg o la build con hardware fallisce, il job compila senza `hw-decode`,
   scrive un avviso (`::warning::`) e una riga nel riepilogo del job con il
   nome del pacchetto, e il pacchetto usa il software. Il job resta verde: il
@@ -276,14 +274,11 @@ Regole del workflow `packages.yml`:
   feature `hw-decode`, per x64 e ARM64. Senza, il collegamento fallisce con
   simboli esterni non risolti (la release v1.0.20 si è fermata così).
 - Ogni job di Windows controlla che l'eseguibile non importi una DLL di FFmpeg.
-  Ogni job di macOS controlla con `otool -L` che non colleghi `libav*`,
-  `libsw*` né un percorso di Homebrew. Il controllo fa fallire il pacchetto
-  che non partirebbe senza FFmpeg.
-- La CI (job `hw-decode (windows-latest)` e `hw-decode (macos-latest)`)
-  compila e prova `hw-decode` su Windows x64 e su macOS prima di una release,
-  ma non sono controlli obbligatori. Windows ARM64 condivide le stesse
-  librerie di collegamento e le build con vcpkg su ARM64 e su macOS (statico)
-  sono provate solo dalla release o dall'avvio manuale di `Packages`. Se il
+  Il controllo fa fallire il pacchetto che non partirebbe senza FFmpeg.
+- La CI (job `hw-decode (windows-latest)`) compila e prova `hw-decode` su
+  Windows x64 prima di una release, ma non è un controllo obbligatorio. Windows
+  ARM64 condivide le stesse librerie di collegamento e la build con vcpkg su
+  ARM64 è provata solo dalla release o dall'avvio manuale di `Packages`. Se il
   ripiego scatta, l'avviso appare nel riepilogo del job.
 
 Perché Linux resta in software, decisione presa: un collegamento statico di
@@ -309,7 +304,7 @@ release (o di un avvio manuale di `Packages`):
 
 - il pacchetto Windows x64 con `hw-decode` parte su un sistema senza FFmpeg
   (il job lo controlla sull'eseguibile: nessuna DLL di FFmpeg);
-- le build con hardware di Windows (x64 e ARM64) e macOS riescono, o il
+- le build con hardware di Windows (x64 e ARM64) riescono, o il
   ripiego compila il pacchetto in software con un avviso.
 
 ## Registro dei risultati
