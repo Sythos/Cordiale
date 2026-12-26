@@ -608,6 +608,14 @@ pub(crate) fn register_navigation_callbacks(
         let _ = tx_for_row_visible.send(WorkerCommand::ChatRowVisible(id.to_string()));
     });
 
+    let tx_for_window_placed = worker_tx.clone();
+    ui.on_chat_window_placed(move |token, follow_bottom| {
+        let _ = tx_for_window_placed.send(WorkerCommand::ChatWindowPlaced {
+            token,
+            follow_bottom,
+        });
+    });
+
     let tx_for_disconnect = worker_tx.clone();
     let weak_for_disconnect = ui.as_weak();
     let history_for_disconnect = input_history.clone();

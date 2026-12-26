@@ -1654,6 +1654,9 @@ export component AppWindow inherits Window {
     callback chat-read-state-changed(bool, bool);
     // The bottom of the chat row with this message id is in the pane.
     callback chat-row-visible(string);
+    // The pane placed the window that Rust holds: the token of the hold and
+    // whether the pane follows the newest line.
+    callback chat-window-placed(int, bool);
     // Leaving the chat for a screen it is expected to come back from
     // destroys the chat pane (see `chat-resume`); the other screens (sign-in,
     // disconnect) start it afresh, and so does coming back with no window
@@ -1914,6 +1917,10 @@ export component AppWindow inherits Window {
     in-out property <int> unread-start-row: -1;
     in-out property <string> unread-start-label: "";
     in-out property <bool> unread-start-hold: false;
+    // The token of a held window that waits for the pane, 0 for none. The
+    // tick gives the list time to lay out the rows before the pane places it.
+    in-out property <int> window-placement: 0;
+    property <int> window-placement-tick: 0;
     callback older-history-requested();
     // A message row of the mentions summary was clicked (its row index).
     callback mention-open-requested(int);
@@ -4808,6 +4815,14 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Places a held window after its rows are laid out.
+    Timer {
+        interval: 50ms;
+        running: window-placement != 0 && screen == "connected"
+            && has-selected-channel && !directory-open;
+        triggered => { window-placement-tick += 1; }
+    }
+
     // Keeps the directory's "N ago" label current while the pane is open.
     Timer {
         interval: 30s;
@@ -6039,15 +6054,34 @@ export component AppWindow inherits Window {
                     }
                 }
                 changed start-row => { place-unread(); }
-                changed start-hold => {
-                    if !start-hold && placing && self.follow-bottom {
+                function end-hold() {
+                    if placing && self.follow-bottom {
                         placing = false;
                     }
                     // No unread message was found: open on the newest line.
-                    if !start-hold && unread-start-row < 0 && !unread-divider-dismissed {
+                    if unread-start-row < 0 && !unread-divider-dismissed {
                         placing = false;
                         self.follow-bottom = true;
                         self.content-y = min(0px, self.visible-height - self.content-height);
+                    }
+                }
+                changed start-hold => {
+                    if !start-hold {
+                        end-hold();
+                    }
+                }
+
+                // Rust holds the read cursor until this report. The pane
+                // places itself first. The rows report themselves visible
+                // only after the hold ends, so their reports come later.
+                property <int> placement-tick: window-placement-tick;
+                changed placement-tick => {
+                    if window-placement != 0 && !self.resuming {
+                        place-unread();
+                        unread-start-hold = false;
+                        end-hold();
+                        chat-window-placed(window-placement, self.follow-bottom);
+                        window-placement = 0;
                     }
                 }
 

@@ -38,6 +38,8 @@ pub(crate) async fn handle_select_query(
 
     let key = (query.network.clone(), query.target_nick.clone());
     let identity = query_window_key(&query.network, &query.target_nick);
+    let already_open =
+        state.windows.current_query && state.windows.current_channel.as_ref() == Some(&key);
     prepare_window_selection(state, &key, true);
     state.windows.current_query = true;
     state.windows.current_query_ready = state.transcript.query_ready.contains(&identity);
@@ -48,6 +50,19 @@ pub(crate) async fn handle_select_query(
     push_offline_mention_badge(state, ui);
     refresh_network_groups(state, ui);
     push_mute_bar(state, ui);
+    if !already_open {
+        let held = unread_divider::has_unread(state, &key);
+        unread_divider::set_hold(state, &key, true, held);
+        let placement = unread_divider::hold_token(state);
+        // Queued before the rows, so the pane never reports them too early.
+        let _ = ui.upgrade_in_event_loop(move |ui| {
+            ui.set_unread_divider_dismissed(false);
+            ui.set_unread_start_label("".into());
+            ui.set_unread_start_row(-1);
+            ui.set_unread_start_hold(placement.is_some());
+            ui.set_window_placement(placement.unwrap_or(0));
+        });
+    }
     show_query_window(state, ui, &query, &key);
     acknowledge_window_switch(state, ui);
     sync_window_ignores(state, ui).await;

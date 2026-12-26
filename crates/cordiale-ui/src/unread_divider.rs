@@ -2,10 +2,71 @@
 //!
 //! The divider is visual only. Rust finds the first unread message from the
 //! read cursor the channel had when it opened and sends its id and the
-//! count to the window. The row with that id draws the line. Nothing here
-//! changes a row model, a read cursor, a count or a server event.
+//! count to the window. The row with that id draws the line.
+//!
+//! A window that opens with unread messages is held: its read cursor does
+//! not move until the pane reports that it placed the window.
 
 use super::*;
+
+/// The open window that waits for its pane to place it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnreadHold {
+    /// Tells a late report of an earlier window apart.
+    token: i32,
+    query: bool,
+    window: (String, String),
+}
+
+/// Starts or ends the hold when the window `key` opens.
+pub(crate) fn set_hold(state: &mut WorkerState, key: &(String, String), query: bool, held: bool) {
+    state.windows.unread_hold_token = state.windows.unread_hold_token.wrapping_add(1).max(1);
+    state.windows.unread_hold = held.then(|| UnreadHold {
+        token: state.windows.unread_hold_token,
+        query,
+        window: key.clone(),
+    });
+}
+
+/// The token of the hold on the open window, or `None` when it is not held.
+pub(crate) fn hold_token(state: &WorkerState) -> Option<i32> {
+    let hold = state.windows.unread_hold.as_ref()?;
+    (hold.query == state.windows.current_query
+        && state.windows.current_channel.as_ref() == Some(&hold.window))
+    .then_some(hold.token)
+}
+
+/// Whether the server count or the loaded rows of `key` show unread messages.
+pub(crate) fn has_unread(state: &WorkerState, key: &(String, String)) -> bool {
+    let count = state
+        .windows
+        .window_messages
+        .get(&window_counts_key(&key.0, &key.1));
+    if count.is_some_and(|&count| count > 0) {
+        return true;
+    }
+    state
+        .windows
+        .read_cursors
+        .get(&window_state_key(&key.0, &key.1))
+        .is_some_and(|&cursor| query_high_water_id(state, key).is_some_and(|id| id > cursor))
+}
+
+/// The pane placed the window of the hold `token`. A report for another
+/// window is dropped.
+pub(crate) fn window_placed(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    token: i32,
+    follow_bottom: bool,
+) {
+    if hold_token(state) != Some(token) {
+        return;
+    }
+    state.windows.unread_hold = None;
+    state.windows.chat_follow_bottom = follow_bottom;
+    mark_active_window_read(state, ui);
+}
 
 /// The first unread message and the number of unread messages in `messages`,
 /// given the read cursor the channel had when it opened. A message is unread
@@ -76,31 +137,35 @@ pub(crate) fn refresh(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
             )
         });
     let start = current_placement(state).map(|placement| placement.start_id);
-    if start.is_none() {
-        state.windows.unread_hold.set(false);
-    }
+    let token = hold_token(state);
     let label = format!("{} — {}", key.0, key.1);
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        if ui.get_current_channel_label() != label.as_str() || ui.get_unread_divider_dismissed() {
+        if ui.get_current_channel_label() != label.as_str() {
             return;
         }
-        match found {
-            Some((id, count)) => {
-                ui.set_unread_divider_label(label.clone().into());
-                ui.set_unread_divider_count(i32::try_from(count).unwrap_or(i32::MAX));
-                ui.set_unread_divider_id(id.to_string().into());
+        if !ui.get_unread_divider_dismissed() {
+            match found {
+                Some((id, count)) => {
+                    ui.set_unread_divider_label(label.clone().into());
+                    ui.set_unread_divider_count(i32::try_from(count).unwrap_or(i32::MAX));
+                    ui.set_unread_divider_id(id.to_string().into());
+                }
+                None => {
+                    ui.set_unread_divider_id("".into());
+                    ui.set_unread_divider_count(0);
+                }
             }
-            None => {
-                ui.set_unread_divider_id("".into());
-                ui.set_unread_divider_count(0);
-            }
+            // The pane starts at the first unread message. The pane places
+            // itself when the start row or the hold changes.
+            let row = start.map_or(-1, |id| row_of(&ui, &id.to_string()));
+            ui.set_unread_start_label(label.into());
+            ui.set_unread_start_row(row);
         }
-        // The pane starts at the first unread message. The pane places
-        // itself when the start row or the hold changes.
-        let row = start.map_or(-1, |id| row_of(&ui, &id.to_string()));
-        ui.set_unread_start_label(label.into());
-        ui.set_unread_start_row(row);
-        ui.set_unread_start_hold(false);
+        // A held window stays held until the pane has placed it.
+        match token {
+            Some(token) => ui.set_window_placement(token),
+            None => ui.set_unread_start_hold(false),
+        }
     });
 }
 
