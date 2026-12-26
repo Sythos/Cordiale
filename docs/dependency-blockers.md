@@ -4,7 +4,10 @@ This file records the Cargo packages that stay behind their newest release.
 It also records the duplicate versions and the audit results.
 No patch or override forces a newer version.
 
-Check date: 25 December 2026.
+Report date: 26 December 2026.
+Described commit: `2a8c90ce7a7b2fbad6be508580f84158e31ddda8` of `main`.
+This report is a snapshot. A later change of `Cargo.lock` or of a manifest can make it old.
+All sections describe the current state, unless the title says "Historical".
 The graph includes all targets and all features, with normal, build and dev dependencies.
 
 ## Commands
@@ -24,7 +27,7 @@ Tools: Cargo 1.85.1 and `cargo-audit` 0.22.1.
 ## Results
 
 - `cargo metadata --locked` passes. `Cargo.lock` agrees with the manifests.
-- `cargo update --dry-run` finds 137 packages to lock to newer compatible versions.
+- `cargo update --dry-run` finds 136 packages to lock to newer compatible versions.
 - The parent crates allow these updates. These updates are not blocked.
 - Some of the updates need a newer Rust version than 1.85.1. CI uses the stable toolchain.
 
@@ -33,7 +36,6 @@ Examples of allowed updates:
 | Package | Locked | Allowed |
 | --- | --- | --- |
 | `slint`, `slint-build`, `i-slint-*` | 1.19.0 | 1.19.1 |
-| `tokio` | 1.54.2 | 1.55.0 |
 | `hpke` | 0.15.2 | 0.15.3 |
 | `accesskit_winit` | 0.34.2 | 0.34.3 |
 | `accesskit_unix` | 0.24.1 | 0.24.2 |
@@ -42,13 +44,14 @@ Examples of allowed updates:
 
 ## Direct dependencies
 
-Two direct requirements do not allow the newest release.
-No parent crate blocks them. Each one needs a manifest change and a code check.
+One direct requirement does not allow the newest release.
+No parent crate blocks it. It needs a manifest change and a code check.
 
-| Package | Requirement | Locked | Newest |
+| Package | Manifest requirement | Locked | Newest |
 | --- | --- | --- | --- |
-| `rusty_vp9` | `0.3` | 0.3.0 | 0.4.0 |
-| `rusty_h264-decoder` | `0.17` | 0.17.4 | 1.0.0 |
+| `rusty_h264-decoder` | `0.19` | 0.19.0 | 1.0.0 |
+
+The manifest requirement is the requested version. The locked version is the version that the build uses.
 
 Cordiale also keeps `symphonia` `^0.5.5` as `symphonia05`, together with `symphonia` `^0.6`.
 The 0.5 series decodes MP4 audio that 0.6 refuses.
@@ -68,7 +71,8 @@ The constraints of the Slint crates are the same in 1.19.0 and 1.19.1, unless a 
 | `zbus` 6 | `i-slint-backend-winit` 1.19.1: `^5.14.0`; `accesskit_unix` 0.24.2: `^5.19`; `dark-light` 3.0.0, `secret-service` 5.2.0 and `zbus-secret-service-keyring-store` 1.0.1: 5.x |
 | `atspi` 0.30.0 | `accesskit_unix` 0.24.2: `^0.29` |
 | `secret-service` 6.0.0, `zbus-secret-service-keyring-store` 2.0.0 | `keyring` 4.2.0: store `^1` |
-| `windows` 0.101 for other crates | `cpal` 0.18.2, `i-slint-*`, `fontique` 0.12.0, `accesskit_windows`, `skia-safe`, `wgpu-hal`: 0.62; `sysinfo` 0.40.5: `<0.63` |
+| `windows` 0.101 for other crates | `cpal` 0.18.2, `i-slint-*`, `fontique` 0.12.0, `accesskit_windows`, `skia-safe` 0.157.0, `wgpu-hal`: 0.62; `sysinfo` 0.40.5: `<0.63`; `iana-time-zone` 0.1.65: `windows-core` `<=0.62` |
+| `skia-safe` 0.159.0 (accepts `windows` 0.101) | `i-slint-renderer-skia` 1.19.1: `^0.157.0` |
 | `alsa` 0.12.2 | `cpal` 0.18.2: `^0.11` |
 | `tower-http` 0.7.1 | `reqwest` 0.13.5: `^0.6.8` |
 | `deadpool` 0.13.1 | `wiremock` 0.6.5 (dev only): `^0.12.2` |
@@ -147,6 +151,14 @@ This table gives the current cause and the review trigger.
 | `RUSTSEC-2026-0441`, `pin-utils` 0.1.1 | `spin_on` 0.1.1, from `i-slint-renderer-skia`, `slint-build` and `slint-macros` (also in 1.19.1). | Slint drops `spin_on`, or `spin_on` drops `pin-utils`. |
 | `RUSTSEC-2026-0370` to `0372`, `zvariant`, `zbus_names`, `zvariant_derive` | `zbus` 5.19.0 and `atspi` 0.29.0, from `i-slint-backend-winit`, `accesskit_unix` 0.24.1, `dark-light` 3.0.0 and `keyring` 4.2.0 (through `secret-service`). | A new release of one of these parents. Remove the ignores when all of them use `zbus` 6. |
 
+## Historical decisions
+
+These items explain earlier states. They are not current work.
+
+- The report of 25 December 2026 listed `rusty_vp9` 0.3.0 as behind 0.4.0. The manifest now requests `0.4`, and the lock file has 0.4.0.
+- That report listed `rusty_h264-decoder` 0.17.4. The manifest now requests `0.19`, and the lock file has 0.19.0.
+- That report listed `tokio` 1.55.0 as an allowed update. The lock file now has 1.55.0.
+
 ## How to continue
 
 1. Run the commands in "Commands".
@@ -154,3 +166,4 @@ This table gives the current cause and the review trigger.
 3. When a parent crate has a new release, update the package in `Cargo.lock`.
 4. Change a manifest requirement only if the new release is outside it.
 5. Update this file and the comments in `.cargo/audit.toml`.
+6. Write the new report date and the described commit.
