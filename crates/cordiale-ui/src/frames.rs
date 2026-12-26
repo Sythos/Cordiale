@@ -4932,6 +4932,7 @@ fn handle_notify_list(
         return;
     };
     state.networks.notify_lists = lists;
+    state.networks.notify_lists_received = true;
     push_notify_nicks(state, ui);
 }
 

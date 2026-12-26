@@ -2703,6 +2703,17 @@ export component AppWindow inherits Window {
     in property <int> settings-vhost-state: 0;
     in property <string> settings-vhost-error: "";
     in property <[NotifyRow]> settings-notify-nicks: [];
+    // The network, account session and list generation of those rows. The
+    // network is "" until the list of `settings-network` is on screen.
+    in property <string> settings-notify-network: "";
+    in property <int> settings-notify-session: 0;
+    in property <int> settings-notify-generation: 0;
+    // Set once the server sent the list: only then no rows means empty.
+    in property <bool> settings-notify-loaded: false;
+    // "", "add" or "remove": the last watchlist change that failed.
+    in property <string> settings-notify-error: "";
+    in property <string> settings-notify-error-nick: "";
+    in property <string> settings-notify-error-network: "";
     in-out property <string> new-notify-nick: "";
     in property <[string]> settings-watch-patterns: [];
     // "" or why the server did not confirm the last watchlist request.
@@ -9053,6 +9064,14 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    if settings-network != "" && !settings-notify-loaded : Text {
+                        text: @tr("Waiting for the watch list from the server.");
+                        wrap: word-wrap;
+                    }
+                    if settings-notify-loaded && settings-notify-nicks.length == 0 : Text {
+                        text: @tr("The watch list is empty.");
+                        wrap: word-wrap;
+                    }
                     for row in settings-notify-nicks : HorizontalLayout {
                         spacing: 8px;
 
@@ -9082,12 +9101,15 @@ export component AppWindow inherits Window {
                         CompactButton {
                             text: "➕  " + @tr("Add");
                             a11y-label: @tr("Add");
-                            enabled: settings-network != "";
-                            clicked => {
-                                notify-add-requested(new-notify-nick);
-                                new-notify-nick = "";
-                            }
+                            enabled: settings-network != "" && settings-notify-network == settings-network;
+                            clicked => { notify-add-requested(new-notify-nick); }
                         }
+                    }
+                    if settings-notify-error != "" : Text {
+                        text: settings-notify-error == "add"
+                            ? @tr("Could not add {} to the watch list on {}.", settings-notify-error-nick, settings-notify-error-network)
+                            : @tr("Could not remove {} from the watch list on {}.", settings-notify-error-nick, settings-notify-error-network);
+                        wrap: word-wrap;
                     }
                 }
 

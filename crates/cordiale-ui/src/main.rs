@@ -592,14 +592,20 @@ enum WorkerCommand {
         away_nick_suffix: Option<String>,
     },
     DccAutoAcceptToggle(bool),
+    NotifyAdd {
+        target: NotifyTarget,
+        nick: String,
+    },
+    NotifyRemove {
+        target: NotifyTarget,
+        nick: String,
+    },
     AliasAdd {
         command: String,
         expansion: String,
     },
     AliasRemove(String),
     VhostSelect(String),
-    NotifyAdd(String),
-    NotifyRemove(String),
     WatchPatternAdd(String),
     WatchPatternRemove(String),
     Disconnect,
@@ -1665,6 +1671,9 @@ struct NetworkState {
     /// Presence watchlist nicks per network ID, replaced whole by every
     /// `notify_list` snapshot (sent after join and after each change).
     notify_lists: HashMap<i64, Vec<String>>,
+    /// Set by the first `notify_list` snapshot of the session: before it,
+    /// an empty watchlist is unknown, not empty.
+    notify_lists_received: bool,
     /// Watched-nick presence per network ID, keyed by ASCII-folded nick.
     /// A nick missing here reads as `unknown`.
     presence_by_network: HashMap<i64, HashMap<String, Presence>>,
@@ -2197,6 +2206,7 @@ impl WorkerState {
                 supported_user_modes_by_network: HashMap::new(),
                 umode_view_network: None,
                 notify_lists: HashMap::new(),
+                notify_lists_received: false,
                 presence_by_network: HashMap::new(),
                 peer_away: HashMap::new(),
             },
@@ -2333,6 +2343,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2345,6 +2356,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2364,6 +2376,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2388,6 +2401,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2433,6 +2447,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -3106,10 +3121,11 @@ async fn run_worker(
                                 current_nick.as_deref(),
                             );
                         }
-                        load_identity_settings(&mut state, &ui, &network).await;
-                        state.prefs.settings_network = Some(network);
-                        handle_settings_network_refresh(&mut state, &ui).await;
+                        state.prefs.settings_network = Some(network.clone());
+                        // The watchlist is cached: show it before the reads.
                         push_notify_nicks(&state, &ui);
+                        load_identity_settings(&mut state, &ui, &network).await;
+                        handle_settings_network_refresh(&mut state, &ui).await;
                     }
                     Some(WorkerCommand::IdentitySave(edits)) => {
                         handle_identity_save(&state, &ui, edits).await;
@@ -3172,11 +3188,11 @@ async fn run_worker(
                     // The server answers each change with a full `notify_list`
                     // snapshot; the local edit only avoids a stale row until
                     // it arrives.
-                    Some(WorkerCommand::NotifyAdd(nick)) => {
-                        run_notify_add(&mut state, &ui, nick).await;
+                    Some(WorkerCommand::NotifyAdd { target, nick }) => {
+                        run_notify_add(&mut state, &ui, target, nick).await;
                     }
-                    Some(WorkerCommand::NotifyRemove(nick)) => {
-                        run_notify_remove(&mut state, &ui, nick).await;
+                    Some(WorkerCommand::NotifyRemove { target, nick }) => {
+                        run_notify_remove(&mut state, &ui, target, nick).await;
                     }
                     Some(WorkerCommand::WatchPatternAdd(pattern)) => {
                         run_watch_pattern_add(&mut state, &ui, pattern);
@@ -3242,6 +3258,7 @@ async fn run_worker(
                         state.prefs.foreground = foreground;
                         push_home(&state, &ui);
                         reply_presence::push_reply_presence(&state, &ui);
+                        let _ = ui.upgrade_in_event_loop(|ui| reset_notify_session(&ui));
                         // Like Cicchetto, signing out stops the radio.
                         radio.stop();
                         radio_state.stop();
@@ -3849,6 +3866,7 @@ async fn finish_connect(
             state.panels.dcc_offers.clear();
             state.panels.archive = None;
             state.networks.notify_lists.clear();
+            state.networks.notify_lists_received = false;
             state.networks.presence_by_network.clear();
             state.networks.peer_away.clear();
             state.panels.mentions_bundles.clear();
@@ -3947,6 +3965,7 @@ async fn finish_connect(
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                reset_notify_session(&ui);
                 reset_security_page(&ui);
                 ui.set_security_session(security_session);
                 // No Admin data of an earlier account stays.
@@ -8791,15 +8810,102 @@ async fn handle_vhost_select(
     });
 }
 
+/// Where a watchlist action comes from: the account session, network and
+/// list generation of the rows the user saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotifyTarget {
+    session: i32,
+    network: String,
+    generation: i32,
+}
+
+/// The target of an action on the watchlist on screen. `None` while the
+/// list does not belong to the selected network.
+pub(crate) fn notify_target(ui: &AppWindow) -> Option<NotifyTarget> {
+    let network = ui.get_settings_notify_network();
+    if network.is_empty() || network != ui.get_settings_network() {
+        return None;
+    }
+    Some(NotifyTarget {
+        session: ui.get_settings_notify_session(),
+        network: network.into(),
+        generation: ui.get_settings_notify_generation(),
+    })
+}
+
+/// Drops the watchlist rows and starts a new list generation.
+pub(crate) fn reset_notify_view(ui: &AppWindow) {
+    ui.set_settings_notify_generation(ui.get_settings_notify_generation().wrapping_add(1));
+    ui.set_settings_notify_network("".into());
+    ui.set_settings_notify_loaded(false);
+    ui.set_settings_notify_nicks(slint::ModelRc::default());
+}
+
+/// Like `reset_notify_view`, and drops the draft and error of the account.
+pub(crate) fn reset_notify_session(ui: &AppWindow) {
+    reset_notify_view(ui);
+    ui.set_new_notify_nick("".into());
+    ui.set_settings_notify_error("".into());
+}
+
+/// Shows the watchlist of `network`, unless the user selected another one.
+pub(crate) fn show_notify_rows(
+    ui: &AppWindow,
+    session: i32,
+    network: &str,
+    loaded: bool,
+    rows: Vec<(String, &'static str)>,
+) {
+    if ui.get_settings_network() != network {
+        return;
+    }
+    let rows: Vec<NotifyRow> = rows
+        .into_iter()
+        .map(|(nick, presence)| NotifyRow {
+            nick: nick.into(),
+            presence: presence.into(),
+        })
+        .collect();
+    ui.set_settings_notify_session(session);
+    ui.set_settings_notify_network(network.into());
+    ui.set_settings_notify_loaded(loaded);
+    ui.set_settings_notify_nicks(Rc::new(slint::VecModel::from(rows)).into());
+}
+
+/// Shows the outcome of a watchlist add (`add`) or remove. A failure names
+/// its network and keeps the draft. A success clears the draft only on the
+/// list that sent it.
+pub(crate) fn show_notify_result(
+    ui: &AppWindow,
+    target: &NotifyTarget,
+    add: bool,
+    nick: &str,
+    accepted: bool,
+) {
+    if !accepted {
+        ui.set_settings_notify_error(if add { "add" } else { "remove" }.into());
+        ui.set_settings_notify_error_nick(nick.into());
+        ui.set_settings_notify_error_network(target.network.as_str().into());
+        return;
+    }
+    ui.set_settings_notify_error("".into());
+    if add
+        && ui.get_settings_notify_generation() == target.generation
+        && ui.get_new_notify_nick().trim() == nick
+    {
+        ui.set_new_notify_nick("".into());
+    }
+}
+
 /// Pushes the presence watchlist of the network selected in Settings, each
 /// nick with its last known presence.
 fn push_notify_nicks(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
-    let network_id = state
-        .prefs
-        .settings_network
-        .as_ref()
-        .and_then(|network| state.networks.network_ids.get(network))
-        .copied();
+    let Some(network) = state.prefs.settings_network.clone() else {
+        return;
+    };
+    let network_id = state.networks.network_ids.get(&network).copied();
+    let session = state.conn.security_session;
+    let loaded = network_id.is_some() && state.networks.notify_lists_received;
     let presence = network_id.and_then(|id| state.networks.presence_by_network.get(&id));
     let rows: Vec<(String, &'static str)> = network_id
         .and_then(|id| state.networks.notify_lists.get(&id))
@@ -8815,14 +8921,7 @@ fn push_notify_nicks(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
         .collect();
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        let rows: Vec<NotifyRow> = rows
-            .into_iter()
-            .map(|(nick, presence)| NotifyRow {
-                nick: nick.into(),
-                presence: presence.into(),
-            })
-            .collect();
-        ui.set_settings_notify_nicks(Rc::new(slint::VecModel::from(rows)).into());
+        show_notify_rows(&ui, session, &network, loaded, rows);
     });
 }
 
