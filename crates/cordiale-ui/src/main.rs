@@ -1903,14 +1903,32 @@ struct WorkerState {
     e2e: E2eRuntime,
 }
 
+/// Maximum number of replies the Services console shows and remembers.
+const SERVICE_CONSOLE_LINE_LIMIT: usize = 500;
+
 /// One open Services console. `since_id` is captured before the help
 /// request, so old or delayed scrollback does not appear as a new reply.
+///
+/// `lines` holds at most `SERVICE_CONSOLE_LINE_LIMIT` replies with their
+/// message IDs, and it is the only deduplication state. When a reply leaves
+/// this window, `since_id` rises to its ID. The console then rejects each
+/// reply at or below that ID, also a late reply that it never showed.
 struct ServiceConsoleState {
     network: String,
     service: String,
     since_id: Option<i64>,
-    seen_ids: std::collections::HashSet<i64>,
-    lines: Vec<String>,
+    lines: VecDeque<(i64, String)>,
+}
+
+impl ServiceConsoleState {
+    fn new(network: String, service: String, since_id: Option<i64>) -> Self {
+        Self {
+            network,
+            service,
+            since_id,
+            lines: VecDeque::new(),
+        }
+    }
 }
 
 /// Number of commands the Services console remembers.
@@ -10568,10 +10586,6 @@ fn capture_service_console_notice(
     else {
         return;
     };
-    if console.seen_ids.contains(&id) {
-        return;
-    }
-
     let console = state.service_console.as_mut().expect("checked above");
     let Some(output) = record_service_console_line(console, id, body) else {
         return;
@@ -10590,14 +10604,23 @@ fn record_service_console_line(
     id: i64,
     body: String,
 ) -> Option<String> {
-    if !console.seen_ids.insert(id) {
+    if console.since_id.is_some_and(|since_id| id <= since_id)
+        || console.lines.iter().any(|(known_id, _)| *known_id == id)
+    {
         return None;
     }
-    console.lines.push(body);
-    if console.lines.len() > 500 {
-        console.lines.remove(0);
+    console.lines.push_back((id, body));
+    while console.lines.len() > SERVICE_CONSOLE_LINE_LIMIT {
+        if let Some((old_id, _)) = console.lines.pop_front() {
+            console.since_id = console.since_id.max(Some(old_id));
+        }
     }
-    Some(console.lines.join("\n"))
+    let bodies: Vec<&str> = console
+        .lines
+        .iter()
+        .map(|(_, body)| body.as_str())
+        .collect();
+    Some(bodies.join("\n"))
 }
 
 /// Clear the console draft only when success confirms the text still matches

@@ -397,13 +397,7 @@ fn only_send_starts_an_upload() {
 
 #[test]
 fn services_console_captures_only_fresh_notices_from_its_service() {
-    let console = ServiceConsoleState {
-        network: "libera".into(),
-        service: "NickServ".into(),
-        since_id: Some(40),
-        seen_ids: std::collections::HashSet::new(),
-        lines: Vec::new(),
-    };
+    let console = ServiceConsoleState::new("libera".into(), "NickServ".into(), Some(40));
     let casemapping = cordiale_core::isupport::CaseMapping::Rfc1459;
     let reply = serde_json::json!({
         "id": 41,
@@ -468,13 +462,7 @@ fn services_console_captures_only_fresh_notices_from_its_service() {
 
 #[test]
 fn services_console_does_not_append_the_same_message_twice() {
-    let mut console = ServiceConsoleState {
-        network: "libera".into(),
-        service: "ChanServ".into(),
-        since_id: None,
-        seen_ids: std::collections::HashSet::new(),
-        lines: Vec::new(),
-    };
+    let mut console = ServiceConsoleState::new("libera".into(), "ChanServ".into(), None);
     assert_eq!(
         record_service_console_line(&mut console, 71, "First line".into()),
         Some("First line".into())
@@ -483,7 +471,56 @@ fn services_console_does_not_append_the_same_message_twice() {
         record_service_console_line(&mut console, 71, "Duplicate line".into()),
         None
     );
-    assert_eq!(console.lines, vec!["First line".to_string()]);
+    assert_eq!(
+        console.lines,
+        VecDeque::from([(71, "First line".to_string())])
+    );
+}
+
+#[test]
+fn services_console_bounds_its_deduplication_state() {
+    let mut console = ServiceConsoleState::new("libera".into(), "ChanServ".into(), None);
+    let total = 5_000;
+    for id in 1..=total {
+        assert!(record_service_console_line(&mut console, id, format!("line {id}")).is_some());
+        assert!(console.lines.len() <= SERVICE_CONSOLE_LINE_LIMIT);
+    }
+    let oldest_kept = total - SERVICE_CONSOLE_LINE_LIMIT as i64 + 1;
+    assert_eq!(console.lines.len(), SERVICE_CONSOLE_LINE_LIMIT);
+    assert_eq!(console.since_id, Some(oldest_kept - 1));
+
+    // Duplicates in the window and replays of removed IDs add nothing.
+    for id in [total, oldest_kept, oldest_kept - 1, 1] {
+        assert_eq!(
+            record_service_console_line(&mut console, id, "again".into()),
+            None,
+            "{id}"
+        );
+    }
+    assert_eq!(console.lines.len(), SERVICE_CONSOLE_LINE_LIMIT);
+
+    // A new console starts with no deduplication state.
+    let mut console = ServiceConsoleState::new("libera".into(), "ChanServ".into(), None);
+    assert_eq!(
+        record_service_console_line(&mut console, 1, "First line".into()),
+        Some("First line".into())
+    );
+}
+
+#[test]
+fn services_console_accepts_out_of_order_replies_above_the_removed_ids() {
+    let mut console = ServiceConsoleState::new("libera".into(), "ChanServ".into(), None);
+    let limit = SERVICE_CONSOLE_LINE_LIMIT as i64;
+    // Even IDs only, so that unseen IDs exist below and above the limit.
+    for index in 1..=limit + 1 {
+        assert!(record_service_console_line(&mut console, index * 2, "line".into()).is_some());
+    }
+    assert_eq!(console.since_id, Some(2));
+    assert_eq!(
+        record_service_console_line(&mut console, 1, "too old".into()),
+        None
+    );
+    assert!(record_service_console_line(&mut console, 7, "late".into()).is_some());
 }
 
 #[test]
