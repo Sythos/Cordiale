@@ -3692,6 +3692,7 @@ async fn run_worker(
                     Some(SessionEvent::CommandFailed { message_ref, failure }) => {
                         state.panels.side_whois.fail(&message_ref);
                         state.conn.command_requests.fail(&message_ref, failure);
+                        fail_watchlist_request(&mut state, &ui, &message_ref, failure);
                     }
                     Some(SessionEvent::JoinRefused { reason }) => {
                         // Stopped for good: retrying the same topics can't work.

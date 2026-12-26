@@ -4,10 +4,14 @@
 
 //! The keyword watchlist follows the server: each `add`, `del` and `list`
 //! push is tracked, and only an `ok` reply changes the local patterns. A
-//! request without a reply expires, and its late reply is ignored.
+//! request without a reply expires, and its late reply is ignored. A request
+//! goes out on the connection that accepted it, before its deadline, or not
+//! at all.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
+
+use cordiale_core::session::CommandFailure;
 
 use super::*;
 
@@ -64,15 +68,21 @@ pub(crate) struct WatchlistRequests {
 }
 
 impl WatchlistRequests {
-    pub(crate) fn track(&mut self, message_ref: String, now: Instant) {
+    pub(crate) fn track(&mut self, message_ref: String, deadline: Instant) {
         self.sent += 1;
         self.pending.insert(
             message_ref,
             PendingRequest {
                 order: self.sent,
-                deadline: now + WATCHLIST_REPLY_TIMEOUT,
+                deadline,
             },
         );
+    }
+
+    /// Drops the request that the session could not send. Returns whether it
+    /// still waited, so that each request has one report.
+    pub(crate) fn fail(&mut self, message_ref: &str) -> bool {
+        self.pending.remove(message_ref).is_some()
     }
 
     /// Reads the reply with `message_ref`. `None` when the ref is not a
@@ -162,15 +172,48 @@ pub(crate) fn send_watchlist_request(
     payload: Value,
 ) {
     let (Some(session), Some(identifier)) = (&state.conn.session, &state.conn.identifier) else {
-        show_watchlist_error(ui, Some(WatchlistFailure::ConnectionLost));
-        let _ = ui.upgrade_in_event_loop(|ui| {
-            ui.set_status_kind("watchlist-connection-lost".into());
-        });
+        report_watchlist_failure(ui, WatchlistFailure::ConnectionLost);
         return;
     };
-    let message_ref =
-        session.send_tracked_command(format!("grappa:user:{identifier}"), "watchlist", payload);
-    state.prefs.watchlist.track(message_ref, Instant::now());
+    // The session and the tracker use the same deadline.
+    let deadline = Instant::now() + WATCHLIST_REPLY_TIMEOUT;
+    let topic = format!("grappa:user:{identifier}");
+    match session.send_request_until(topic, "watchlist", payload, deadline) {
+        Ok(message_ref) => state.prefs.watchlist.track(message_ref, deadline),
+        Err(_) => report_watchlist_failure(ui, WatchlistFailure::ConnectionLost),
+    }
+}
+
+/// Shows `failure` in the watchlist settings and in the status bar.
+fn report_watchlist_failure(ui: &slint::Weak<AppWindow>, failure: WatchlistFailure) {
+    show_watchlist_error(ui, Some(failure));
+    let status = match failure {
+        WatchlistFailure::NoReply => "watchlist-no-reply",
+        // A refusal comes in a reply, which `handle_frame` reports.
+        WatchlistFailure::ConnectionLost | WatchlistFailure::Refused => "watchlist-connection-lost",
+    };
+    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_kind(status.into()));
+}
+
+/// The session could not send the request `message_ref`. A ref of another
+/// command changes nothing.
+pub(crate) fn fail_watchlist_request(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    message_ref: &str,
+    failure: CommandFailure,
+) {
+    if !state.prefs.watchlist.fail(message_ref) {
+        return;
+    }
+    persistence::log_line(&format!("watchlist request not sent: {failure:?}"));
+    let failure = match failure {
+        CommandFailure::Expired => WatchlistFailure::NoReply,
+        CommandFailure::NotConnected | CommandFailure::NotJoined | CommandFailure::SendFailed => {
+            WatchlistFailure::ConnectionLost
+        }
+    };
+    report_watchlist_failure(ui, failure);
 }
 
 /// Reports the requests that got no reply in time.
@@ -181,10 +224,7 @@ pub(crate) fn expire_watchlist_requests(
 ) {
     if state.prefs.watchlist.expire(now) {
         persistence::log_line("watchlist request got no reply in time");
-        show_watchlist_error(ui, Some(WatchlistFailure::NoReply));
-        let _ = ui.upgrade_in_event_loop(|ui| {
-            ui.set_status_kind("watchlist-no-reply".into());
-        });
+        report_watchlist_failure(ui, WatchlistFailure::NoReply);
     }
 }
 
@@ -212,31 +252,145 @@ pub(crate) fn report_lost_watchlist_requests(state: &mut WorkerState, ui: &slint
 #[cfg(test)]
 mod tests {
     use cordiale_core::phoenix::PhoenixMessage;
+    use cordiale_core::session::SessionEvent;
     use cordiale_core::slash::SlashCommand;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
 
-    /// A state with the patterns `["old"]` and a session. The session task
-    /// never runs, and the runtime stays alive for the whole test.
-    fn watch_state() -> (tokio::runtime::Runtime, WorkerState) {
+    /// What the mock server sees.
+    struct Server {
+        /// The payload of each `watchlist` push.
+        pushes: mpsc::UnboundedReceiver<Value>,
+        /// Closes the current connection.
+        close: mpsc::UnboundedSender<()>,
+        events: mpsc::UnboundedReceiver<SessionEvent>,
+    }
+
+    /// A mock Grappa that acknowledges every join and reports each
+    /// `watchlist` push. It gives no reply to the push.
+    async fn mock_server(
+        listener: tokio::net::TcpListener,
+        pushes: mpsc::UnboundedSender<Value>,
+        mut close: mpsc::UnboundedReceiver<()>,
+    ) {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            #[allow(clippy::result_large_err)]
+            let select_phoenix =
+                |_request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+                    response.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        HeaderValue::from_static("phoenix"),
+                    );
+                    Ok(response)
+                };
+            let mut socket = tokio_tungstenite::accept_hdr_async(stream, select_phoenix)
+                .await
+                .expect("handshake");
+            loop {
+                let message = tokio::select! {
+                    // A dropped sender keeps the connection open.
+                    Some(()) = close.recv() => break,
+                    message = socket.next() => message,
+                };
+                let Some(Ok(Message::Text(text))) = message else {
+                    break;
+                };
+                let frame = PhoenixMessage::from_json(text.as_str()).expect("frame");
+                if frame.event == "watchlist" {
+                    let _ = pushes.send(frame.payload);
+                    continue;
+                }
+                if frame.event != "phx_join" {
+                    continue;
+                }
+                let reply = PhoenixMessage {
+                    join_ref: frame.join_ref,
+                    message_ref: frame.message_ref,
+                    topic: frame.topic,
+                    event: "phx_reply".to_string(),
+                    payload: serde_json::json!({"status": "ok", "response": {}}),
+                };
+                let _ = socket
+                    .send(Message::from(reply.to_json().expect("json")))
+                    .await;
+            }
+        }
+    }
+
+    /// Reads the session events up to the first one that `wanted` accepts.
+    fn wait_for(
+        runtime: &tokio::runtime::Runtime,
+        server: &mut Server,
+        wanted: fn(&SessionEvent) -> bool,
+    ) {
+        runtime.block_on(async {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(10), server.events.recv())
+                    .await
+                    .expect("a session event in time")
+                    .expect("the session is open");
+                if wanted(&event) {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn next_push(runtime: &tokio::runtime::Runtime, server: &mut Server) -> Value {
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), server.pushes.recv())
+                .await
+                .expect("a push in time")
+                .expect("server alive")
+        })
+    }
+
+    /// A state with the patterns `["old"]` and a connected session. The
+    /// session task and the server run only inside `block_on`.
+    fn watch_server_state() -> (tokio::runtime::Runtime, WorkerState, Server) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("test runtime");
-        let (handle, _events) = {
-            let _guard = runtime.enter();
-            spawn_session(
-                "ws://127.0.0.1:1/socket".to_string(),
-                "test-token".to_string(),
-                "alice".to_string(),
-            )
+        let (pushes_tx, pushes) = mpsc::unbounded_channel();
+        let (close, close_rx) = mpsc::unbounded_channel();
+        let (handle, events) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let url = format!(
+                "ws://{}/socket/websocket",
+                listener.local_addr().expect("address")
+            );
+            tokio::spawn(mock_server(listener, pushes_tx, close_rx));
+            spawn_session(url, "test-token".to_string(), "alice".to_string())
+        });
+        let mut server = Server {
+            pushes,
+            close,
+            events,
         };
+        wait_for(&runtime, &mut server, |event| {
+            matches!(event, SessionEvent::Connected { .. })
+        });
         let mut state = WorkerState::new();
         state.conn.client = Some(GrappaClient::new("http://127.0.0.1:1"));
         state.conn.token = Some("test-token".to_string());
         state.conn.identifier = Some("alice".to_string());
         state.conn.session = Some(handle);
         state.prefs.watch_patterns = vec!["old".to_string()];
+        (runtime, state, server)
+    }
+
+    /// Like `watch_server_state`, for a test that does not use the server.
+    fn watch_state() -> (tokio::runtime::Runtime, WorkerState) {
+        let (runtime, state, _server) = watch_server_state();
         (runtime, state)
     }
 
@@ -396,6 +550,38 @@ mod tests {
     }
 
     #[test]
+    fn a_send_failure_ends_the_request_once() {
+        let (runtime, mut state) = watch_state();
+        let ui = slint::Weak::<AppWindow>::default();
+        run_watch_pattern_add(&mut state, &ui, "rust".to_string());
+        fail_watchlist_request(&mut state, &ui, "t1", CommandFailure::SendFailed);
+        assert_eq!(state.prefs.watchlist.next_deadline(), None);
+        assert!(!state.prefs.watchlist.fail("t1"));
+        reply(&runtime, &mut state, "t1", ok(&["rust", "old"]));
+        assert_eq!(state.prefs.watch_patterns, ["old"]);
+    }
+
+    #[test]
+    fn a_change_made_offline_is_not_sent_after_the_reconnect() {
+        let (runtime, mut state, mut server) = watch_server_state();
+        let ui = slint::Weak::<AppWindow>::default();
+        server.close.send(()).expect("server alive");
+        wait_for(&runtime, &mut server, |event| {
+            matches!(event, SessionEvent::Disconnected { .. })
+        });
+        run_watch_pattern_add(&mut state, &ui, "offline".to_string());
+        assert_eq!(state.prefs.watchlist.next_deadline(), None);
+
+        // An early reconnect: a new change works, the old one does not go out.
+        wait_for(&runtime, &mut server, |event| {
+            matches!(event, SessionEvent::Connected { .. })
+        });
+        run_watch_pattern_add(&mut state, &ui, "online".to_string());
+        assert_eq!(next_push(&runtime, &mut server)["pattern"], "online");
+        assert!(server.pushes.try_recv().is_err());
+    }
+
+    #[test]
     fn an_older_reply_never_replaces_a_newer_list() {
         let now = Instant::now();
         let mut requests = WatchlistRequests::default();
@@ -417,8 +603,8 @@ mod tests {
         let start = Instant::now();
         let later = start + Duration::from_secs(1);
         let mut requests = WatchlistRequests::default();
-        requests.track("t1".to_string(), start);
-        requests.track("t2".to_string(), later);
+        requests.track("t1".to_string(), start + WATCHLIST_REPLY_TIMEOUT);
+        requests.track("t2".to_string(), later + WATCHLIST_REPLY_TIMEOUT);
         assert!(!requests.expire(start));
         assert!(requests.expire(start + WATCHLIST_REPLY_TIMEOUT));
         assert_eq!(
