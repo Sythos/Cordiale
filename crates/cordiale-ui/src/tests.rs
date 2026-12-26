@@ -23906,6 +23906,96 @@ fn a_revoked_session_empties_the_admin_view() {
     end_admin_session(|ui| show_revoked_session(ui, "reauthentication-required"));
 }
 
+/// Runs `end` on a window that shows a pairing offer.
+fn end_session_with_pairing_offer(end: impl FnOnce(&AppWindow)) {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    ui.set_screen("connected".into());
+    apply_offer_dialog(&ui, true);
+    assert!(ui.get_e2e_pair_offer_visible());
+
+    end(&ui);
+
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::Disconnect)
+    ));
+    assert_eq!(ui.get_screen(), "connect");
+    assert!(!ui.get_e2e_pair_offer_visible());
+    // A request that was still queued does not show the offer again.
+    apply_offer_dialog(&ui, true);
+    assert!(!ui.get_e2e_pair_offer_visible());
+    // The next sign-in does not show the old offer.
+    ui.set_screen("connected".into());
+    assert!(!ui.get_e2e_pair_offer_visible());
+}
+
+#[test]
+fn signing_out_closes_the_pairing_offer() {
+    end_session_with_pairing_offer(|ui| ui.invoke_disconnect_requested());
+}
+
+#[test]
+fn a_revoked_session_closes_the_pairing_offer() {
+    end_session_with_pairing_offer(|ui| show_revoked_session(ui, "reauthentication-required"));
+}
+
+#[test]
+fn a_pairing_offer_closes_without_the_worker_and_can_be_answered() {
+    use slint::platform::WindowEvent;
+
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    // No worker reads the commands, as for a session without a token.
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_passkey_callbacks(&ui, &worker_tx);
+    ui.set_screen("connected".into());
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(900., 600.));
+    let settle = || {
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            ui.window().take_snapshot().unwrap();
+        }
+    };
+
+    apply_offer_dialog(&ui, true);
+    ui.invoke_dismiss_pair_offer();
+    assert!(!ui.get_e2e_pair_offer_visible());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::E2ePairOffer(false))
+    ));
+
+    apply_offer_dialog(&ui, true);
+    settle();
+    let escape: slint::SharedString = slint::platform::Key::Escape.into();
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: escape.clone(),
+    });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: escape });
+    assert!(!ui.get_e2e_pair_offer_visible());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::E2ePairOffer(false))
+    ));
+
+    apply_offer_dialog(&ui, true);
+    ui.invoke_accept_pair_offer();
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::E2ePairOffer(true))
+    ));
+}
+
 /// Opens the Services console of `session` with a reply and an unsent command.
 fn fill_service_console(ui: &AppWindow, session: &str) {
     reset_identity_view(ui, session);
