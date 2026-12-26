@@ -2140,7 +2140,8 @@ below follows its design, not shipped code. Check it again when Cicchetto ships.
   A click on the link of a file row is the only way to start a download: Cordiale never fetches a
   URL from a message by itself, and a link that no locked row holds keeps the normal link path.
 - **Download limits (issue 1176).** Cordiale downloads a plain file of at most 256 MiB
-  (`MAX_DOWNLOAD_BYTES`). A larger file gives `e2e-file-too-large`. At most 4 downloads run at once.
+  (`MAX_DOWNLOAD_BYTES`). A larger file gives `e2e-file-too-large`. This limit does not apply to the
+  check of an own upload (`FileDescriptor::validate_upload`). At most 4 downloads run at once.
   Each one counts twice its ciphertext length in a shared memory budget, which holds one file of the
   largest size. Over a limit, the status is `e2e-file-busy`. A second click on a file in progress
   does nothing. A disconnect, a new sign-in or the close of the media viewer stops the downloads.
