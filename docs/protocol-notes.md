@@ -1426,14 +1426,14 @@ The event inventory has 66 kinds (with `e2e_incoming` and
 ## E2E protocollo 59: messaggio in arrivo (§4l)
 
 Il server invia `e2e_incoming` e `e2e_incoming_lost` solo a un client che
-dichiara `client_proto=59` o più; Cordiale dichiara 68 (`CLIENT_PROTOCOL_VERSION`). I protocolli 56-58
+dichiara `client_proto=59` o più; Cordiale dichiara 70 (`CLIENT_PROTOCOL_VERSION`). I protocolli 56-58
 aggiungono campi e la rotta di upload cifrato, che Cordiale usa dalla v58 (sezione «E2E files: v58»).
 La dichiarazione è corretta perché Cordiale legge il campo `channel` (v63), usa la porta di invio dei canali
 (v62), gestisce `422 no_query_window` (v65, sezione «Cursore di lettura di una query chiusa») e
 `not_registered` (v68, section "Protocol 68"). Il
 protocollo 64 (`keep_nick`, evento `keep_nick_changed`) è ignorato: un evento sconosciuto non cambia stato. Il protocollo 60 non porta nulla che Cordiale legga. La rotta dei conteggi dei comandi (v61) e i
 campi di indirizzo di `whois_bundle` (v62) non sono usati: sono campi o rotte facoltativi, ignorati.
-Il test `client_declares_protocol_68_with_the_channel_rows` (`protocol.rs`) fissa questi valori.
+Il test `client_declares_protocol_70_with_the_channel_rows` (`protocol.rs`) fissa questi valori.
 
 - `e2e_incoming` (`network`, `from`, `from_did`, `to`, `msgid`) arriva una volta
   per un PKMSG o MSG su più righe, mai per uno su una riga. `to` è un id
