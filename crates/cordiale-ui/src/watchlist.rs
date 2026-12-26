@@ -547,7 +547,7 @@ mod tests {
     }
 
     /// The state of account B right after the sign-in that follows account A.
-    fn second_account_state() -> (tokio::runtime::Runtime, WorkerState) {
+    fn fresh_watch_state() -> (tokio::runtime::Runtime, WorkerState) {
         let (runtime, mut state) = watch_state();
         state.prefs.watch_patterns.clear();
         state.prefs.watchlist = WatchlistRequests::default();
@@ -559,18 +559,18 @@ mod tests {
         let ui = slint::Weak::<AppWindow>::default();
 
         // A late reply of account A, for a request that B did not send.
-        let (runtime, mut state) = second_account_state();
+        let (runtime, mut state) = fresh_watch_state();
         reply(&runtime, &mut state, "t1", ok(&["alpha"]));
         assert!(state.prefs.watch_patterns.is_empty());
 
         // Refused.
-        let (runtime, mut state) = second_account_state();
+        let (runtime, mut state) = fresh_watch_state();
         request_watch_patterns(&mut state, &ui);
         reply(&runtime, &mut state, "t1", refused());
         assert!(state.prefs.watch_patterns.is_empty());
 
         // Timed out, then answered late.
-        let (runtime, mut state) = second_account_state();
+        let (runtime, mut state) = fresh_watch_state();
         request_watch_patterns(&mut state, &ui);
         let deadline = state.prefs.watchlist.next_deadline().expect("pending");
         expire_watchlist_requests(&mut state, &ui, deadline);
@@ -578,7 +578,7 @@ mod tests {
         assert!(state.prefs.watch_patterns.is_empty());
 
         // Lost with the connection.
-        let (_runtime, mut state) = second_account_state();
+        let (_runtime, mut state) = fresh_watch_state();
         request_watch_patterns(&mut state, &ui);
         lose_watchlist_requests(&mut state, &ui);
         assert!(state.prefs.watch_patterns.is_empty());
