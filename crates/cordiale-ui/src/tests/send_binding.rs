@@ -52,7 +52,13 @@ fn composer(state: &WorkerState) -> (AppWindow, Queue) {
     let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
     ui_callbacks::register_channel_callbacks(&ui, &worker_tx);
     (ui, worker_rx)
 }
@@ -63,12 +69,16 @@ fn handle_next_send(state: &mut WorkerState, queue: &mut Queue) {
         body,
         context,
         composer,
+        aliases,
+        ..
     }) = queue.try_recv()
     else {
         panic!("a send must be queued");
     };
     let ui = slint::Weak::<AppWindow>::default();
-    network_test_runtime().block_on(handle_send_request(state, &ui, body, context, composer));
+    network_test_runtime().block_on(handle_send_request(
+        state, &ui, body, context, composer, aliases,
+    ));
 }
 
 fn pending_reply() -> reply_presence::ReplyContext {

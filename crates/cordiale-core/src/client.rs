@@ -64,13 +64,13 @@ use crate::profile::{
     PerformView, VhostSelectionRequest, VhostSettingsView,
 };
 use crate::rest::{
-    AccountLanguage, ActiveThemePair, ArchiveEntry, ArchiveResponse, BootResponse, ConfigResponse,
-    DirectoryPage, DisplayPrefs, E2eConsentLine, E2eRequest, E2eRequestCreate, E2eRequestList,
-    E2eSendRequest, FeaturedChannel, FeaturedChannelsResponse, LoginRequest, LoginResponse,
-    MeResponse, MessageCountResponse, PasskeyAssertion, PasskeyCreationOptions, PasskeyCredential,
-    PasskeyMode, PasskeyOptions, PasskeyRequestOptions, PasskeyStatus, PasskeySummary,
-    PasswordlessRecovery, SendMessageRequest, ShareTokenMint, ThemeIndex, ThemeWire,
-    UploadResponse,
+    display_prefs_map, AccountLanguage, ActiveThemePair, ArchiveEntry, ArchiveResponse,
+    BootResponse, ConfigResponse, DirectoryPage, DisplayPrefs, E2eConsentLine, E2eRequest,
+    E2eRequestCreate, E2eRequestList, E2eSendRequest, FeaturedChannel, FeaturedChannelsResponse,
+    LoginRequest, LoginResponse, MeResponse, MessageCountResponse, PasskeyAssertion,
+    PasskeyCreationOptions, PasskeyCredential, PasskeyMode, PasskeyOptions, PasskeyRequestOptions,
+    PasskeyStatus, PasskeySummary, PasswordlessRecovery, SendMessageRequest, ShareTokenMint,
+    ThemeIndex, ThemeWire, UploadResponse,
 };
 
 /// Refuses a history target that is never a complete channel name, so no
@@ -172,6 +172,8 @@ pub enum GrappaClientError {
     TooLarge {
         limit: usize,
     },
+    /// A successful reply without the shape that the call needs.
+    InvalidResponse(&'static str),
 }
 
 impl GrappaClientError {
@@ -183,7 +185,9 @@ impl GrappaClientError {
     pub fn status(&self) -> Option<StatusCode> {
         match self {
             GrappaClientError::Http(err) => err.status(),
-            GrappaClientError::InvalidUrl(_) | GrappaClientError::TooLarge { .. } => None,
+            GrappaClientError::InvalidUrl(_)
+            | GrappaClientError::TooLarge { .. }
+            | GrappaClientError::InvalidResponse(_) => None,
             GrappaClientError::Rejected { status, .. } => Some(*status),
         }
     }
@@ -1861,18 +1865,31 @@ impl GrappaClient {
         &self,
         token: &str,
     ) -> Result<DisplayPrefs, GrappaClientError> {
+        let body = self.display_prefs_body(token).await?;
+        let prefs = display_prefs_map(&body).cloned().unwrap_or_default();
+        Ok(serde_json::from_value(Value::Object(prefs)).unwrap_or_default())
+    }
+
+    /// The reply of `GET /me/settings/display-prefs`, for every read and
+    /// save. Grappa wraps the prefs: `{"display_prefs": {...}, "persisted":
+    /// bool}`. A reply without a preference object is an error.
+    async fn display_prefs_body(&self, token: &str) -> Result<Value, GrappaClientError> {
         let url = format!("{}/me/settings/display-prefs", self.base_url);
-        let response = self
+        let body = self
             .http
             .get(url)
             .bearer_auth(token)
             .send()
             .await?
-            .error_for_status()?;
-        // Grappa wraps the prefs: `{"display_prefs": {...}, "persisted": bool}`.
-        let body = response.json::<Value>().await?;
-        let prefs = body.get("display_prefs").cloned().unwrap_or(body);
-        Ok(serde_json::from_value(prefs).unwrap_or_default())
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        if display_prefs_map(&body).is_none() {
+            return Err(GrappaClientError::InvalidResponse(
+                "no display preference object",
+            ));
+        }
+        Ok(body)
     }
 
     /// `PUT /me/settings/display-prefs` — only the fields set on `prefs` are
@@ -1887,6 +1904,7 @@ impl GrappaClient {
             if let Ok(Value::Object(changes)) = serde_json::to_value(prefs) {
                 merged.extend(changes);
             }
+            Ok(())
         })
         .await
     }
@@ -1896,16 +1914,7 @@ impl GrappaClient {
         &self,
         token: &str,
     ) -> Result<AccountLanguage, GrappaClientError> {
-        let url = format!("{}/me/settings/display-prefs", self.base_url);
-        let body = self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
+        let body = self.display_prefs_body(token).await?;
         Ok(AccountLanguage::from_response(&body))
     }
 
@@ -1918,6 +1927,7 @@ impl GrappaClient {
     ) -> Result<(), GrappaClientError> {
         self.put_display_prefs_merged(token, |merged| {
             merged.insert("language".to_string(), Value::from(code));
+            Ok(())
         })
         .await
     }
@@ -1928,16 +1938,7 @@ impl GrappaClient {
         &self,
         token: &str,
     ) -> Result<PresencePins, GrappaClientError> {
-        let url = format!("{}/me/settings/display-prefs", self.base_url);
-        let body = self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
+        let body = self.display_prefs_body(token).await?;
         Ok(PresencePins::from_response(&body))
     }
 
@@ -1951,12 +1952,18 @@ impl GrappaClient {
         self.put_display_prefs_merged(token, |merged| {
             let mut filter = match merged.get("presence_filter") {
                 Some(Value::Object(map)) => map.clone(),
-                _ => serde_json::Map::new(),
+                None | Some(Value::Null) => serde_json::Map::new(),
+                Some(_) => {
+                    return Err(GrappaClientError::InvalidResponse(
+                        "presence_filter is not an object",
+                    ))
+                }
             };
             for (key, pref) in pins {
                 filter.insert(key.clone(), Value::from(pref.as_str()));
             }
             merged.insert("presence_filter".to_string(), Value::Object(filter));
+            Ok(())
         })
         .await
     }
@@ -1968,23 +1975,12 @@ impl GrappaClient {
     async fn put_display_prefs_merged(
         &self,
         token: &str,
-        change: impl FnOnce(&mut serde_json::Map<String, Value>),
+        change: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<(), GrappaClientError>,
     ) -> Result<(), GrappaClientError> {
+        let current = self.display_prefs_body(token).await?;
+        let mut merged = display_prefs_map(&current).cloned().unwrap_or_default();
+        change(&mut merged)?;
         let url = format!("{}/me/settings/display-prefs", self.base_url);
-        let current = self
-            .http
-            .get(&url)
-            .bearer_auth(token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await?;
-        let mut merged = match current.get("display_prefs") {
-            Some(Value::Object(map)) => map.clone(),
-            _ => serde_json::Map::new(),
-        };
-        change(&mut merged);
         self.http
             .put(url)
             .bearer_auth(token)
@@ -6697,6 +6693,137 @@ mod tests {
             .update_display_prefs("abc123", &prefs)
             .await
             .expect("update_display_prefs");
+    }
+
+    /// Serves `reply` as it is and expects `puts` `PUT` requests.
+    async fn display_prefs_reply(reply: Value, puts: u64) -> MockServer {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/me/settings/display-prefs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/me/settings/display-prefs"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(puts)
+            .mount(&mock_server)
+            .await;
+        mock_server
+    }
+
+    #[tokio::test]
+    async fn every_save_keeps_all_keys_of_both_reply_shapes() {
+        let stored = serde_json::json!({
+            "language": "it",
+            "bold_mentions": "not a boolean",
+            "new_key": {"nested": [1]},
+            "presence_filter": {"libera #other": "hide"}
+        });
+        let wrapped = serde_json::json!({"display_prefs": stored, "persisted": true});
+        let pins = BTreeMap::from([("libera #rust".to_string(), PresencePref::Show)]);
+        let prefs = DisplayPrefs {
+            colored_nicklist: Some(true),
+            ..DisplayPrefs::default()
+        };
+
+        for reply in [stored.clone(), wrapped] {
+            let mock_server = display_prefs_reply(reply, 3).await;
+            let client = GrappaClient::new(mock_server.uri());
+            client.update_display_prefs("tok", &prefs).await.expect("a");
+            client
+                .update_account_language("tok", "fr")
+                .await
+                .expect("b");
+            client.put_presence_pins("tok", &pins).await.expect("c");
+
+            let sent: Vec<Value> = mock_server
+                .received_requests()
+                .await
+                .expect("requests")
+                .iter()
+                .filter(|request| request.method.as_str() == "PUT")
+                .map(|request| serde_json::from_slice(&request.body).expect("json"))
+                .collect();
+            let mut nicklist = stored.clone();
+            nicklist["colored_nicklist"] = Value::from(true);
+            let mut language = stored.clone();
+            language["language"] = Value::from("fr");
+            let mut filter = stored.clone();
+            filter["presence_filter"]["libera #rust"] = Value::from("show");
+            assert_eq!(
+                sent,
+                [nicklist, language, filter].map(|map| serde_json::json!({"display_prefs": map}))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_on_a_valid_empty_object_sends_only_the_change() {
+        for reply in [
+            serde_json::json!({}),
+            serde_json::json!({"display_prefs": {}, "persisted": false}),
+        ] {
+            let mock_server = display_prefs_reply(reply, 1).await;
+            GrappaClient::new(mock_server.uri())
+                .update_account_language("tok", "fr")
+                .await
+                .expect("update");
+            let requests = mock_server.received_requests().await.expect("requests");
+            let sent: Value = serde_json::from_slice(&requests[1].body).expect("json");
+            assert_eq!(
+                sent,
+                serde_json::json!({"display_prefs": {"language": "fr"}})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_reply_sends_no_put() {
+        let pins = BTreeMap::from([("libera #rust".to_string(), PresencePref::Show)]);
+        for reply in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!("prefs"),
+            serde_json::json!({"display_prefs": null}),
+            serde_json::json!({"display_prefs": "all"}),
+            serde_json::json!({"display_prefs": []}),
+            serde_json::json!({"persisted": true}),
+            serde_json::json!({"error": "unavailable"}),
+        ] {
+            let mock_server = display_prefs_reply(reply.clone(), 0).await;
+            let client = GrappaClient::new(mock_server.uri());
+            let results = [
+                client
+                    .update_display_prefs("tok", &DisplayPrefs::default())
+                    .await,
+                client.update_account_language("tok", "fr").await,
+                client.put_presence_pins("tok", &pins).await,
+                client.fetch_display_prefs("tok").await.map(drop),
+                client.fetch_account_language("tok").await.map(drop),
+                client.fetch_presence_pins("tok").await.map(drop),
+            ];
+            for result in results {
+                assert!(
+                    matches!(result, Err(GrappaClientError::InvalidResponse(_))),
+                    "a call accepts the invalid reply {reply}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn put_presence_pins_does_not_replace_a_filter_of_the_wrong_type() {
+        let mock_server = display_prefs_reply(
+            serde_json::json!({"display_prefs": {"presence_filter": "all"}}),
+            0,
+        )
+        .await;
+        let pins = BTreeMap::from([("libera #rust".to_string(), PresencePref::Show)]);
+        let result = GrappaClient::new(mock_server.uri())
+            .put_presence_pins("tok", &pins)
+            .await;
+        assert!(matches!(result, Err(GrappaClientError::InvalidResponse(_))));
     }
 
     /// Runs two single-field updates in the given order against a server

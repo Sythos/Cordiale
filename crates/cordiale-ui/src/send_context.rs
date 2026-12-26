@@ -73,12 +73,13 @@ pub(crate) async fn handle_send_request(
     body: String,
     context: SendContext,
     composer: bool,
+    aliases: Option<Aliases>,
 ) {
     if !context.matches(state) {
         refuse_stale_send(state, ui, body, context, composer);
         return;
     }
-    handle_send_message(state, ui, body).await;
+    handle_send_message(state, ui, body, aliases).await;
     if composer {
         // The source window, also when the command opened another one.
         let key = context.key();

@@ -42,6 +42,7 @@ pub(crate) async fn handle_select_query(
     state.windows.current_query = true;
     state.windows.current_query_ready = state.transcript.query_ready.contains(&identity);
     open_window(state, &key);
+    publish_attach_target(state, ui);
     // Before the history requests below, so the side column does not wait.
     sync_side_whois(state, ui);
     push_offline_mention_badge(state, ui);
@@ -554,6 +555,8 @@ pub(crate) fn reset_query_session_readiness(state: &mut WorkerState) {
     state.transcript.query_joined.clear();
     state.transcript.query_ready.clear();
     state.windows.current_query_ready = false;
+    // An attachment that waits for a confirmation is stale now.
+    state.conn.link_epoch += 1;
 }
 
 /// Merges a query history page into the local conversation by the server's
