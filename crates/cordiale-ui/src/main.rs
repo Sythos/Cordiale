@@ -414,6 +414,8 @@ enum WorkerCommand {
         network: String,
         nick: String,
         descriptor: Box<cordiale_core::e2e_file::FileDescriptor>,
+        /// The session that started the upload.
+        session: std::sync::Arc<CancelFlag>,
     },
     /// The user changed one upload preference in Settings.
     UploadPrefChanged {
@@ -2808,9 +2810,16 @@ async fn run_worker(
                         network,
                         nick,
                         descriptor,
+                        session,
                     }) => {
-                        e2e_files::send_prepared(&mut state, &ui, network, nick, *descriptor)
-                            .await;
+                        e2e_files::send_prepared(
+                            &mut state,
+                            &ui,
+                            (network, nick),
+                            *descriptor,
+                            &session,
+                        )
+                        .await;
                     }
                     Some(WorkerCommand::UploadPrefChanged { session, change }) => {
                         run_upload_pref_changed(&state, &ui, session, change);
@@ -5895,10 +5904,10 @@ async fn stage_and_upload(
     .await;
     match staged {
         Ok(Ok(file)) => upload_and_post(job, mime, category, file, cancel).await,
-        Ok(Err(kind)) => set_attach_status(&job.ui, kind, job.filename),
+        Ok(Err(kind)) => set_session_attach_status(&job.ui, &cancel, kind, job.filename),
         Err(err) => {
             persistence::log_line(&format!("attachment copy task failed: {err}"));
-            set_attach_status(&job.ui, "attach-read-failed", job.filename);
+            set_session_attach_status(&job.ui, &cancel, "attach-read-failed", job.filename);
         }
     }
     drop(queued);
@@ -5923,31 +5932,50 @@ fn cancel_video_shrinks(state: &mut WorkerState) {
     state.conn.shrink_cancel = new_session_cancel();
 }
 
-/// The cancel flag of the current session, for the exit.
-static SESSION_CANCEL: Mutex<Option<std::sync::Arc<CancelFlag>>> = Mutex::new(None);
+/// Gives access to the cancel flag of the current session, for the logout and
+/// the exit.
+#[cfg(not(test))]
+fn with_session_cancel<R>(work: impl FnOnce(&mut Option<std::sync::Arc<CancelFlag>>) -> R) -> R {
+    static SESSION_CANCEL: Mutex<Option<std::sync::Arc<CancelFlag>>> = Mutex::new(None);
+    work(
+        &mut SESSION_CANCEL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// The tests run in parallel. Each test thread has its own session, so that
+/// the logout of one test does not stop the uploads of another test.
+#[cfg(test)]
+fn with_session_cancel<R>(work: impl FnOnce(&mut Option<std::sync::Arc<CancelFlag>>) -> R) -> R {
+    thread_local! {
+        static SESSION_CANCEL: RefCell<Option<std::sync::Arc<CancelFlag>>> =
+            const { RefCell::new(None) };
+    }
+    SESSION_CANCEL.with(|current| work(&mut current.borrow_mut()))
+}
 
 /// A flag for a new session. It is already set when the application closes.
 fn new_session_cancel() -> std::sync::Arc<CancelFlag> {
     let flag = std::sync::Arc::new(CancelFlag::default());
-    let mut current = SESSION_CANCEL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if temp_files::SCRATCH.is_closing() {
-        flag.cancel();
-    }
-    *current = Some(flag.clone());
+    with_session_cancel(|current| {
+        if temp_files::SCRATCH.is_closing() {
+            flag.cancel();
+        }
+        *current = Some(flag.clone());
+    });
     flag
 }
 
 /// Cancels the file work of the current session. It does not go through the
-/// worker, which can be busy. Call it after `temp_files::SCRATCH.stop()`.
+/// worker, which can be busy. A logout calls it. The exit calls it after
+/// `temp_files::SCRATCH.stop()`.
 fn cancel_session_files() {
-    let current = SESSION_CANCEL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(flag) = current.as_ref() {
-        flag.cancel();
-    }
+    with_session_cancel(|current| {
+        if let Some(flag) = current.as_ref() {
+            flag.cancel();
+        }
+    });
 }
 
 /// Where an upload goes and how: everything the task that sends it needs,
@@ -6093,6 +6121,25 @@ fn push_shrink_notice_locked(
     });
 }
 
+/// Like [`set_attach_status`], for an upload task. An upload of an ended
+/// session changes nothing. The check runs on the UI thread, where the logout
+/// also runs.
+fn set_session_attach_status(
+    ui: &slint::Weak<AppWindow>,
+    session: &std::sync::Arc<CancelFlag>,
+    kind: &'static str,
+    name: String,
+) {
+    let session = session.clone();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        if session.is_cancelled() {
+            return;
+        }
+        ui.set_status_attach_name(name.into());
+        ui.set_status_kind(kind.into());
+    });
+}
+
 fn set_attach_status(ui: &slint::Weak<AppWindow>, kind: &'static str, name: String) {
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_status_attach_name(name.into());
@@ -6126,18 +6173,18 @@ async fn upload_and_post(
         .await;
         let (_slot, bytes) = match read {
             Ok((_, Ok(bytes))) if cap.is_some_and(|cap| bytes.len() as u64 > cap) => {
-                set_attach_status(&job.ui, "attach-too-large", job.filename);
+                set_session_attach_status(&job.ui, &cancel, "attach-too-large", job.filename);
                 return;
             }
             Ok((slot, Ok(bytes))) => (slot, bytes),
             Ok((_, Err(err))) => {
                 persistence::log_line(&format!("attachment read failed: {err}"));
-                set_attach_status(&job.ui, "attach-read-failed", job.filename);
+                set_session_attach_status(&job.ui, &cancel, "attach-read-failed", job.filename);
                 return;
             }
             Err(err) => {
                 persistence::log_line(&format!("attachment read task failed: {err}"));
-                set_attach_status(&job.ui, "attach-read-failed", job.filename);
+                set_session_attach_status(&job.ui, &cancel, "attach-read-failed", job.filename);
                 return;
             }
         };
@@ -6154,7 +6201,7 @@ async fn send_upload(
     mime: &'static str,
     category: UploadCategory,
     bytes: Vec<u8>,
-    cancel: &CancelFlag,
+    cancel: &std::sync::Arc<CancelFlag>,
 ) {
     let UploadJob {
         client,
@@ -6176,7 +6223,7 @@ async fn send_upload(
             let remaining = match &expiry {
                 AttachExpiry::Live(label) => Some(label.as_str()),
                 AttachExpiry::Expired => {
-                    set_attach_status(&ui, "attach-expired", filename);
+                    set_session_attach_status(&ui, cancel, "attach-expired", filename);
                     return;
                 }
                 AttachExpiry::Unknown => None,
@@ -6186,19 +6233,24 @@ async fn send_upload(
             }
             let request =
                 SendMessageRequest::plain(attachment_message(category, &uploaded.url, remaining));
-            if let Err(err) = client
+            let sent = client
                 .send_message(&token, &network, &channel, &request)
-                .await
-            {
+                .await;
+            // The session can end while the request is on the wire.
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Err(err) = sent {
                 set_send_failed_status(&ui, &err);
             } else if remaining.is_none() {
-                set_attach_status(&ui, "attach-expiry-unknown", filename);
+                set_session_attach_status(&ui, cancel, "attach-expiry-unknown", filename);
             }
         }
         Err(err) => {
             persistence::log_line(&format!("attachment upload failed: {err:?}"));
-            set_attach_status(
+            set_session_attach_status(
                 &ui,
+                cancel,
                 attachment_error_status(err.status().map(|status| status.as_u16())),
                 filename,
             );
@@ -6286,6 +6338,11 @@ async fn shrink_and_upload(
         })
     })
     .await;
+    // A session that ended meanwhile gets no status at all.
+    if cancel.is_cancelled() {
+        report_shrink_error(&ui, &shrink_notice, &original_name, &ShrinkError::Cancelled);
+        return;
+    }
     // The encoder read the file: it must still be the reviewed one.
     if !reviewed.is_unchanged() {
         finish_shrink_notice(
@@ -6313,10 +6370,6 @@ async fn shrink_and_upload(
             return;
         }
     };
-    if cancel.is_cancelled() {
-        report_shrink_error(&ui, &shrink_notice, &original_name, &ShrinkError::Cancelled);
-        return;
-    }
     let shrunk_len = std::fs::metadata(&video.path).map_or(u64::MAX, |meta| meta.len());
     if let Err(error) = video_processing::check_result(original_len, shrunk_len, video_cap) {
         report_shrink_error(&ui, &shrink_notice, &original_name, &error);

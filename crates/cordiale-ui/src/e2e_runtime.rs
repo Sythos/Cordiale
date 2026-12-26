@@ -5959,6 +5959,104 @@ mod tests {
             .expect("test runtime")
     }
 
+    /// A state with an engine for `net` that can write messages: the Olm
+    /// account, the master key, the signed list and the device certificate.
+    fn certified_state(dir: &tempfile::TempDir) -> WorkerState {
+        let device = Account::new();
+        let master = Account::new();
+        let device_key = master_text(&device);
+        let mut store =
+            E2eStateStore::open(dir.path().join("state.bin"), &fresh_key()).expect("state");
+        store.set_account(&device).expect("account");
+        store.set_master_key(&master).expect("master");
+        let keys = vec![device_key.clone()];
+        let signature = cordiale_core::e2e_device::build_signed_list_signature(1, &keys, |text| {
+            master.sign(text).to_base64()
+        })
+        .expect("list");
+        store
+            .set_signed_list(&cordiale_core::e2e_manage::SignedList {
+                version: 1,
+                keys,
+                signature,
+            })
+            .expect("signed list");
+        let certificate = cordiale_core::e2e_device::build_device_certificate(
+            1,
+            &device_key,
+            &master_text(&master),
+            |text| master.sign(text).to_base64(),
+        )
+        .expect("certificate");
+        store
+            .set_device_certificate(&certificate)
+            .expect("certificate");
+        let history =
+            E2eHistoryStore::open(dir.path().join("history.bin"), &fresh_key()).expect("history");
+        let engine = E2eEngine::new("net", store, history).expect("engine");
+        let mut state = WorkerState::new();
+        state.e2e.engines.insert("net".to_string(), engine);
+        state.e2e.add_locked("net", "ada");
+        state
+    }
+
+    /// Gives `state` the file of a finished upload of `session`, and tells if
+    /// the engine took it.
+    fn engine_takes_file(state: &mut WorkerState, session: &std::sync::Arc<CancelFlag>) -> bool {
+        // Nothing listens on this port: a request fails at once.
+        state.conn.client = Some(GrappaClient::new("http://127.0.0.1:9".to_string()));
+        state.conn.token = Some("t".to_string());
+        let sealed = cordiale_core::e2e_file::seal(b"notes").expect("seal");
+        let descriptor = cordiale_core::e2e_file::FileDescriptor::for_sealed(
+            &sealed,
+            "https://irc.example/uploads/a",
+            "2099-01-01T00:00:00Z",
+            (
+                "notes.txt",
+                "text/plain",
+                cordiale_core::upload::UploadCategory::Document,
+            ),
+        );
+        test_runtime().block_on(crate::e2e_files::send_prepared(
+            state,
+            &slint::Weak::default(),
+            ("net".to_string(), "ada".to_string()),
+            descriptor,
+            session,
+        ));
+        !state.e2e.engines["net"].history_peers().is_empty()
+    }
+
+    #[test]
+    fn a_file_of_the_current_session_goes_to_the_engine() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut state = certified_state(&dir);
+        let session = state.conn.shrink_cancel.clone();
+        assert!(engine_takes_file(&mut state, &session));
+    }
+
+    #[test]
+    fn a_file_that_completes_after_logout_is_dropped() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut state = certified_state(&dir);
+        let session = state.conn.shrink_cancel.clone();
+        // The logout request: the worker did not handle `Disconnect` yet.
+        crate::cancel_session_files();
+        assert!(!engine_takes_file(&mut state, &session));
+    }
+
+    #[test]
+    fn a_later_account_never_sends_the_file_of_an_earlier_one() {
+        let dir_a = tempfile::tempdir().expect("dir");
+        let state_a = certified_state(&dir_a);
+        let session_a = state_a.conn.shrink_cancel.clone();
+        // Account B connects before the completion of A reaches the worker.
+        let dir_b = tempfile::tempdir().expect("dir");
+        let mut state_b = certified_state(&dir_b);
+        assert!(!session_a.is_cancelled());
+        assert!(!engine_takes_file(&mut state_b, &session_a));
+    }
+
     #[test]
     fn an_e2e_channel_is_found_under_the_case_mapping_of_its_network() {
         let dir = tempfile::tempdir().expect("dir");

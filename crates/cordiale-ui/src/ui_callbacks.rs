@@ -613,6 +613,9 @@ pub(crate) fn register_navigation_callbacks(
     let history_for_disconnect = input_history.clone();
     let usage_for_disconnect = command_usage.clone();
     ui.on_disconnect_requested(move || {
+        // First, and not through the worker: no upload of this account may
+        // publish a link or send a descriptor after this point.
+        crate::cancel_session_files();
         // Before the screen changes: the worker may be busy and handle the
         // command later, and a late file of this account must not open.
         crate::e2e_files::invalidate_pending_files();
