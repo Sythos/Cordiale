@@ -2456,6 +2456,8 @@ export component AppWindow inherits Window {
     in property <float> palette-background-opacity: 1;
     in property <[ThemeChoiceRow]> theme-choices: [];
     in property <bool> display-prefs-loaded: false;
+    // True after a failed read, until a retry or a new session.
+    in property <bool> display-prefs-failed: false;
     in-out property <bool> pref-colored-nicklist: true;
     // `display_prefs.date_format` (protocol v29), by `DateFormat::ALL`
     // index. `pref-date-format-set` is false while the server hasn't sent
@@ -3245,6 +3247,7 @@ export component AppWindow inherits Window {
     callback admin-settings-save();
     callback theme-toggle-requested();
     callback display-prefs-changed(int);
+    callback display-prefs-retry-requested();
     // Grappa's push notifications (`/me/settings/notification-prefs`),
     // read when Settings > Notifications opens.
     in property <bool> notify-prefs-loaded: false;
@@ -8076,7 +8079,7 @@ export component AppWindow inherits Window {
 
             if settings-section == "display" : SectionCard {
                 icon: "🖥";
-                title: display-prefs-loaded ? @tr("Display preferences") : @tr("Loading…");
+                title: display-prefs-loaded || display-prefs-failed ? @tr("Display preferences") : @tr("Loading…");
 
                 HorizontalLayout {
                     spacing: 8px;
@@ -8106,29 +8109,48 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if display-prefs-failed : Text {
+                    text: @tr("Cordiale could not read the display preferences.");
+                    wrap: word-wrap;
+                    color: palette-muted;
+                }
+                if display-prefs-failed : HorizontalLayout {
+                    alignment: start;
+
+                    CompactButton {
+                        text: @tr("Retry");
+                        clicked => { display-prefs-retry-requested(); }
+                    }
+                }
+
                 CheckBox {
                     text: @tr("Colored nicklist");
                     checked <=> pref-colored-nicklist;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(0); }
                 }
                 CheckBox {
                     text: @tr("Bold mentions");
                     checked <=> pref-bold-mentions;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(1); }
                 }
                 CheckBox {
                     text: @tr("Strip formatting");
                     checked <=> pref-strip-formatting;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(2); }
                 }
                 CheckBox {
                     text: @tr("Show event badge");
                     checked <=> pref-show-event-badge;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(3); }
                 }
                 CheckBox {
                     text: @tr("Show bottom bar");
                     checked <=> pref-show-bottom-bar;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(4); }
                 }
                 HorizontalLayout {
@@ -8147,6 +8169,7 @@ export component AppWindow inherits Window {
                             @tr("Year-month-day ({})", date-format-examples[3])
                         ];
                         current-index <=> pref-date-format-index;
+                        enabled: display-prefs-loaded;
                         horizontal-stretch: 0;
                         min-width: 220px;
                         selected => {
