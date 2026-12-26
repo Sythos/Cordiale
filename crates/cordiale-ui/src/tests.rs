@@ -17899,7 +17899,7 @@ fn a_locked_window_without_an_engine_sends_nothing() {
     state.windows.current_channel = Some(("libera".to_string(), "\u{1F512}bob".to_string()));
     let ui = slint::Weak::<AppWindow>::default();
     upload_test_runtime().block_on(async {
-        handle_send_message(&mut state, &ui, "secret".to_string()).await;
+        handle_send_message(&mut state, &ui, "secret".to_string(), None).await;
     });
     // No client and no engine: the text went nowhere, and no plain row
     // appeared for it.
@@ -18120,7 +18120,12 @@ fn query_without_a_nick_closes_the_locked_window() {
         state.windows.current_channel = Some(("libera".to_string(), "\u{1F512}bob".to_string()));
         state.e2e.add_locked("libera", "bob");
         let ui = slint::Weak::<AppWindow>::default();
-        network_test_runtime().block_on(handle_send_message(&mut state, &ui, command.to_string()));
+        network_test_runtime().block_on(handle_send_message(
+            &mut state,
+            &ui,
+            command.to_string(),
+            None,
+        ));
         assert!(state.e2e.locked_windows().is_empty(), "command {command}");
         assert!(state.windows.current_channel.is_none(), "command {command}");
     }
@@ -18142,7 +18147,12 @@ fn successful_channel_and_plain_query_sends_follow_the_newest_row() {
         state.windows.chat_follow_bottom = false;
 
         let ui = slint::Weak::<AppWindow>::default();
-        network_test_runtime().block_on(handle_send_message(&mut state, &ui, "hello".to_string()));
+        network_test_runtime().block_on(handle_send_message(
+            &mut state,
+            &ui,
+            "hello".to_string(),
+            None,
+        ));
         assert!(state.windows.chat_follow_bottom, "target {target}");
     }
 }
@@ -21360,7 +21370,13 @@ fn sending_a_message_asks_for_the_focus_in_the_compose_field() {
     let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
     // Enter and the Send button both call this callback.
     for body in ["first]", "second"] {
         let before = ui.get_compose_focus_request();
@@ -21370,7 +21386,7 @@ fn sending_a_message_asks_for_the_focus_in_the_compose_field() {
         assert_eq!(ui.get_compose_text(), "");
         assert!(matches!(
             worker_rx.try_recv(),
-            Ok(WorkerCommand::SendMessage { body: sent }) if sent == body
+            Ok(WorkerCommand::SendMessage { body: sent, .. }) if sent == body
         ));
     }
 }
@@ -21410,19 +21426,126 @@ fn a_message_is_queued_while_the_history_write_is_delayed() {
         writer.clone(),
     )));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
 
     for body in ["first", "second"] {
         ui.invoke_send_chat_message(body.into());
         assert!(matches!(
             worker_rx.try_recv(),
-            Ok(WorkerCommand::SendMessage { body: sent }) if sent == body
+            Ok(WorkerCommand::SendMessage { body: sent, .. }) if sent == body
         ));
     }
     // No save can finish, and the writer still holds the entries.
     assert!(!writer.flush(std::time::Duration::from_millis(20)));
     drop(release);
     assert!(writer.flush(std::time::Duration::from_secs(30)));
+}
+
+/// Sends `line` through the compose box and tells whether a history on disk
+/// keeps it after a restart.
+fn line_survives_a_restart(book: &AliasBook, line: &str) -> bool {
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("input_history.json");
+    let ui = AppWindow::new().unwrap();
+    ui.set_current_window_is_joined(true);
+    ui.set_window_source_network("libera".into());
+    ui.set_window_source_target("#rust".into());
+    ui.set_admin_e2e_session("account".into());
+    let key = input_history_key(&ui).expect("joined channel");
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(persistent_history(&path, "account")));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage, book);
+    ui.invoke_send_chat_message(line.into());
+    history.borrow().flush();
+    let mut restarted = persistent_history(&path, "account");
+    restarted.navigate(&key, true, "").as_deref() == Some(line)
+}
+
+fn alias_list(name: &str) -> Aliases {
+    Arc::new(HashMap::from([(
+        name.to_string(),
+        "msg nickserv identify $1".to_string(),
+    )]))
+}
+
+#[test]
+fn an_alias_command_waits_for_the_current_alias_list() {
+    set_headless_software_platform();
+    let secret = format!("fake-{}", std::process::id());
+    let line = format!("/accesso {secret}");
+
+    // Delayed load: the request did not end yet.
+    let book = AliasBook::default();
+    book.start_session();
+    let load = book.begin_load();
+    assert!(!line_survives_a_restart(&book, &line));
+    assert!(line_survives_a_restart(&book, "plain text"));
+
+    // Failed load: nothing is published.
+    assert!(!line_survives_a_restart(&book, &line));
+
+    // The list arrives. The alias name ignores the letter case.
+    book.publish(load, alias_list("Accesso"));
+    assert!(!line_survives_a_restart(&book, &line));
+    assert!(line_survives_a_restart(&book, "/join #rust"));
+}
+
+#[test]
+fn an_alias_edit_and_an_account_switch_close_the_history_again() {
+    set_headless_software_platform();
+    let line = format!("/accesso fake-{}", std::process::id());
+    let book = AliasBook::default();
+    let account_a = book.begin_load();
+    book.publish(account_a, alias_list("other"));
+    assert!(line_survives_a_restart(&book, &line));
+
+    // An edit is on its way to the worker.
+    book.begin_change();
+    assert!(!line_survives_a_restart(&book, &line));
+    book.publish(book.begin_load(), alias_list("accesso"));
+    book.end_change();
+    assert!(!line_survives_a_restart(&book, &line));
+
+    // Account B signs in. The late list of account A does not apply.
+    book.start_session();
+    book.publish(account_a, alias_list("other"));
+    assert!(!line_survives_a_restart(&book, &line));
+}
+
+#[test]
+fn the_compose_box_sends_the_snapshot_that_it_used() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    let book = AliasBook::default();
+    book.publish(book.begin_load(), alias_list("accesso"));
+    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage, &book);
+
+    ui.invoke_send_chat_message("/alias x whois".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SendMessage { aliases: Some(list), changes_aliases: true, .. })
+            if list == alias_list("accesso")
+    ));
+    // The change is pending: the next line has no snapshot.
+    ui.invoke_send_chat_message("/x bob".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SendMessage {
+            aliases: None,
+            changes_aliases: false,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -21447,7 +21570,13 @@ fn the_picker_describes_commands_and_aliases() {
     let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
     let aliases = HashMap::from([
         ("hop".to_string(), "cycle $*".to_string()),
         ("caf\u{e9}".to_string(), "join #cafe".to_string()),
@@ -21486,7 +21615,13 @@ fn typing_continues_after_a_bracket_and_after_enter() {
     let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
     ui.show().unwrap();
     ui.window().set_size(slint::LogicalSize::new(1200., 800.));
     let settle = || {
@@ -21515,7 +21650,7 @@ fn typing_continues_after_a_bracket_and_after_enter() {
     // Each typed key also queues a draft update: keep only the sent bodies.
     let sent: Vec<String> = std::iter::from_fn(|| worker_rx.try_recv().ok())
         .filter_map(|command| match command {
-            WorkerCommand::SendMessage { body } => Some(body),
+            WorkerCommand::SendMessage { body, .. } => Some(body),
             _ => None,
         })
         .collect();
@@ -21548,7 +21683,13 @@ fn typing_continues_after_each_send_path_in_every_compose_context() {
         let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
         let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
         let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-        ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+        ui_callbacks::register_composer_callbacks(
+            &ui,
+            &worker_tx,
+            &history,
+            &usage,
+            &AliasBook::default(),
+        );
         ui.show().unwrap();
         ui.window().set_size(slint::LogicalSize::new(1200., 800.));
         let settle = || {
@@ -21594,7 +21735,7 @@ fn typing_continues_after_each_send_path_in_every_compose_context() {
         let mut sent: Vec<String> = Vec::new();
         let mut drain = |sent: &mut Vec<String>| {
             while let Ok(command) = worker_rx.try_recv() {
-                if let WorkerCommand::SendMessage { body } = command {
+                if let WorkerCommand::SendMessage { body, .. } = command {
                     sent.push(body);
                 }
             }
@@ -21941,7 +22082,7 @@ fn identity_window_with_edits() -> (
     set_headless_software_platform();
     let ui = AppWindow::new().unwrap();
     let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
-    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx, &AliasBook::default());
     ui.set_settings_network("libera".into());
     ui.set_identity_network("libera".into());
     ui.set_identity_nick("alice".into());

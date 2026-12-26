@@ -27,6 +27,7 @@ slint::include_modules!();
 mod account_language;
 mod admin_handlers;
 mod admin_uploads;
+mod alias_book;
 mod attach_target;
 mod audio_output;
 mod avif_image;
@@ -90,6 +91,7 @@ mod webauthn_windows;
 mod window_state;
 mod worker_commands;
 
+use alias_book::{AliasBook, Aliases};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -362,6 +364,11 @@ enum WorkerCommand {
     ToggleNetwork(String),
     SendMessage {
         body: String,
+        /// The alias snapshot that the compose box used for this line.
+        /// `None` when it had none.
+        aliases: Option<Aliases>,
+        /// The line runs `/alias` or `/unalias`.
+        changes_aliases: bool,
     },
     /// Sends a command from the centered Services console.
     ServiceConsoleSend(String),
@@ -803,6 +810,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let worker_self = worker_tx.clone();
     let worker_shrink_notices = Arc::clone(&shrink_notices);
+    let alias_book = AliasBook::default();
+    let worker_aliases = alias_book.clone();
     thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("failed to start network runtime");
         runtime.block_on(async move {
@@ -822,7 +831,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
-            run_worker(worker_rx, worker_self, ui_weak, worker_shrink_notices).await;
+            run_worker(
+                worker_rx,
+                worker_self,
+                ui_weak,
+                worker_shrink_notices,
+                worker_aliases,
+            )
+            .await;
         });
     });
 
@@ -907,14 +923,14 @@ fn main() -> Result<(), slint::PlatformError> {
         );
     }
 
-    register_composer_callbacks(&ui, &worker_tx, &input_history, &command_usage);
+    register_composer_callbacks(&ui, &worker_tx, &input_history, &command_usage, &alias_book);
     register_theme_callbacks(&ui, &worker_tx);
     register_notification_callbacks(&ui, &worker_tx);
     register_admin_user_callbacks(&ui, &worker_tx);
     register_admin_network_callbacks(&ui, &worker_tx);
     register_admin_access_callbacks(&ui, &worker_tx);
     register_admin_settings_callbacks(&ui, &worker_tx);
-    register_settings_callbacks(&ui, &worker_tx);
+    register_settings_callbacks(&ui, &worker_tx, &alias_book);
 
     // The main window stays hidden: `startup::finish` shows it after the
     // sign-in. It restores the window size, position, state and column
@@ -1560,9 +1576,8 @@ struct SettingsState {
     /// spelling): Grappa stores no "muted at", only the end of the mute.
     /// Kept in `settings.json`.
     mute_since: std::collections::BTreeMap<String, i64>,
-    /// The account's command aliases, read on the first slash command and
-    /// dropped whenever they change so the next one reads them again.
-    aliases: Option<HashMap<String, String>>,
+    /// The account's command aliases, shared with the compose box.
+    aliases: AliasBook,
     /// The account's default ban form (`ban_mask_form`), as the server last
     /// reported or accepted it; `None` until read, or when the read failed
     /// (the next `/kb` reads it again, and `host` applies if that fails).
@@ -2122,7 +2137,7 @@ impl WorkerState {
                 presence_pins: settings.presence_pins,
                 presence_unsynced: settings.presence_unsynced,
                 mute_since: settings.mute_since,
-                aliases: None,
+                aliases: AliasBook::default(),
                 ban_type: None,
                 auto_away_debounce: None,
                 quit_part_reason: None,
@@ -2236,8 +2251,10 @@ async fn run_worker(
     worker_self: mpsc::UnboundedSender<WorkerCommand>,
     ui: slint::Weak<AppWindow>,
     shrink_notices: Arc<Mutex<ShrinkNoticeTracker>>,
+    alias_book: AliasBook,
 ) {
     let mut state = WorkerState::new();
+    state.prefs.aliases = alias_book;
     state.conn.chat_rebuild_tx = Some(worker_self.clone());
     let radio_events = worker_self.clone();
     let radio = player::RadioPlayer::spawn(move |generation, event| {
@@ -2694,8 +2711,11 @@ async fn run_worker(
                     }) => {
                         run_reload_upload_prefs(&state, &ui, session, ttl, confirm);
                     }
-                    Some(WorkerCommand::SendMessage { body }) => {
-                        handle_send_message(&mut state, &ui, body).await;
+                    Some(WorkerCommand::SendMessage { body, aliases, changes_aliases }) => {
+                        handle_send_message(&mut state, &ui, body, aliases).await;
+                        if changes_aliases {
+                            finish_alias_change(&mut state).await;
+                        }
                         if let Some(key) = state.windows.current_channel.clone() {
                             state.transcript.drafts.remove(&key);
                             state.transcript.reply_contexts.remove(&key);
@@ -3166,11 +3186,11 @@ async fn run_worker(
                     }
                     Some(WorkerCommand::AliasAdd { command, expansion }) => {
                         handle_alias_upsert(&mut state, &ui, Some((command, expansion))).await;
-                        state.prefs.aliases = None;
+                        finish_alias_change(&mut state).await;
                     }
                     Some(WorkerCommand::AliasRemove(command)) => {
                         handle_alias_remove(&mut state, &ui, command).await;
-                        state.prefs.aliases = None;
+                        finish_alias_change(&mut state).await;
                     }
                     Some(WorkerCommand::VhostSelect(address)) => {
                         handle_vhost_select(&mut state, &ui, address).await;
@@ -3242,7 +3262,10 @@ async fn run_worker(
                         // account.
                         let system_dark = state.prefs.system_dark;
                         let foreground = state.prefs.foreground;
+                        let alias_book = state.prefs.aliases.clone();
+                        alias_book.start_session();
                         state = WorkerState::new();
+                        state.prefs.aliases = alias_book;
                         state.conn.chat_rebuild_tx = Some(worker_self.clone());
                         state.prefs.system_dark = system_dark;
                         state.prefs.foreground = foreground;
@@ -3872,7 +3895,7 @@ async fn finish_connect(
             state.transcript.catch_up_attempts.clear();
             state.prefs.notification_prefs = None;
             // The aliases belong to the account.
-            state.prefs.aliases = None;
+            state.prefs.aliases.start_session();
             state.windows.current_query = false;
             state.windows.current_query_ready = false;
             state.windows.current_channel = None;
@@ -3986,6 +4009,9 @@ async fn finish_connect(
                 true,
                 true,
             ));
+            let alias_book = state.prefs.aliases.clone();
+            // Taken now, so a late load cannot reach a newer session.
+            let alias_load = alias_book.begin_load();
             tokio::spawn(async move {
                 load_account_language(
                     &prefs_client,
@@ -4002,8 +4028,14 @@ async fn finish_connect(
                         }
                     });
                 }
-                load_picker_aliases(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session)
-                    .await;
+                load_picker_aliases(
+                    &prefs_client,
+                    &prefs_token,
+                    &ui_for_prefs,
+                    prefs_session,
+                    (&alias_book, alias_load),
+                )
+                .await;
                 load_personal_prefs(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session)
                     .await;
             });
@@ -5173,7 +5205,12 @@ fn alias_target(state: &WorkerState) -> Option<String> {
     }
 }
 
-async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, body: String) {
+async fn handle_send_message(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    body: String,
+    snapshot: Option<Aliases>,
+) {
     // A locked window sends text through the E2E engine only, never as plain
     // text. A line with a slash goes on as a command of the real peer.
     let locked = open_locked_window(state);
@@ -5186,7 +5223,10 @@ async fn handle_send_message(state: &mut WorkerState, ui: &slint::Weak<AppWindow
         return;
     }
     let body = if body.trim_start().starts_with('/') {
-        let aliases = user_aliases(state).await;
+        let aliases = match snapshot {
+            Some(aliases) => aliases,
+            None => user_aliases(state).await,
+        };
         let target = alias_target(state);
         match cordiale_core::slash::expand_aliases(&body, &aliases, target.as_deref()) {
             Ok(line) => line,
@@ -6788,17 +6828,34 @@ struct StatusmsgTarget {
     level: String,
 }
 
-/// The account's aliases, fetched once and cached until they change.
-async fn user_aliases(state: &mut WorkerState) -> HashMap<String, String> {
-    if state.prefs.aliases.is_none() {
-        if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
-            match client.fetch_aliases(&token).await {
-                Ok(aliases) => state.prefs.aliases = Some(aliases),
-                Err(err) => persistence::log_line(&format!("aliases fetch failed: {err:?}")),
-            }
+/// The account's aliases: the shared snapshot, or a new read when there is
+/// none.
+async fn user_aliases(state: &mut WorkerState) -> Aliases {
+    if let Some(aliases) = state.prefs.aliases.current() {
+        return aliases;
+    }
+    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
+        return Aliases::default();
+    };
+    let load = state.prefs.aliases.begin_load();
+    match client.fetch_aliases(&token).await {
+        Ok(aliases) => {
+            let aliases = Arc::new(aliases);
+            state.prefs.aliases.publish(load, aliases.clone());
+            aliases
+        }
+        Err(err) => {
+            persistence::log_line(&format!("aliases fetch failed: {err:?}"));
+            Aliases::default()
         }
     }
-    state.prefs.aliases.clone().unwrap_or_default()
+}
+
+/// Ends one change that the compose box or Settings announced, and reads the
+/// list again when the change left none.
+async fn finish_alias_change(state: &mut WorkerState) {
+    state.prefs.aliases.end_change();
+    user_aliases(state).await;
 }
 
 /// Reads the account's default ban form into the worker state and the
@@ -8209,7 +8266,14 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         None => String::new(),
     };
     // A failed read leaves the visible alias list untouched.
+    let alias_load = state.prefs.aliases.begin_load();
     let aliases = client.fetch_aliases(token).await.ok();
+    if let Some(aliases) = &aliases {
+        state
+            .prefs
+            .aliases
+            .publish(alias_load, Arc::new(aliases.clone()));
+    }
     let vhost = client.fetch_vhost_settings(token).await;
     let dcc_auto_accept = match &state.prefs.settings_network {
         Some(network) => client
@@ -8362,9 +8426,11 @@ async fn load_picker_aliases(
     token: &str,
     ui: &slint::Weak<AppWindow>,
     session: u64,
+    (book, load): (&AliasBook, alias_book::AliasLoad),
 ) {
     match client.fetch_aliases(token).await {
         Ok(aliases) => {
+            book.publish(load, Arc::new(aliases.clone()));
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 if prefs_session_matches(session) {
                     let rows = Rc::new(slint::VecModel::from(alias_rows(aliases)));
@@ -8705,6 +8771,8 @@ async fn run_alias_change(
         change,
     )
     .await;
+    // A failed write can still change the list on the server.
+    state.prefs.aliases.invalidate();
     match outcome {
         Ok(()) => handle_settings_network_refresh(state, ui).await,
         Err(err) => set_command_status(ui, err.status_kind(), String::new()),
