@@ -3814,6 +3814,9 @@ fn show_locked_window(state: &WorkerState, ui: &slint::Weak<AppWindow>, network:
     crate::queries::push_shared_channels(state, ui, network, nick);
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
+        // A locked entry has its own read state and never waits for placement.
+        ui.set_unread_start_hold(false);
+        ui.set_window_placement(0);
         ui.set_current_query_locked(true);
         ui.set_current_query_cipher_view(cipher_view);
         ui.set_current_channel_label(label.into());

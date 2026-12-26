@@ -67,19 +67,19 @@ pub(crate) async fn handle_select_channel(
             open_locked_window(state).is_some(),
         );
     // A channel with unread messages starts at the first one. The hold keeps
-    // the window from reading them while the pane is placed.
+    // the window from reading them until the pane is placed.
     let unread_start = if divider_restarts && !server_window {
         unread_divider::current_placement(state).map(|placement| placement.start_id)
     } else {
         None
     };
-    let unread_hold = divider_restarts
-        && !server_window
-        && state.windows.unread_baseline.is_some()
-        && (unread_start.is_some() || fetch_recent);
-    if divider_restarts || server_window {
-        state.windows.unread_hold.set(unread_hold);
+    if divider_restarts || (server_window && !already_open) {
+        let held = (state.windows.unread_baseline.is_some()
+            && (unread_start.is_some() || fetch_recent))
+            || unread_divider::has_unread(state, &key);
+        unread_divider::set_hold(state, &key, false, held);
     }
+    let unread_hold = unread_divider::hold_token(state).is_some();
     refresh_network_groups(state, ui);
     push_mute_bar(state, ui);
 
@@ -159,6 +159,8 @@ pub(crate) async fn handle_select_channel(
             ui.set_unread_start_label("".into());
             ui.set_unread_start_row(-1);
             ui.set_unread_start_hold(unread_hold);
+            // The placement request of the previous window ends here.
+            ui.set_window_placement(0);
         }
         let model =
             chat_lines_model_with_roster(&lines, dark_theme, &members, casemapping, denoise);
