@@ -23385,6 +23385,21 @@ fn a_late_profile_save_answer_keeps_the_avatar_of_a_newer_upload() {
 }
 
 #[test]
+fn a_late_profile_load_answer_keeps_the_avatar_of_a_newer_upload() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    let revision = std::sync::atomic::AtomicU64::new(1);
+    // The upload ends after the request of the load.
+    apply_loaded_profile(&ui, &alpha, located("Rome"), false, &revision, 0);
+    assert!(ui.get_profile_has_avatar());
+    assert_eq!(ui.get_profile_location().as_str(), "Rome");
+
+    // With no upload during the load, the answer sets the flag.
+    apply_loaded_profile(&ui, &alpha, located("Rome"), false, &revision, 1);
+    assert!(!ui.get_profile_has_avatar());
+}
+
+#[test]
 fn a_failed_profile_load_shows_an_error_until_the_next_selection() {
     let (ui, _worker_rx) = alpha_profile_window();
     let alpha = source_of("account", "alpha");
