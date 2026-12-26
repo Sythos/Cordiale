@@ -2,6 +2,7 @@ use super::*;
 
 use cordiale_core::slash::SlashCommand;
 
+mod member_binding;
 mod send_binding;
 
 #[test]

@@ -790,33 +790,37 @@ pub(crate) fn register_member_callbacks(
     ui: &AppWindow,
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
 ) {
-    let tx_for_mode_action = worker_tx.clone();
-    ui.on_member_mode_action_requested(move |verb, nick| {
-        let _ = tx_for_mode_action.send(WorkerCommand::MemberModeAction {
-            verb: verb.to_string(),
+    // Moderation and Ignore take the window of the menu with them.
+    let weak_for_action = ui.as_weak();
+    let tx_for_action = worker_tx.clone();
+    let send_action = move |action: MemberAction, nick: slint::SharedString| {
+        let Some(ui) = weak_for_action.upgrade() else {
+            return;
+        };
+        // The pane still shows the old window: the action is off.
+        if ui.get_window_switches_pending() > 0 {
+            ui.set_status_kind("action-window-changed".into());
+            return;
+        }
+        let _ = tx_for_action.send(WorkerCommand::MemberAction {
+            action,
             nick: nick.to_string(),
+            context: SendContext::of_ui(&ui),
         });
-    });
+    };
 
-    let tx_for_kick = worker_tx.clone();
-    ui.on_member_kick_requested(move |nick| {
-        let _ = tx_for_kick.send(WorkerCommand::MemberKick(nick.to_string()));
+    let send = send_action.clone();
+    ui.on_member_mode_action_requested(move |verb, nick| {
+        send(MemberAction::Mode(verb.to_string()), nick);
     });
-
-    let tx_for_ban = worker_tx.clone();
-    ui.on_member_ban_requested(move |nick| {
-        let _ = tx_for_ban.send(WorkerCommand::MemberBan(nick.to_string()));
-    });
-
-    let tx_for_ban_host = worker_tx.clone();
-    ui.on_member_ban_host_requested(move |nick| {
-        let _ = tx_for_ban_host.send(WorkerCommand::MemberBanHost(nick.to_string()));
-    });
-
-    let tx_for_kickban = worker_tx.clone();
-    ui.on_member_kickban_requested(move |nick| {
-        let _ = tx_for_kickban.send(WorkerCommand::MemberKickBan(nick.to_string()));
-    });
+    let send = send_action.clone();
+    ui.on_member_kick_requested(move |nick| send(MemberAction::Kick, nick));
+    let send = send_action.clone();
+    ui.on_member_ban_requested(move |nick| send(MemberAction::Ban, nick));
+    let send = send_action.clone();
+    ui.on_member_ban_host_requested(move |nick| send(MemberAction::BanHost, nick));
+    let send = send_action.clone();
+    ui.on_member_kickban_requested(move |nick| send(MemberAction::KickBan, nick));
 
     let tx_for_whois = worker_tx.clone();
     ui.on_member_whois_requested(move |nick, network| {
@@ -854,12 +858,8 @@ pub(crate) fn register_member_callbacks(
         });
     });
 
-    let tx_for_ignore = worker_tx.clone();
     ui.on_member_ignore_requested(move |nick, add| {
-        let _ = tx_for_ignore.send(WorkerCommand::MemberIgnore {
-            nick: nick.to_string(),
-            add,
-        });
+        send_action(MemberAction::Ignore(add), nick);
     });
 
     ui.on_nick_ignored(|nick, masks| {
