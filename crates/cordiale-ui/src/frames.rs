@@ -1,3 +1,4 @@
+use super::expired_refs::PENDING_REF_LIMIT;
 use super::*;
 
 /// The ban mask in the form `pending` captured, from a `resolve_userhost`
@@ -88,7 +89,7 @@ pub(crate) fn take_kickban_reply(
         } else {
             KickBanReply::TimedOut(pending)
         }
-    } else if state.panels.expired_kickbans.remove(message_ref) {
+    } else if state.panels.expired_kickbans.take(message_ref, now) {
         KickBanReply::Late
     } else {
         KickBanReply::Unrelated
@@ -105,10 +106,36 @@ pub(crate) fn next_kickban_deadline(state: &WorkerState) -> Option<std::time::In
         .min()
 }
 
+/// Tracks a new host lookup. At the limit, the oldest lookup ends as a
+/// timeout, and the result is its nick.
+pub(crate) fn track_kickban_lookup(
+    state: &mut WorkerState,
+    message_ref: String,
+    pending: PendingKickBan,
+    now: std::time::Instant,
+) -> Option<String> {
+    let mut ended = None;
+    if state.panels.pending_kickbans.len() >= PENDING_REF_LIMIT {
+        let oldest = state
+            .panels
+            .pending_kickbans
+            .iter()
+            .min_by_key(|(_, pending)| pending.deadline)
+            .map(|(message_ref, _)| message_ref.clone());
+        if let Some(oldest) = oldest {
+            ended = state.panels.pending_kickbans.remove(&oldest);
+            state.panels.expired_kickbans.insert(oldest, now);
+        }
+    }
+    state.panels.pending_kickbans.insert(message_ref, pending);
+    ended.map(|pending| pending.nick)
+}
+
 /// Removes the pending lookups that `expired` selects, remembers their refs
 /// and returns their nicks.
 fn expire_lookups(
     state: &mut WorkerState,
+    now: std::time::Instant,
     expired: impl Fn(&PendingKickBan) -> bool,
 ) -> Vec<String> {
     let refs: Vec<String> = state
@@ -122,7 +149,7 @@ fn expire_lookups(
     for message_ref in refs {
         if let Some(pending) = state.panels.pending_kickbans.remove(&message_ref) {
             nicks.push(pending.nick);
-            state.panels.expired_kickbans.insert(message_ref);
+            state.panels.expired_kickbans.insert(message_ref, now);
         }
     }
     nicks.sort();
@@ -135,7 +162,7 @@ pub(crate) fn expire_kickban_lookups(
     ui: &slint::Weak<AppWindow>,
     now: std::time::Instant,
 ) {
-    let nicks = expire_lookups(state, |pending| pending.deadline <= now);
+    let nicks = expire_lookups(state, now, |pending| pending.deadline <= now);
     if !nicks.is_empty() {
         show_status_over_connection(ui, "kickban-lookup-timeout", nicks.join(", "));
     }
@@ -144,7 +171,7 @@ pub(crate) fn expire_kickban_lookups(
 /// The socket dropped: every pending host lookup ends now.
 pub(crate) fn drop_kickban_lookups(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
     state.conn.socket_down = true;
-    let nicks = expire_lookups(state, |_| true);
+    let nicks = expire_lookups(state, std::time::Instant::now(), |_| true);
     if !nicks.is_empty() {
         state.panels.dropped_kickbans.extend(nicks);
         let nicks = state.panels.dropped_kickbans.join(", ");
@@ -163,9 +190,11 @@ pub(crate) fn report_dropped_kickban_lookups(state: &mut WorkerState, ui: &slint
 }
 
 /// The session ended or a new one starts: no lookup of the old one stays,
-/// and no command that waits for a reply.
+/// and no ref of a command, watchlist or side column request.
 pub(crate) fn forget_kickban_lookups(state: &mut WorkerState) {
     state.conn.command_requests.forget();
+    state.prefs.watchlist.forget_refs();
+    state.panels.side_whois.forget_refs();
     state.conn.socket_down = false;
     state.panels.pending_kickbans.clear();
     state.panels.expired_kickbans.clear();
@@ -481,7 +510,7 @@ pub(crate) async fn handle_frame(
             state
                 .prefs
                 .watchlist
-                .take_reply(message_ref, &frame.payload)
+                .take_reply(message_ref, &frame.payload, std::time::Instant::now())
         }) {
             Some(WatchlistReply::Accepted(patterns)) => {
                 state.prefs.watch_patterns = patterns;

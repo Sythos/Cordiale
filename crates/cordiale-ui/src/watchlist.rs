@@ -6,9 +6,9 @@
 //! push is tracked, and only an `ok` reply changes the local patterns. A
 //! request without a reply expires, and its late reply is ignored.
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use super::expired_refs::{ExpiredRefs, PENDING_REF_LIMIT};
 use super::*;
 
 /// How long a `watchlist` push waits for its reply.
@@ -55,7 +55,7 @@ struct PendingRequest {
 pub(crate) struct WatchlistRequests {
     pending: HashMap<String, PendingRequest>,
     /// Refs that expired: their late replies are dropped.
-    expired: HashSet<String>,
+    expired: ExpiredRefs,
     sent: u64,
     applied: u64,
     /// A dropped connection lost a request, and the status bar does not
@@ -64,7 +64,22 @@ pub(crate) struct WatchlistRequests {
 }
 
 impl WatchlistRequests {
-    pub(crate) fn track(&mut self, message_ref: String, now: Instant) {
+    /// Tracks a new request. At the limit, the oldest request ends as a
+    /// timeout, and the result is `true`.
+    pub(crate) fn track(&mut self, message_ref: String, now: Instant) -> bool {
+        let mut ended = false;
+        if self.pending.len() >= PENDING_REF_LIMIT {
+            let oldest = self
+                .pending
+                .iter()
+                .min_by_key(|(_, request)| request.order)
+                .map(|(message_ref, _)| message_ref.clone());
+            if let Some(oldest) = oldest {
+                self.pending.remove(&oldest);
+                self.expired.insert(oldest, now);
+                ended = true;
+            }
+        }
         self.sent += 1;
         self.pending.insert(
             message_ref,
@@ -73,6 +88,7 @@ impl WatchlistRequests {
                 deadline: now + WATCHLIST_REPLY_TIMEOUT,
             },
         );
+        ended
     }
 
     /// Reads the reply with `message_ref`. `None` when the ref is not a
@@ -81,8 +97,9 @@ impl WatchlistRequests {
         &mut self,
         message_ref: &str,
         payload: &Value,
+        now: Instant,
     ) -> Option<WatchlistReply> {
-        if self.expired.remove(message_ref) {
+        if self.expired.take(message_ref, now) {
             return Some(WatchlistReply::Ignored);
         }
         let request = self.pending.remove(message_ref)?;
@@ -109,11 +126,11 @@ impl WatchlistRequests {
             .filter(|(_, request)| request.deadline <= now)
             .map(|(message_ref, _)| message_ref.clone())
             .collect();
-        for message_ref in &due {
-            self.pending.remove(message_ref);
-        }
         let any = !due.is_empty();
-        self.expired.extend(due);
+        for message_ref in due {
+            self.pending.remove(&message_ref);
+            self.expired.insert(message_ref, now);
+        }
         any
     }
 
@@ -121,10 +138,18 @@ impl WatchlistRequests {
     /// there was one.
     pub(crate) fn lose_connection(&mut self) -> bool {
         let any = !self.pending.is_empty();
-        self.expired
-            .extend(self.pending.drain().map(|(message_ref, _)| message_ref));
+        let now = Instant::now();
+        for (message_ref, _) in self.pending.drain() {
+            self.expired.insert(message_ref, now);
+        }
         self.unreported_loss |= any;
         any
+    }
+
+    /// The session ended: no ref of it stays.
+    pub(crate) fn forget_refs(&mut self) {
+        self.pending.clear();
+        self.expired.clear();
     }
 
     /// Whether a lost request still needs its status message; true once.
@@ -154,7 +179,17 @@ pub(crate) fn send_watchlist_request(
     };
     let message_ref =
         session.send_tracked_command(format!("grappa:user:{identifier}"), "watchlist", payload);
-    state.prefs.watchlist.track(message_ref, Instant::now());
+    if state.prefs.watchlist.track(message_ref, Instant::now()) {
+        report_no_reply(ui);
+    }
+}
+
+fn report_no_reply(ui: &slint::Weak<AppWindow>) {
+    persistence::log_line("watchlist request got no reply in time");
+    show_watchlist_error(ui, Some(WatchlistFailure::NoReply));
+    let _ = ui.upgrade_in_event_loop(|ui| {
+        ui.set_status_kind("watchlist-no-reply".into());
+    });
 }
 
 /// Reports the requests that got no reply in time.
@@ -164,11 +199,7 @@ pub(crate) fn expire_watchlist_requests(
     now: Instant,
 ) {
     if state.prefs.watchlist.expire(now) {
-        persistence::log_line("watchlist request got no reply in time");
-        show_watchlist_error(ui, Some(WatchlistFailure::NoReply));
-        let _ = ui.upgrade_in_event_loop(|ui| {
-            ui.set_status_kind("watchlist-no-reply".into());
-        });
+        report_no_reply(ui);
     }
 }
 
@@ -198,6 +229,7 @@ mod tests {
     use cordiale_core::phoenix::PhoenixMessage;
     use cordiale_core::slash::SlashCommand;
 
+    use super::super::expired_refs::{EXPIRED_REF_LIMIT, EXPIRED_REF_TTL};
     use super::*;
 
     /// A state with the patterns `["old"]` and a session. The session task
@@ -348,14 +380,58 @@ mod tests {
         requests.track("t1".to_string(), now);
         requests.track("t2".to_string(), now);
         assert_eq!(
-            requests.take_reply("t2", &ok(&["new"])),
+            requests.take_reply("t2", &ok(&["new"]), now),
             Some(WatchlistReply::Accepted(vec!["new".to_string()]))
         );
         assert_eq!(
-            requests.take_reply("t1", &ok(&["old"])),
+            requests.take_reply("t1", &ok(&["old"]), now),
             Some(WatchlistReply::Ignored)
         );
-        assert_eq!(requests.take_reply("t9", &ok(&[])), None);
+        assert_eq!(requests.take_reply("t9", &ok(&[]), now), None);
+    }
+
+    #[test]
+    fn thousands_of_timed_out_requests_stay_bounded() {
+        let now = Instant::now();
+        let mut requests = WatchlistRequests::default();
+        let count = PENDING_REF_LIMIT * 16;
+        for index in 0..count {
+            let ended = requests.track(format!("t{index}"), now);
+            assert_eq!(ended, index >= PENDING_REF_LIMIT);
+        }
+        assert_eq!(requests.pending.len(), PENDING_REF_LIMIT);
+        let later = now + WATCHLIST_REPLY_TIMEOUT;
+        assert!(requests.expire(later));
+        assert!(!requests.expire(later));
+        assert!(requests.pending.is_empty());
+        assert_eq!(requests.expired.len(), EXPIRED_REF_LIMIT);
+
+        requests.track("new".to_string(), later);
+        // Each ref has the same deadline, so take the refs that stayed.
+        let kept = (0..count)
+            .filter(|index| {
+                requests.take_reply(&format!("t{index}"), &ok(&["old"]), later)
+                    == Some(WatchlistReply::Ignored)
+            })
+            .count();
+        assert_eq!(kept, EXPIRED_REF_LIMIT);
+        assert!(requests.expired.is_empty());
+        assert_eq!(requests.applied, 0);
+        assert_eq!(requests.pending.len(), 1);
+    }
+
+    #[test]
+    fn a_reply_after_the_time_limit_changes_nothing() {
+        let now = Instant::now();
+        let mut requests = WatchlistRequests::default();
+        requests.track("t1".to_string(), now);
+        let later = now + WATCHLIST_REPLY_TIMEOUT;
+        requests.expire(later);
+        assert_eq!(
+            requests.take_reply("t1", &ok(&["old"]), later + EXPIRED_REF_TTL),
+            None
+        );
+        assert!(requests.expired.is_empty());
     }
 
     #[test]

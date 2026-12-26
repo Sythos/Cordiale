@@ -6942,7 +6942,10 @@ fn no_host_lookup_starts_without_a_connection() {
 #[test]
 fn an_ended_session_keeps_no_host_lookup() {
     let (mut state, _) = pending_lookup_state();
-    state.panels.expired_kickbans.insert("t2".to_string());
+    state
+        .panels
+        .expired_kickbans
+        .insert("t2".to_string(), std::time::Instant::now());
     state.panels.dropped_kickbans.push("troll".to_string());
     state.conn.socket_down = true;
     frames::forget_kickban_lookups(&mut state);
@@ -6950,6 +6953,52 @@ fn an_ended_session_keeps_no_host_lookup() {
     assert!(state.panels.expired_kickbans.is_empty());
     assert!(state.panels.dropped_kickbans.is_empty());
     assert!(!state.conn.socket_down);
+}
+
+#[test]
+fn thousands_of_timed_out_host_lookups_stay_bounded() {
+    use super::expired_refs::{EXPIRED_REF_LIMIT, PENDING_REF_LIMIT};
+    let ui = slint::Weak::<AppWindow>::default();
+    let mut state = WorkerState::new();
+    let pending = pending_kickban(cordiale_core::ban::BanType::Host);
+    let deadline = pending.deadline;
+    let count = PENDING_REF_LIMIT * 16;
+    for index in 0..count {
+        let ended = frames::track_kickban_lookup(
+            &mut state,
+            format!("t{index}"),
+            pending.clone(),
+            deadline,
+        );
+        assert_eq!(ended.is_some(), index >= PENDING_REF_LIMIT);
+    }
+    assert_eq!(state.panels.pending_kickbans.len(), PENDING_REF_LIMIT);
+    frames::expire_kickban_lookups(&mut state, &ui, deadline);
+    assert!(state.panels.pending_kickbans.is_empty());
+    assert_eq!(state.panels.expired_kickbans.len(), EXPIRED_REF_LIMIT);
+
+    // Each ref has the same deadline, so take the refs that stayed.
+    let kept = (0..count)
+        .filter(|index| {
+            frames::take_kickban_reply(&mut state, &format!("t{index}"), deadline)
+                == frames::KickBanReply::Late
+        })
+        .count();
+    assert_eq!(kept, EXPIRED_REF_LIMIT);
+    assert!(state.panels.expired_kickbans.is_empty());
+}
+
+#[test]
+fn a_host_lookup_reply_after_the_time_limit_is_unrelated() {
+    use super::expired_refs::EXPIRED_REF_TTL;
+    let ui = slint::Weak::<AppWindow>::default();
+    let (mut state, pending) = pending_lookup_state();
+    frames::expire_kickban_lookups(&mut state, &ui, pending.deadline);
+    assert_eq!(
+        frames::take_kickban_reply(&mut state, "t1", pending.deadline + EXPIRED_REF_TTL),
+        frames::KickBanReply::Unrelated
+    );
+    assert!(state.panels.expired_kickbans.is_empty());
 }
 
 #[test]

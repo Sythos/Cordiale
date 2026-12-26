@@ -807,7 +807,10 @@ pub(crate) fn start_kickban(
         "resolve_userhost",
         serde_json::json!({ "network_id": network_id, "nick": pending.nick }),
     );
-    state.panels.pending_kickbans.insert(message_ref, pending);
+    let now = std::time::Instant::now();
+    if let Some(ended) = track_kickban_lookup(state, message_ref, pending, now) {
+        show_status_over_connection(ui, "kickban-lookup-timeout", ended);
+    }
 }
 
 /// Posts to `/networks/:slug/channels/:target/messages`.
