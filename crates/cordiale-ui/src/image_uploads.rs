@@ -10,9 +10,10 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
-/// The size limit of `POST /themes/background`. The server publishes no limit
-/// for this route, so the client has none: the server refuses with 413.
-const WALLPAPER_UPLOAD_CAP: Option<u64> = None;
+/// The size limit of `POST /themes/background`: `@max_bytes` in the server
+/// module `Grappa.Themes.BackgroundImage`. The server refuses a larger file
+/// with 413.
+const WALLPAPER_UPLOAD_CAP: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 enum ImageUploadError {
@@ -156,6 +157,7 @@ pub(crate) fn start_avatar_upload(
     let binding = ImageBinding::new(state, own_cancel);
     set_attach_status(ui, "attach-uploading", filename.clone());
     let ui = ui.clone();
+    let avatar_revision = state.conn.avatar_revision.clone();
     Some(tokio::spawn(async move {
         let outcome = run_image_upload(
             &binding,
@@ -182,6 +184,7 @@ pub(crate) fn start_avatar_upload(
                 &source,
                 filename,
                 outcome,
+                &avatar_revision,
             );
         });
     }))
@@ -194,6 +197,7 @@ fn apply_avatar_outcome(
     source: &ProfileSource,
     filename: String,
     outcome: Result<bool, ImageUploadError>,
+    avatar_revision: &AtomicU64,
 ) {
     if !binding.is_current(current_session) || ui.get_settings_network() != source.network.as_str()
     {
@@ -202,6 +206,7 @@ fn apply_avatar_outcome(
     let kind = match outcome {
         Ok(avatar) => {
             apply_profile_avatar(ui, source, avatar);
+            avatar_revision.fetch_add(1, Ordering::Relaxed);
             "avatar-saved"
         }
         Err(ImageUploadError::TooLarge) => "attach-too-large",
@@ -257,7 +262,7 @@ pub(crate) fn start_wallpaper_upload(
     Some(tokio::spawn(async move {
         let outcome = run_image_upload(
             &binding,
-            move || read_image_file(&path, WALLPAPER_UPLOAD_CAP),
+            move || read_image_file(&path, Some(WALLPAPER_UPLOAD_CAP)),
             |bytes| client.upload_theme_background(&token, &filename, mime, bytes),
         )
         .await;
@@ -392,6 +397,31 @@ mod tests {
     }
 
     #[test]
+    fn a_wallpaper_over_the_server_limit_is_not_sent() {
+        set_headless_software_platform();
+        let ui = AppWindow::new().unwrap();
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let (mut state, listener) = silent_state();
+        let (_dir, path) = image(0);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len(WALLPAPER_UPLOAD_CAP + 1))
+            .expect("grow");
+        // A sent file would wait for the silent server until the timeout.
+        let upload = start_wallpaper_upload(&mut state, &ui.as_weak(), path).expect("upload");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), upload)
+                .await
+                .expect("refused")
+                .expect("task");
+        });
+        listener.set_nonblocking(true).expect("nonblocking");
+        assert!(listener.accept().is_err());
+    }
+
+    #[test]
     fn a_source_that_grows_stops_at_the_limit() {
         // An endless source: the read returns only because it is bounded.
         assert!(matches!(
@@ -448,21 +478,27 @@ mod tests {
         ui.set_profile_network("oftc".into());
         ui.set_profile_session("account".into());
         let current = binding();
+        let revision = AtomicU64::new(0);
         let source = |network: &str| ProfileSource {
             session: "account".to_string(),
             network: network.to_string(),
         };
         let (libera, oftc) = (source("libera"), source("oftc"));
-        apply_avatar_outcome(&ui, &current, 7, &libera, "me.png".into(), Ok(true));
+        let name = "me.png".into();
+        apply_avatar_outcome(&ui, &current, 7, &libera, name, Ok(true), &revision);
         assert!(!ui.get_profile_has_avatar());
         // A later session: logout or another account.
-        apply_avatar_outcome(&ui, &current, 8, &oftc, "me.png".into(), Ok(true));
+        let name = "me.png".into();
+        apply_avatar_outcome(&ui, &current, 8, &oftc, name, Ok(true), &revision);
         assert!(!ui.get_profile_has_avatar());
         apply_wallpaper_outcome(&ui, &current, 8, "w.png".into(), Ok("abc".to_string()));
         assert_eq!(ui.get_editor_image_id(), "");
         // The result of the current network and session applies.
-        apply_avatar_outcome(&ui, &current, 7, &oftc, "me.png".into(), Ok(true));
+        let name = "me.png".into();
+        apply_avatar_outcome(&ui, &current, 7, &oftc, name, Ok(true), &revision);
         assert!(ui.get_profile_has_avatar());
+        // Only the upload that applies changes the revision.
+        assert_eq!(revision.load(Ordering::Relaxed), 1);
         apply_wallpaper_outcome(&ui, &current, 7, "w.png".into(), Ok("abc".to_string()));
         assert_eq!(ui.get_editor_image_id(), "abc");
     }

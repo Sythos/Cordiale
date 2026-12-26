@@ -1189,10 +1189,11 @@ ancora provato contro un server reale.
 **Limiti di avatar e sfondo** — L'avatar usa `image_per_file_cap_bytes`:
 Cordiale controlla la dimensione prima di leggere il file e non legge più di
 un byte oltre il tetto. Se il server non ha annunciato i limiti, decide il
-server (`413`). Per `POST /themes/background` non c'è un tetto confermato:
-`docs/CLIENT_PROTOCOL.md` di Grappa non lo indica e il sorgente del server
-non è stato verificato. Cordiale non ne inventa uno e mostra il `413` del
-server. `MAX_WALLPAPER_BYTES` riguarda solo il download. Lettura e invio
+server (`413`). `POST /themes/background` ha un tetto fisso di 8 MiB
+(`@max_bytes` in `Grappa.Themes.BackgroundImage`, verificato sul sorgente del
+server; `docs/CLIENT_PROTOCOL.md` non lo indica): oltre, il server risponde
+`413` `too_large`. Cordiale applica lo stesso tetto prima di leggere il file.
+`MAX_WALLPAPER_BYTES` riguarda solo il download. Lettura e invio
 girano in un task separato; logout, cambio rete (avatar) e chiusura
 dell'editor (sfondo) li annullano.
 
@@ -2149,6 +2150,12 @@ below follows its design, not shipped code. Check it again when Cicchetto ships.
   `size + 16` bytes. The hash is checked before the decryption, then the tag, then the length.
   A click on the link of a file row is the only way to start a download: Cordiale never fetches a
   URL from a message by itself, and a link that no locked row holds keeps the normal link path.
+- **Download limits (issue 1176).** Cordiale downloads a plain file of at most 256 MiB
+  (`MAX_DOWNLOAD_BYTES`). A larger file gives `e2e-file-too-large`. This limit does not apply to the
+  check of an own upload (`FileDescriptor::validate_upload`). At most 4 downloads run at once.
+  Each one counts twice its ciphertext length in a shared memory budget, which holds one file of the
+  largest size. Over a limit, the status is `e2e-file-busy`. A second click on a file in progress
+  does nothing. A disconnect, a new sign-in or the close of the media viewer stops the downloads.
 - **Metadata.** Before sealing, images lose EXIF, GPS, XMP, IPTC, comments and text chunks
   (`metadata_strip.rs`: JPEG, PNG and APNG, GIF, WebP; the JPEG orientation stays in a new minimal
   EXIF block). A JPEG is cleaned in every scan (a progressive file has several), and the bytes

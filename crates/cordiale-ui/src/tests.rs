@@ -23530,6 +23530,21 @@ fn a_late_profile_save_answer_keeps_the_avatar_of_a_newer_upload() {
 }
 
 #[test]
+fn a_late_profile_load_answer_keeps_the_avatar_of_a_newer_upload() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    let revision = std::sync::atomic::AtomicU64::new(1);
+    // The upload ends after the request of the load.
+    apply_loaded_profile(&ui, &alpha, located("Rome"), false, &revision, 0);
+    assert!(ui.get_profile_has_avatar());
+    assert_eq!(ui.get_profile_location().as_str(), "Rome");
+
+    // With no upload during the load, the answer sets the flag.
+    apply_loaded_profile(&ui, &alpha, located("Rome"), false, &revision, 1);
+    assert!(!ui.get_profile_has_avatar());
+}
+
+#[test]
 fn a_failed_profile_load_shows_an_error_until_the_next_selection() {
     let (ui, _worker_rx) = alpha_profile_window();
     let alpha = source_of("account", "alpha");
@@ -24407,6 +24422,89 @@ fn a_failed_line_goes_back_to_its_window_after_a_window_change() {
     restore_queued(&mut state, queued);
     assert_eq!(draft_of(&state, &key), Some(body.as_str()));
     assert_eq!(draft_of(&state, &other), None);
+}
+
+/// A channel window that holds a failed reply to `alice` under a newer draft.
+fn held_reply_state() -> (WorkerState, (String, String), String) {
+    let url = one_shot_server(500);
+    let (mut state, key, body) = unsent_state(url, "#rust", false);
+    send_and_collect(&mut state, &body);
+    state.transcript.drafts.insert(key.clone(), "newer".into());
+    (state, key, body)
+}
+
+/// Feeds a presence frame, then empties the field and restores the held line.
+fn restore_after_frames(state: &mut WorkerState, key: &(String, String), frames: &[Value]) {
+    for frame in frames {
+        assert_eq!(reply_presence::track_frame(state, key, frame), None);
+    }
+    assert_eq!(draft_of(state, key), Some("newer"));
+    state.transcript.drafts.remove(key);
+    restore_into_empty_field(state, None);
+}
+
+#[test]
+fn a_held_reply_follows_nick_changes() {
+    let (mut state, key, body) = held_reply_state();
+    let rename = |from: &str, to: &str| serde_json::json!({"kind": "nick_change", "sender": from, "meta": {"new_nick": to}});
+    state
+        .transcript
+        .members
+        .insert(key.clone(), vec![("carol".to_string(), String::new())]);
+    restore_after_frames(
+        &mut state,
+        &key,
+        &[rename("alice", "bob"), rename("bob", "carol")],
+    );
+    let renamed = body.replacen("<alice>", "<carol>", 1);
+    assert_eq!(draft_of(&state, &key), Some(renamed.as_str()));
+    assert!(!reply_presence::target_left(&state));
+    let context = &state.transcript.reply_contexts[&key];
+    assert!(renamed.starts_with(context.quote()));
+}
+
+#[test]
+fn a_held_reply_keeps_a_departure_after_a_return() {
+    for departure in [
+        serde_json::json!({"kind": "part", "sender": "alice"}),
+        serde_json::json!({"kind": "quit", "sender": "alice"}),
+        serde_json::json!({"kind": "kick", "sender": "op", "meta": {"target": "alice"}}),
+    ] {
+        let (mut state, key, body) = held_reply_state();
+        state
+            .transcript
+            .members
+            .insert(key.clone(), vec![("alice".to_string(), String::new())]);
+        let join = serde_json::json!({"kind": "join", "sender": "alice"});
+        restore_after_frames(&mut state, &key, &[departure, join]);
+        assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+        assert!(reply_presence::target_left(&state));
+    }
+}
+
+#[test]
+fn a_held_reply_follows_the_roster() {
+    let (mut state, key, _) = held_reply_state();
+    for nick in ["alice", "carol"] {
+        state
+            .transcript
+            .members
+            .insert(key.clone(), vec![(nick.to_string(), String::new())]);
+        reply_presence::refresh_roster(&mut state, &key);
+    }
+    state.transcript.drafts.remove(&key);
+    restore_into_empty_field(&mut state, None);
+    assert!(reply_presence::target_left(&state));
+}
+
+#[test]
+fn a_dismissed_channel_keeps_the_held_text_without_its_reply() {
+    let (mut state, key, body) = held_reply_state();
+    unsent::drop_held_replies(&mut state.transcript.unsent, &key.0, &key.1);
+    state.transcript.drafts.remove(&key);
+    restore_into_empty_field(&mut state, None);
+    assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+    assert!(!state.transcript.reply_contexts.contains_key(&key));
 }
 
 #[test]
