@@ -2810,7 +2810,7 @@ async fn run_worker(
                             .await;
                     }
                     Some(WorkerCommand::UploadPrefChanged { session, change }) => {
-                        run_upload_pref_changed(&mut state, session, change).await;
+                        run_upload_pref_changed(&state, &ui, session, change);
                     }
                     Some(WorkerCommand::ReloadUploadPrefs {
                         session,
