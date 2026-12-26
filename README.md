@@ -275,10 +275,9 @@ Cordiale also covers:
   HEVC, VP9 and AV1 video on the hardware of the computer. The release
   packages get this feature as follows:
   - Windows x64 and ARM64: D3D11VA or DXVA2, with FFmpeg linked statically.
-  - macOS x64 and ARM64: VideoToolbox, with FFmpeg linked statically.
   - Linux: no hardware decoding and no FFmpeg.
 
-  If the hardware build of a Windows or macOS package fails, that package uses
+  If the hardware build of a Windows package fails, that package uses
   software decoding only and does not link FFmpeg. If the hardware cannot
   decode a video or stops during playback, the player uses the Rust decoder.
   A file that can't be decoded shows an error message. A video whose sound
