@@ -434,6 +434,21 @@ fn upload_timeout(len: usize) -> Duration {
     UPLOAD_TIMEOUT.max(by_size)
 }
 
+/// Adds `chunk` to `bytes`, or gives `false` when the result is over `limit`.
+/// The room doubles as in a normal `Vec`, but it stops at `limit`.
+fn append_within(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    if chunk.len() > limit.saturating_sub(bytes.len()) {
+        return false;
+    }
+    let needed = bytes.len() + chunk.len();
+    if needed > bytes.capacity() {
+        let room = bytes.capacity().saturating_mul(2).clamp(needed, limit);
+        bytes.reserve_exact(room - bytes.len());
+    }
+    bytes.extend_from_slice(chunk);
+    true
+}
+
 impl GrappaClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         // Building only fails if the TLS backend can't initialise; the
@@ -4037,10 +4052,12 @@ impl GrappaClient {
         {
             return Err(too_large);
         }
-        let mut bytes = Vec::with_capacity(expected);
+        // Reserve the whole length only when the server declares it too. The
+        // buffer never gets more room than that length. A drop of this future
+        // stops the read and frees the buffer.
+        let mut bytes = Vec::with_capacity(response.content_length().map_or(0, |_| expected));
         while let Some(chunk) = response.chunk().await? {
-            bytes.extend_from_slice(&chunk);
-            if bytes.len() > expected {
+            if !append_within(&mut bytes, &chunk, expected) {
                 return Err(too_large);
             }
         }
@@ -9206,6 +9223,71 @@ mod tests {
         assert!(requests
             .iter()
             .all(|request| !request.headers.contains_key("authorization")));
+    }
+
+    #[test]
+    fn a_buffer_that_grows_by_chunks_never_gets_more_room_than_the_limit() {
+        const LIMIT: usize = 64 * 1024 + 16;
+        let mut bytes = Vec::new();
+        for _ in 0..64 {
+            assert!(append_within(&mut bytes, &[1; 1024], LIMIT));
+            assert!(bytes.capacity() <= LIMIT);
+        }
+        assert!(!append_within(&mut bytes, &[1; 17], LIMIT));
+        assert!(append_within(&mut bytes, &[1; 16], LIMIT));
+        assert_eq!(bytes.len(), LIMIT);
+        assert_eq!(bytes.capacity(), LIMIT);
+        assert!(!append_within(&mut bytes, &[1], LIMIT));
+        assert!(append_within(&mut bytes, &[], LIMIT));
+    }
+
+    #[tokio::test]
+    async fn encrypted_download_without_a_declared_length_keeps_a_bounded_buffer() {
+        use crate::e2e_file::{seal, FileDescriptor};
+        use crate::upload::UploadCategory;
+        use std::io::{Read, Write};
+        let plain = vec![7u8; 100_000];
+        let sealed = seal(&plain).expect("seal");
+        let body = sealed.ciphertext.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        // The mock server always declares a length, so this one is by hand.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut part = [0u8; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let read = stream.read(&mut part).expect("request");
+                assert_ne!(read, 0, "request cut");
+                request.extend_from_slice(&part[..read]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .expect("head");
+            for chunk in body.chunks(1024) {
+                write!(stream, "{:x}\r\n", chunk.len()).expect("chunk size");
+                stream.write_all(chunk).expect("chunk");
+                stream.write_all(b"\r\n").expect("chunk end");
+            }
+            stream.write_all(b"0\r\n\r\n").expect("end");
+        });
+        let valid = FileDescriptor::for_sealed(
+            &sealed,
+            &format!("{base}/uploads/chunked"),
+            "2099-01-01T00:00:00Z",
+            ("a.txt", "text/plain", UploadCategory::Document),
+        )
+        .validate(&base, 1_000)
+        .expect("valid");
+        let bytes = GrappaClient::new(base)
+            .fetch_encrypted_file(&valid)
+            .await
+            .expect("download");
+        server.join().expect("server");
+        assert_eq!(bytes.capacity(), sealed.ciphertext.len());
+        assert_eq!(valid.open(&bytes).expect("open"), plain);
     }
 
     #[tokio::test]
