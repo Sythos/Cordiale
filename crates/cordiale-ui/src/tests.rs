@@ -23130,6 +23130,24 @@ fn a_late_profile_answer_does_not_replace_the_selected_network() {
 }
 
 #[test]
+fn a_late_profile_save_answer_keeps_the_avatar_of_a_newer_upload() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    apply_profile_avatar(&ui, &alpha, false);
+    // The upload ends before the older answer of the save arrives.
+    apply_profile_avatar(&ui, &alpha, true);
+    apply_saved_profile(&ui, &alpha, located("Rome"), false);
+    assert!(ui.get_profile_has_avatar());
+    assert_eq!(ui.get_profile_location().as_str(), "Rome");
+
+    // An empty form takes the flag of the answer.
+    ui.invoke_settings_network_selected("beta".into());
+    ui.invoke_settings_network_selected("alpha".into());
+    apply_saved_profile(&ui, &alpha, located("Rome"), true);
+    assert!(ui.get_profile_has_avatar());
+}
+
+#[test]
 fn a_failed_profile_load_shows_an_error_until_the_next_selection() {
     let (ui, _worker_rx) = alpha_profile_window();
     let alpha = source_of("account", "alpha");

@@ -9146,6 +9146,23 @@ pub(crate) fn apply_profile(
     ui.set_profile_network(source.network.as_str().into());
 }
 
+/// Shows the profile that a save returns. A save does not change the avatar,
+/// and its answer can be older than an avatar upload that runs at the same
+/// time, so a form that already shows `source` keeps its avatar flag.
+pub(crate) fn apply_saved_profile(
+    ui: &AppWindow,
+    source: &ProfileSource,
+    fields: ProfileFields,
+    avatar: bool,
+) {
+    let avatar = if shown_profile_source(ui).as_ref() == Some(source) {
+        ui.get_profile_has_avatar()
+    } else {
+        avatar
+    };
+    apply_profile(ui, source, fields, avatar);
+}
+
 /// Shows that the load for `source` failed. A form that already shows this
 /// network stays.
 pub(crate) fn apply_profile_load_failure(ui: &AppWindow, source: &ProfileSource) {
@@ -9280,7 +9297,8 @@ async fn handle_profile_save(
                 .prefs
                 .profile_baselines
                 .insert(source.clone(), saved.clone());
-            let _ = ui.upgrade_in_event_loop(move |ui| apply_profile(&ui, &source, saved, avatar));
+            let _ = ui
+                .upgrade_in_event_loop(move |ui| apply_saved_profile(&ui, &source, saved, avatar));
             set_status("profile-saved");
         }
         Err(err) => {
