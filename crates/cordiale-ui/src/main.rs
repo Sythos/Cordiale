@@ -39,6 +39,7 @@ mod channels;
 mod command_replies;
 mod command_usage;
 mod dates;
+mod dcc_auto_accept;
 mod dcc_result;
 mod debug_info;
 mod e2e_files;
@@ -149,6 +150,7 @@ use admin_loads::*;
 use attach_target::*;
 use channels::*;
 use command_replies::*;
+use dcc_auto_accept::*;
 use e2e_runtime::*;
 use frames::*;
 use history::*;
@@ -599,7 +601,13 @@ enum WorkerCommand {
         /// doesn't offer the setting (older than protocol v32).
         away_nick_suffix: Option<String>,
     },
-    DccAutoAcceptToggle(bool),
+    DccAutoAcceptToggle {
+        /// The account session and network that the checkbox showed.
+        session: String,
+        network: String,
+        enabled: bool,
+    },
+    DccAutoAcceptReload,
     NotifyAdd {
         target: NotifyTarget,
         nick: String,
@@ -1611,6 +1619,8 @@ struct SettingsState {
     /// The profile fields as Grappa last reported them, for each session
     /// and network; a save sends only what differs from these.
     profile_baselines: HashMap<ProfileSource, ProfileFields>,
+    /// The DCC auto-accept values that the server confirmed.
+    dcc_auto_accept: DccAutoAccept,
     /// Upload limits from the latest `server_settings_changed`, shown read
     /// only in Settings (Cordiale doesn't upload files yet).
     upload_limits: Option<UploadLimits>,
@@ -2180,6 +2190,7 @@ impl WorkerState {
                 notification_prefs: None,
                 prefs_session: 0,
                 web_bundle: None,
+                dcc_auto_accept: DccAutoAccept::default(),
                 watch_patterns: Vec::new(),
                 watchlist: WatchlistRequests::default(),
                 theme: settings.theme,
@@ -3205,8 +3216,12 @@ async fn run_worker(
                         )
                         .await;
                     }
-                    Some(WorkerCommand::DccAutoAcceptToggle(enabled)) => {
-                        run_dcc_auto_accept_toggle(&mut state, enabled).await;
+                    Some(WorkerCommand::DccAutoAcceptToggle { session, network, enabled }) => {
+                        run_dcc_auto_accept_toggle(&mut state, &ui, session, network, enabled)
+                            .await;
+                    }
+                    Some(WorkerCommand::DccAutoAcceptReload) => {
+                        load_dcc_auto_accept(&mut state, &ui).await;
                     }
                     Some(WorkerCommand::IgnoreAdd { mask, text_pattern }) => {
                         run_ignore_add(&mut state, &ui, mask, text_pattern).await;
@@ -4014,6 +4029,7 @@ async fn finish_connect(
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                reset_dcc_auto_accept_view(&ui, &identity_session);
                 reset_notify_session(&ui);
                 reset_security_page(&ui);
                 ui.set_security_session(security_session);
@@ -8389,18 +8405,11 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
             .publish(alias_load, Arc::new(aliases.clone()));
     }
     let vhost = client.fetch_vhost_settings(token).await;
-    let dcc_auto_accept = match &state.prefs.settings_network {
-        Some(network) => client
-            .fetch_dcc_auto_accept(token, network)
-            .await
-            .unwrap_or(false),
-        None => false,
-    };
-
     let alias_rows = aliases.map(alias_rows);
 
     let (vhost_rows, vhost_state, vhost_error) = vhost_panel(vhost);
 
+    let ui_for_dcc = ui.clone();
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_settings_ignores(ignore_rows_model(ignores));
@@ -8412,8 +8421,8 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         ui.set_settings_vhost_options(Rc::new(slint::VecModel::from(vhost_rows)).into());
         ui.set_settings_vhost_state(vhost_state);
         ui.set_settings_vhost_error(vhost_error.into());
-        ui.set_pref_dcc_auto_accept(dcc_auto_accept);
     });
+    load_dcc_auto_accept(state, &ui_for_dcc).await;
 }
 
 /// The ignore list as Slint rows, keeping every pair (two rules may share

@@ -23918,6 +23918,61 @@ fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
     assert!(ui.get_admin_refresh_error().contains("users"));
 }
 
+#[test]
+fn a_late_dcc_auto_accept_result_changes_nothing() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let mut values = DccAutoAccept::default();
+    reset_dcc_auto_accept_view(&ui, "first");
+    ui.set_settings_network("oftc".into());
+    let on = values.read("first", "libera", Some(true));
+
+    // Network A answers while the page shows network B.
+    apply_dcc_reply(&ui, "first", "libera", on);
+    assert_eq!(ui.get_dcc_auto_accept_state(), 0);
+    assert!(!ui.get_pref_dcc_auto_accept());
+
+    // An earlier account answers for a network with the same name.
+    ui.set_settings_network("libera".into());
+    reset_dcc_auto_accept_view(&ui, "second");
+    apply_dcc_reply(&ui, "first", "libera", on);
+    assert_eq!(ui.get_dcc_auto_accept_state(), 0);
+
+    apply_dcc_reply(&ui, "second", "libera", on);
+    assert_eq!(ui.get_dcc_auto_accept_state(), 2);
+    assert!(ui.get_pref_dcc_auto_accept());
+}
+
+#[test]
+fn a_dcc_auto_accept_request_carries_its_session_and_network() {
+    let (ui, mut worker_rx, _tx) = identity_window_with_edits();
+    reset_dcc_auto_accept_view(&ui, "account");
+    let mut values = DccAutoAccept::default();
+    apply_dcc_view(&ui, values.read("account", "libera", Some(true)));
+
+    ui.invoke_dcc_auto_accept_toggled(false);
+    // No unconfirmed value stays on screen.
+    assert_eq!(ui.get_dcc_auto_accept_state(), 0);
+    match worker_rx.try_recv() {
+        Ok(WorkerCommand::DccAutoAcceptToggle {
+            session,
+            network,
+            enabled,
+        }) => {
+            assert_eq!(session, "account");
+            assert_eq!(network, "libera");
+            assert!(!enabled);
+        }
+        _ => panic!("expected DccAutoAcceptToggle"),
+    }
+
+    // Another network drops the value of the earlier one at once.
+    apply_dcc_view(&ui, values.read("account", "libera", Some(true)));
+    ui.invoke_settings_network_selected("oftc".into());
+    assert_eq!(ui.get_dcc_auto_accept_state(), 0);
+    assert!(!ui.get_pref_dcc_auto_accept());
+}
+
 /// A signed-in worker state, with the channel on which the Admin reads
 /// answer.
 fn admin_load_state(
