@@ -20,10 +20,12 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Keeps the README in agreement with the package matrix.
+//! Keeps the current support claims in agreement with the package matrix.
 //!
-//! The README states that macOS support ended. The package workflow and the
-//! current package claims must agree with that notice.
+//! The README states that macOS support ended. The package workflow, the
+//! current package claims and the current file tables must agree with that
+//! notice. The guard reads only those tables, so a dated historical note
+//! outside them can still name an old platform.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -32,6 +34,11 @@ use std::path::PathBuf;
 const NOTICE: &str = "**macOS support ended on 25 December 2026.**";
 const REASON: &str = "The macOS runners on the current GitHub Free plan are difficult to maintain.";
 const PACKAGE_LIST: &str = "packages get this feature as follows:\n";
+/// Each document with a current table of local files, and the text before it.
+const FILE_TABLES: &[(&str, &str)] = &[
+    ("docs/protocol-notes.md", "**File locali, nelle cartelle"),
+    ("docs/installation.md", "## Where Cordiale keeps its files"),
+];
 
 fn read(path: &str) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -57,6 +64,32 @@ fn matrix_platforms() -> BTreeSet<&'static str> {
             }
         })
         .collect()
+}
+
+/// The first column of the first table after `marker`, without the header.
+fn table_platforms<'a>(document: &'a str, marker: &str) -> BTreeSet<&'a str> {
+    let (_, rest) = document
+        .split_once(marker)
+        .expect("the document has the text before the table");
+    rest.lines()
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| line.starts_with('|'))
+        .skip(2)
+        .filter_map(|row| row.split('|').nth(1))
+        .map(str::trim)
+        .collect()
+}
+
+#[test]
+fn the_file_tables_list_the_platforms_of_the_package_matrix() {
+    for (path, marker) in FILE_TABLES {
+        let document = read(path);
+        assert_eq!(
+            table_platforms(&document, marker),
+            matrix_platforms(),
+            "wrong platforms in the file table of {path}"
+        );
+    }
 }
 
 #[test]

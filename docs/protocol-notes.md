@@ -824,8 +824,6 @@ canale già joined sia per uno solo in autojoin.
 |-|-|-|-|
 | Linux | `~/.config/cordiale` | `~/.local/share/cordiale` | `~/.local/state/cordiale` |
 | Windows | `%APPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` |
-| macOS | `~/Library/Application Support/cordiale` | `~/Library/Application Support/cordiale` | `~/Library/Application Support/cordiale` |
-
 Le credenziali stanno nella cartella dati *locale* perché non devono mai
 roamare su un dominio Windows. Nei report (pagina Debug) la home è scritta `~`,
 come `%APPDATA%` e `%LOCALAPPDATA%` su Windows, così il nome utente non compare
