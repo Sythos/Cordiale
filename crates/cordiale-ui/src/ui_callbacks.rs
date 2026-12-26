@@ -494,7 +494,13 @@ pub(crate) fn register_passkey_callbacks(
         let _ = tx_for_offer_accept.send(WorkerCommand::E2ePairOffer(true));
     });
     let tx_for_offer_dismiss = worker_tx.clone();
+    let weak_for_offer_dismiss = ui.as_weak();
     ui.on_dismiss_pair_offer(move || {
+        // Here and not in the worker only: without a session token the worker
+        // cannot close the offer.
+        if let Some(ui) = weak_for_offer_dismiss.upgrade() {
+            ui.set_e2e_pair_offer_visible(false);
+        }
         let _ = tx_for_offer_dismiss.send(WorkerCommand::E2ePairOffer(false));
     });
     ui.on_format_chat_copy(|lines| chat_copy_text(&lines).into());
@@ -655,6 +661,10 @@ pub(crate) fn register_navigation_callbacks(
             ui.set_upload_confirm_ready(false);
             upload_prefs::reset(&ui);
             reset_display_prefs(&ui);
+            // The pairing windows belong to this session.
+            ui.set_e2e_pair_offer_visible(false);
+            ui.set_e2e_pair_dialog_visible(false);
+            ui.set_e2e_pair_offered(false);
             ui.set_screen("connect".into());
             ui.set_connection_destination("".into());
             ui.set_status_kind("".into());

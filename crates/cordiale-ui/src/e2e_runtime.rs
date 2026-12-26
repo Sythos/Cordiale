@@ -296,6 +296,11 @@ impl E2eRuntime {
         OfferDecision::Show
     }
 
+    /// Drops the waiting offer of a session that ended.
+    pub(crate) fn clear_offer(&mut self) {
+        self.offer = None;
+    }
+
     fn remember_offer(&mut self, id: &str) {
         if self.seen_offers.iter().any(|seen| seen == id) {
             return;
@@ -2065,9 +2070,13 @@ fn clear_pairing_dialog(ui: &slint::Weak<AppWindow>) {
 /// Shows or hides the in-app offer of the receiving device. The offer holds
 /// no value: the join data stays in the worker until the user accepts.
 fn set_offer_dialog(ui: &slint::Weak<AppWindow>, visible: bool) {
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.set_e2e_pair_offer_visible(visible);
-    });
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_offer_dialog(&ui, visible));
+}
+
+/// The window side of `set_offer_dialog`. A late request of an ended session
+/// must not show the offer on the sign-in screen.
+pub(crate) fn apply_offer_dialog(ui: &AppWindow, visible: bool) {
+    ui.set_e2e_pair_offer_visible(visible && ui.get_screen() != "connect");
 }
 
 /// The answer of the user to the waiting offer: accept (`true`) or dismiss
@@ -3014,7 +3023,11 @@ pub(crate) fn handle_e2e_pairing_offer(
     let Some(user) = state.conn.identifier.as_deref() else {
         return;
     };
-    if frame.topic != format!("grappa:user:{user}") || state.conn.guest_session {
+    // A revoked session has no token: its late frames open no offer.
+    if state.conn.token.is_none()
+        || frame.topic != format!("grappa:user:{user}")
+        || state.conn.guest_session
+    {
         return;
     }
     let Some(offer) = route_e2e_pairing_offer(frame) else {
@@ -5671,6 +5684,7 @@ mod tests {
         payload["expires_at"] = soon.into();
         let mut state = WorkerState::new();
         state.conn.identifier = Some("vjt".to_string());
+        state.conn.token = Some("t".to_string());
         state.conn.server_protocol_version = P55;
         state
             .networks
@@ -5706,6 +5720,37 @@ mod tests {
         handle_e2e_pairing_offer(&mut state, &ui, &offer_frame("grappa:user:vjt", payload));
         assert!(state.e2e.offer.is_some());
         assert!(state.e2e.pairing.is_none());
+    }
+
+    #[test]
+    fn a_revoked_session_drops_the_offer_and_ignores_a_late_one() {
+        let ui = slint::Weak::<AppWindow>::default();
+        let soon = chrono::DateTime::from_timestamp(e2e_now() + 120, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let mut payload = offer_payload(OFFER_ID);
+        payload["expires_at"] = soon.into();
+        let frame = offer_frame("grappa:user:vjt", payload);
+        let mut state = WorkerState::new();
+        state.conn.identifier = Some("vjt".to_string());
+        state.conn.token = Some("t".to_string());
+        state.conn.server_protocol_version = P55;
+        state
+            .networks
+            .own_nicks
+            .insert("libera".to_string(), "vjt".to_string());
+        state.e2e.needs_pairing.insert("libera".to_string());
+        handle_e2e_pairing_offer(&mut state, &ui, &frame);
+        assert!(state.e2e.offer.is_some());
+
+        end_revoked_session(&mut state, &ui, false);
+        assert!(state.e2e.offer.is_none());
+
+        // Forget the first one, so only the missing token refuses it.
+        state.e2e.seen_offers.clear();
+        handle_e2e_pairing_offer(&mut state, &ui, &frame);
+        assert!(state.e2e.offer.is_none());
     }
 
     #[test]

@@ -15239,6 +15239,8 @@ fn end_revoked_session(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, flo
         }
     }
     state.conn.token = None;
+    // The pairing offer belongs to the ended session.
+    state.e2e.clear_offer();
     // A late notice of this session must not reach the console.
     state.service_console = None;
     stop_read_cursor_sync(state);
