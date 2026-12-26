@@ -37,8 +37,18 @@ jobs:
           rustup default stable
           rustup component add clippy
 
-      # The audit reads only Cargo.lock, so it runs first: a new advisory fails
-      # the job in about a minute, not after the build and the tests.
+      # Each Cargo command below uses --locked, so the audit and the builds use
+      # the committed Cargo.lock. A stale lockfile fails here, before the audit.
+      - name: Check that Cargo.lock agrees with the manifests
+        shell: bash
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Check that a stale Cargo.lock stops the build
+        if: runner.os == 'Linux'
+        run: bash packaging/check-lockfile.sh
+
+      # The audit reads only Cargo.lock, so it runs before the build: a new
+      # advisory fails the job early, not after the build and the tests.
       - name: Install cargo-audit
         if: runner.os == 'Linux'
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
@@ -76,10 +86,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Check workspace
-        run: cargo check --workspace
+        run: cargo check --locked --workspace
 
       - name: Lint with Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # The mock-server tests open many local connections. Windows keeps each
       # closed one in TIME_WAIT, and the default range of 16384 ephemeral
@@ -89,7 +99,7 @@ jobs:
         run: netsh int ipv4 set dynamicport tcp start=10000 num=55536
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       # A test render with sample build values, before any tag publishes the
       # notes of this version.
@@ -114,7 +124,7 @@ jobs:
       # time. `cargo test` builds no binary for this crate, hence the build.
       - name: Build binary for the dependency check
         if: runner.os == 'Linux'
-        run: cargo build --package cordiale-ui
+        run: cargo build --locked --package cordiale-ui
 
       - name: Check Linux runtime dependencies
         if: runner.os == 'Linux'
@@ -199,7 +209,7 @@ jobs:
       - name: Build the development binary
         shell: pwsh
         run: |
-          cargo rustc --package cordiale-ui --bin cordiale-ui -- -C link-arg=/STACK:8388608
+          cargo rustc --locked --package cordiale-ui --bin cordiale-ui -- -C link-arg=/STACK:8388608
           if ($LASTEXITCODE -ne 0) {
             throw "cargo rustc failed with exit code $LASTEXITCODE"
           }
@@ -212,7 +222,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "magick failed with exit code $LASTEXITCODE"
           }
-          cargo build --release --package cordiale-ui
+          cargo build --locked --release --package cordiale-ui
           if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
           }
@@ -430,10 +440,10 @@ jobs:
           sudo apt-get install --yes             libasound2-dev             libfontconfig1-dev             libgl1-mesa-dev             libudev-dev             libxcb1-dev             libxcb-render0-dev             libxcb-shape0-dev             libxcb-xfixes0-dev             libxkbcommon-dev             libxkbcommon-x11-dev
 
       - name: Lint with Clippy (ctap-hid)
-        run: cargo clippy --package cordiale-ui --all-targets --features ctap-hid -- -D warnings
+        run: cargo clippy --locked --package cordiale-ui --all-targets --features ctap-hid -- -D warnings
 
       - name: Run tests (ctap-hid)
-        run: cargo test --package cordiale-ui --features ctap-hid
+        run: cargo test --locked --package cordiale-ui --features ctap-hid
 
   # The video-shrink feature (re-encoding a video before an upload) links
   # FFmpeg, so the default build never compiles it. Here it is checked
@@ -460,16 +470,16 @@ jobs:
           sudo apt-get install --yes clang pkg-config libasound2-dev libfontconfig1-dev libgl1-mesa-dev libudev-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
 
       - name: Lint with Clippy (video-shrink)
-        run: cargo clippy --package cordiale-core --all-targets --features video-shrink -- -D warnings
+        run: cargo clippy --locked --package cordiale-core --all-targets --features video-shrink -- -D warnings
 
       - name: Run tests (video-shrink)
-        run: cargo test --package cordiale-core --features video-shrink
+        run: cargo test --locked --package cordiale-core --features video-shrink
 
       - name: Lint desktop client with Clippy (video-shrink)
-        run: cargo clippy --package cordiale-ui --all-targets --features video-shrink -- -D warnings
+        run: cargo clippy --locked --package cordiale-ui --all-targets --features video-shrink -- -D warnings
 
       - name: Run desktop client tests (video-shrink)
-        run: cargo test --package cordiale-ui --features video-shrink
+        run: cargo test --locked --package cordiale-ui --features video-shrink
 
   # The hw-decode feature (hardware video decoding in the media player) links
   # FFmpeg, so the default build never compiles it. Here it is checked against
@@ -497,10 +507,10 @@ jobs:
           sudo apt-get install --yes clang pkg-config libasound2-dev libfontconfig1-dev libgl1-mesa-dev libudev-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
 
       - name: Lint with Clippy (hw-decode)
-        run: cargo clippy --package cordiale-ui --all-targets --features hw-decode -- -D warnings
+        run: cargo clippy --locked --package cordiale-ui --all-targets --features hw-decode -- -D warnings
 
       - name: Run tests (hw-decode)
-        run: cargo test --package cordiale-ui --features hw-decode media_
+        run: cargo test --locked --package cordiale-ui --features hw-decode media_
 
   # Windows x64 links FFmpeg statically from vcpkg, the same way as the release
   # package, so a missing system library (the Media Foundation GUID libraries
@@ -555,13 +565,13 @@ jobs:
       - name: Build binary (hw-decode)
         shell: pwsh
         run: |
-          cargo build --package cordiale-ui --features hw-decode
+          cargo build --locked --package cordiale-ui --features hw-decode
           if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
           }
 
       - name: Lint with Clippy (hw-decode)
-        run: cargo clippy --package cordiale-ui --all-targets --features hw-decode -- -D warnings
+        run: cargo clippy --locked --package cordiale-ui --all-targets --features hw-decode -- -D warnings
 
       - name: Run tests (hw-decode)
-        run: cargo test --package cordiale-ui --features hw-decode media_
+        run: cargo test --locked --package cordiale-ui --features hw-decode media_

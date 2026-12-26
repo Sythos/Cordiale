@@ -602,13 +602,11 @@ async fn open_service_console(
         .filter(|((known_network, _), _)| known_network == network)
         .flat_map(|(_, messages)| messages.iter().filter_map(|message| message.message_id))
         .max();
-    state.service_console = Some(ServiceConsoleState {
-        network: network.to_string(),
-        service: service.clone(),
+    state.service_console = Some(ServiceConsoleState::new(
+        network.to_string(),
+        service.clone(),
         since_id,
-        seen_ids: std::collections::HashSet::new(),
-        lines: Vec::new(),
-    });
+    ));
     let service_for_ui = service.clone();
     let network_for_ui = network.to_string();
     let session = current_identity_session(state);

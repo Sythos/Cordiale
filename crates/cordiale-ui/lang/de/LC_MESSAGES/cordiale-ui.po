@@ -1501,6 +1501,26 @@ msgid "Accept DCC files from open private conversations automatically"
 msgstr "DCC-Dateien aus offenen Privatgesprächen automatisch annehmen"
 
 msgctxt "AppWindow"
+msgid "DCC auto-accept: waiting for the server…"
+msgstr "Automatische DCC-Annahme: Warten auf den Server…"
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. Last confirmed value: on."
+msgstr "Die Einstellung zur automatischen DCC-Annahme kann nicht gelesen werden. Letzter bestätigter Wert: ein."
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. Last confirmed value: off."
+msgstr "Die Einstellung zur automatischen DCC-Annahme kann nicht gelesen werden. Letzter bestätigter Wert: aus."
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. The value is unknown."
+msgstr "Die Einstellung zur automatischen DCC-Annahme kann nicht gelesen werden. Der Wert ist unbekannt."
+
+msgctxt "AppWindow"
+msgid "Cannot save the DCC auto-accept setting. The box shows the last confirmed value."
+msgstr "Die Einstellung zur automatischen DCC-Annahme kann nicht gespeichert werden. Das Kästchen zeigt den letzten bestätigten Wert."
+
+msgctxt "AppWindow"
 msgid "You were kicked from this channel."
 msgstr "Du wurdest aus diesem Kanal gekickt."
 
@@ -2595,6 +2615,10 @@ msgstr "Das Serverfenster akzeptiert nur Befehle mit Schrägstrich."
 msgctxt "AppWindow"
 msgid "Could not load the server messages. Live messages may still arrive."
 msgstr "Die Servernachrichten konnten nicht geladen werden. Live-Nachrichten können weiterhin eintreffen."
+
+msgctxt "AppWindow"
+msgid "Could not load the notification settings."
+msgstr "Die Benachrichtigungseinstellungen konnten nicht geladen werden."
 
 msgctxt "AppWindow"
 msgid "Could not load the history."

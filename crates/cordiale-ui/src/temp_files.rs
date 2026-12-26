@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -130,18 +130,28 @@ impl Drop for Tracked<'_> {
     }
 }
 
-/// Removes `paths`. A stalled drive can also block a removal, so each one runs
-/// on its own thread and the wait for a result takes at most `limit`.
-fn remove_within(paths: Vec<PathBuf>, limit: Duration) -> bool {
+/// Removes one file. `true` when the file is gone.
+fn remove_file(path: &Path) -> bool {
+    std::fs::remove_file(path).is_ok() || !path.exists()
+}
+
+/// Removes `paths` with `remove`. A stalled drive can also block a removal, so
+/// each one runs on its own thread. The wait for all results together takes at
+/// most `limit`.
+fn remove_within(paths: Vec<PathBuf>, limit: Duration, remove: fn(&Path) -> bool) -> bool {
     let count = paths.len();
     let (done, results) = std::sync::mpsc::channel();
     for path in paths {
         let done = done.clone();
         std::thread::spawn(move || {
-            let _ = done.send(std::fs::remove_file(&path).is_ok() || !path.exists());
+            let _ = done.send(remove(&path));
         });
     }
-    let removed = (0..count).filter(|_| results.recv_timeout(limit) == Ok(true));
+    let deadline = Instant::now() + limit;
+    let removed = (0..count).filter(|_| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        results.recv_timeout(left) == Ok(true)
+    });
     removed.count() == count
 }
 
@@ -268,7 +278,7 @@ impl Scratch {
         };
         let tracked = std::mem::take(&mut state.tracked);
         drop(state);
-        remove_within(tracked, limit) && removed && !timeout.timed_out()
+        remove_within(tracked, limit, remove_file) && removed && !timeout.timed_out()
     }
 
     /// Writes `bytes` to a new private file named `<prefix>-<unique><suffix>`.
@@ -525,6 +535,19 @@ mod tests {
         assert!(files.track(&ended).is_none());
         drop((tracked, task));
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn stalled_removals_share_one_time_limit() {
+        fn stall(_path: &Path) -> bool {
+            std::thread::sleep(Duration::from_secs(60));
+            true
+        }
+        let paths = (0..10).map(|n| PathBuf::from(n.to_string())).collect();
+        let start = Instant::now();
+        assert!(!remove_within(paths, Duration::from_millis(500), stall));
+        // One limit for each file gives 5 seconds.
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
