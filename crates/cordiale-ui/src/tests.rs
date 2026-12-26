@@ -25056,3 +25056,117 @@ fn a_refused_watchlist_change_keeps_the_cached_list() {
     assert_eq!(removed, Some(false));
     assert_eq!(state.networks.notify_lists[&1], ["bob"]);
 }
+
+/// The WHOIS card of `nick`, with values that only this nick has.
+fn whois_view_of(nick: &str) -> ReplyView {
+    let mut payload = whois_bundle_json();
+    payload["target"] = serde_json::json!(nick);
+    payload["user"] = serde_json::json!(format!("~{nick}"));
+    payload["account"] = serde_json::json!(nick);
+    payload["realname"] = serde_json::json!(format!("Realname of {nick}"));
+    let bundle = parse_whois_bundle(&payload, "grappa:user:vjt", "vjt").expect("valid bundle");
+    whois_bundle_view(&bundle)
+}
+
+fn one_pixel_avatar() -> slint::Image {
+    slint::Image::from_rgba8(slint::SharedPixelBuffer::new(1, 1))
+}
+
+fn assert_whois_popup_is_empty(ui: &AppWindow) {
+    use slint::Model as _;
+
+    assert!(!ui.get_whois_popup_open());
+    assert_eq!(ui.get_reply_rows().row_count(), 0);
+    assert_eq!(ui.get_reply_kind(), "");
+    assert_eq!(ui.get_reply_subject(), "");
+    assert_eq!(ui.get_reply_network(), "");
+    assert!(!ui.get_reply_avatar_visible());
+    assert_eq!(ui.get_reply_avatar().size().width, 0);
+}
+
+/// Opens a WHOIS popup, runs `end` and then delivers the late replies of the
+/// ended sign-in, before and after the next one starts.
+fn end_whois_session(avatar_shown: bool, end: impl FnOnce(&AppWindow)) {
+    use slint::Model as _;
+
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    // A local epoch: only the sign-in check can drop the late avatar.
+    let epoch = WhoisAvatarEpoch::new();
+    let current = epoch.begin_view();
+    let first = next_security_session();
+    ui.set_security_session(first);
+    apply_reply_view(&ui, first, &whois_view_of("alice"), true);
+    assert!(ui.get_whois_popup_open());
+    if avatar_shown {
+        apply_whois_avatar(&ui, first, &epoch, current, one_pixel_avatar());
+        assert!(ui.get_reply_avatar_visible());
+    }
+
+    end(&ui);
+
+    assert_whois_popup_is_empty(&ui);
+    apply_reply_view(&ui, first, &whois_view_of("alice"), true);
+    apply_whois_avatar(&ui, first, &epoch, current, one_pixel_avatar());
+    assert_whois_popup_is_empty(&ui);
+
+    let second = next_security_session();
+    ui.set_security_session(second);
+    apply_reply_view(&ui, first, &whois_view_of("alice"), true);
+    assert_whois_popup_is_empty(&ui);
+
+    apply_reply_view(&ui, second, &whois_view_of("bob"), true);
+    apply_whois_avatar(&ui, first, &epoch, current, one_pixel_avatar());
+    assert!(ui.get_whois_popup_open());
+    assert_eq!(ui.get_reply_subject(), "bob");
+    assert!(!ui.get_reply_avatar_visible());
+    assert!(ui
+        .get_reply_rows()
+        .iter()
+        .all(|row| !row.value.contains("alice")));
+}
+
+#[test]
+fn signing_out_closes_the_open_whois_popup() {
+    end_whois_session(true, |ui| ui.invoke_disconnect_requested());
+}
+
+#[test]
+fn a_revoked_session_drops_a_pending_whois_avatar() {
+    end_whois_session(false, |ui| {
+        show_revoked_session(ui, "reauthentication-required")
+    });
+}
+
+#[test]
+fn a_whois_reply_of_the_earlier_account_never_shows_after_a_switch() {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    let first = next_security_session();
+    ui.set_security_session(first);
+
+    // The account changes while the reply is still in the queue.
+    ui.invoke_disconnect_requested();
+    let second = next_security_session();
+    ui.set_security_session(second);
+    apply_reply_view(&ui, first, &whois_view_of("alice"), true);
+    assert_whois_popup_is_empty(&ui);
+
+    apply_reply_view(&ui, second, &whois_view_of("bob"), true);
+    assert!(ui.get_whois_popup_open());
+    assert_eq!(ui.get_reply_subject(), "bob");
+}
