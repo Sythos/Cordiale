@@ -101,6 +101,7 @@ use alias_book::{AliasBook, Aliases};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1842,6 +1843,9 @@ struct SessionState {
     shrink_cancel: std::sync::Arc<CancelFlag>,
     /// The avatar upload of the Settings network that can still apply.
     avatar_upload: PendingImage,
+    /// The number of avatar uploads that changed the profile form. A load
+    /// compares it to know that its avatar flag is old.
+    avatar_revision: Arc<AtomicU64>,
     /// The wallpaper upload of the theme editor that can still apply.
     wallpaper_upload: PendingImage,
     /// A sign-in waiting for its second factor (issue #118).
@@ -2172,6 +2176,7 @@ impl WorkerState {
                 own_listener_ready: std::collections::HashSet::new(),
                 shrink_cancel: new_session_cancel(),
                 avatar_upload: PendingImage::default(),
+                avatar_revision: Arc::default(),
                 wallpaper_upload: PendingImage::default(),
                 pending_totp: None,
                 security_session: 0,
@@ -9337,6 +9342,24 @@ pub(crate) fn apply_saved_profile(
     apply_profile(ui, source, fields, avatar);
 }
 
+/// Shows the profile that a load returns. An avatar upload can end after the
+/// server reads the profile, so a change of `avatar_revision` since the
+/// request makes the avatar flag of the answer old.
+pub(crate) fn apply_loaded_profile(
+    ui: &AppWindow,
+    source: &ProfileSource,
+    fields: ProfileFields,
+    avatar: bool,
+    avatar_revision: &AtomicU64,
+    revision_at_request: u64,
+) {
+    if avatar_revision.load(Ordering::Relaxed) == revision_at_request {
+        apply_profile(ui, source, fields, avatar);
+    } else {
+        apply_saved_profile(ui, source, fields, avatar);
+    }
+}
+
 /// Shows that the load for `source` failed. A form that already shows this
 /// network stays.
 pub(crate) fn apply_profile_load_failure(ui: &AppWindow, source: &ProfileSource) {
@@ -9375,6 +9398,8 @@ async fn load_identity_settings(
         session,
         network: network.to_string(),
     };
+    let avatar_revision = state.conn.avatar_revision.clone();
+    let revision_at_request = avatar_revision.load(Ordering::Relaxed);
     let Ok(networks) = client.fetch_networks(token).await else {
         let _ = ui.upgrade_in_event_loop(move |ui| apply_profile_load_failure(&ui, &source));
         return;
@@ -9398,7 +9423,16 @@ async fn load_identity_settings(
         .prefs
         .profile_baselines
         .insert(source.clone(), fields.clone());
-    let _ = ui.upgrade_in_event_loop(move |ui| apply_profile(&ui, &source, fields, avatar));
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        apply_loaded_profile(
+            &ui,
+            &source,
+            fields,
+            avatar,
+            &avatar_revision,
+            revision_at_request,
+        );
+    });
 }
 
 /// The nick, profile fields and avatar flag of `network` in the active
