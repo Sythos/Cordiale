@@ -450,20 +450,41 @@ enum WorkerCommand {
         text: String,
     },
     ToggleTheme,
-    SelectColorTheme(String),
+    /// Each theme action carries the session of the rows on screen.
+    SelectColorTheme {
+        session: u64,
+        key: String,
+    },
     /// Night slot of the account's theme pair; "" goes back to one theme.
-    SelectNightTheme(String),
+    SelectNightTheme {
+        session: u64,
+        key: String,
+    },
     /// Opens the theme editor on a theme key, or on a copy of the theme in
     /// use for "".
-    ThemeEdit(String),
+    ThemeEdit {
+        session: u64,
+        key: String,
+    },
     ThemeSave {
+        session: u64,
         theme_id: Option<i64>,
         name: String,
         payload: Value,
     },
-    ThemeDelete(i64),
-    ThemePublish(i64, bool),
-    ThemeCopy(i64),
+    ThemeDelete {
+        session: u64,
+        theme_id: i64,
+    },
+    ThemePublish {
+        session: u64,
+        theme_id: i64,
+        published: bool,
+    },
+    ThemeCopy {
+        session: u64,
+        theme_id: i64,
+    },
     ThemeBackgroundUpload(std::path::PathBuf),
     /// Leaves the editor, putting back the theme in use.
     ThemeEditorCancel,
@@ -802,11 +823,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.invoke_apply_color_scheme();
     // A built-in color theme applies from the first screen; a Grappa one
     // needs the session and is applied after sign-in.
-    if let Some(choice) = settings
-        .color_theme
-        .as_deref()
-        .and_then(|key| builtin_theme_choices().into_iter().find(|c| c.key == key))
-    {
+    if let Some(choice) = saved_builtin_theme() {
         set_active_palette(Some(choice.palette.clone()));
         push_palette(&ui, Some(&choice));
     }
@@ -2879,37 +2896,39 @@ async fn run_worker(
                     Some(WorkerCommand::ToggleTheme) => {
                         handle_toggle_theme(&mut state, &ui);
                     }
-                    Some(WorkerCommand::SelectColorTheme(key)) => {
-                        select_color_theme(&mut state, &ui, &key).await;
+                    Some(WorkerCommand::SelectColorTheme { session, key }) => {
+                        // The classic look and the built-in copies need no server.
+                        if server_theme_id(&key).is_none()
+                            || active_theme_row(&state, session, &key).is_some()
+                        {
+                            select_color_theme(&mut state, &ui, &key).await;
+                        }
                     }
-                    Some(WorkerCommand::ThemeEdit(key)) => {
-                        state.conn.wallpaper_upload.cancel();
-                        open_theme_editor(&state, &ui, &key).await;
+                    Some(WorkerCommand::ThemeEdit { session, key }) => {
+                        if theme_session_is_active(&state, session) {
+                            state.conn.wallpaper_upload.cancel();
+                            open_theme_editor(&state, &ui, &key).await;
+                        }
                     }
                     Some(WorkerCommand::ThemeSave {
+                        session,
                         theme_id,
                         name,
                         payload,
                     }) => {
-                        state.conn.wallpaper_upload.cancel();
-                        save_theme(&mut state, &ui, theme_id, &name, &payload).await;
-                    }
-                    Some(WorkerCommand::ThemeDelete(theme_id)) => {
-                        if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
-                            let result = client.delete_theme(&token, theme_id).await;
-                            report_theme_action(&ui, result.err());
-                            load_color_themes(&mut state, &ui).await;
+                        if theme_save_allowed(&state, session, theme_id) {
+                            state.conn.wallpaper_upload.cancel();
+                            save_theme(&mut state, &ui, theme_id, &name, &payload).await;
                         }
                     }
-                    Some(WorkerCommand::ThemePublish(theme_id, published)) => {
-                        if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
-                            let result = client.set_theme_published(&token, theme_id, published).await;
-                            report_theme_action(&ui, result.err());
-                            load_color_themes(&mut state, &ui).await;
-                        }
+                    Some(WorkerCommand::ThemeDelete { session, theme_id }) => {
+                        run_theme_delete(&mut state, &ui, session, theme_id).await;
                     }
-                    Some(WorkerCommand::ThemeCopy(theme_id)) => {
-                        run_theme_copy(&mut state, &ui, theme_id).await;
+                    Some(WorkerCommand::ThemePublish { session, theme_id, published }) => {
+                        run_theme_publish(&mut state, &ui, session, theme_id, published).await;
+                    }
+                    Some(WorkerCommand::ThemeCopy { session, theme_id }) => {
+                        run_theme_copy(&mut state, &ui, session, theme_id).await;
                     }
                     Some(WorkerCommand::ThemeBackgroundUpload(path)) => {
                         start_wallpaper_upload(&mut state, &ui, path);
@@ -2918,8 +2937,13 @@ async fn run_worker(
                         state.conn.wallpaper_upload.cancel();
                         load_color_themes(&mut state, &ui).await;
                     }
-                    Some(WorkerCommand::SelectNightTheme(key)) => {
-                        select_night_theme(&mut state, &ui, &key).await;
+                    Some(WorkerCommand::SelectNightTheme { session, key }) => {
+                        if theme_session_is_active(&state, session)
+                            && (key.is_empty()
+                                || active_theme_row(&state, session, &key).is_some())
+                        {
+                            select_night_theme(&mut state, &ui, &key).await;
+                        }
                     }
                     Some(WorkerCommand::SystemScheme(dark)) => {
                         let changed = state.prefs.system_dark != dark;
@@ -4121,6 +4145,10 @@ async fn finish_connect(
             // Each preference reply of an earlier session is stale from here.
             let prefs_session = begin_prefs_session();
             state.prefs.prefs_session = prefs_session;
+            // No theme of an earlier account stays until this list loads.
+            cancel_theme_backgrounds();
+            state.prefs.theme_choices = Vec::new();
+            state.prefs.theme_pair = None;
             // A new session starts with an empty identity page.
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -4129,6 +4157,7 @@ async fn finish_connect(
                 reset_notify_session(&ui);
                 reset_security_page(&ui);
                 reset_links_view(&ui);
+                reset_theme_view(&ui);
                 clear_perform_form(&ui);
                 ui.set_security_session(security_session);
                 // No Admin data of an earlier account stays.
@@ -14231,6 +14260,122 @@ fn server_theme_choice(theme: &cordiale_core::rest::ThemeWire) -> Option<ThemeCh
 static THEME_BACKGROUND_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Makes the result of each earlier wallpaper download stale.
+fn cancel_theme_backgrounds() {
+    THEME_BACKGROUND_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The session whose server data the theme views show. `None` means that the
+/// worker has no server, so only local themes exist.
+fn theme_session(state: &WorkerState) -> Option<u64> {
+    state
+        .conn
+        .client
+        .as_ref()
+        .map(|_| state.prefs.prefs_session)
+}
+
+/// Whether a theme update of `session` can still change the window.
+fn theme_reply_is_current(session: Option<u64>) -> bool {
+    session.is_none_or(prefs_session_matches)
+}
+
+/// Whether a theme action of the window's `session` belongs to the active one.
+fn theme_session_is_active(state: &WorkerState, session: u64) -> bool {
+    session == state.prefs.prefs_session && prefs_session_matches(session)
+}
+
+/// The row `key` of the active theme list, for an action of `session`.
+fn active_theme_row<'a>(
+    state: &'a WorkerState,
+    session: u64,
+    key: &str,
+) -> Option<&'a ThemeChoice> {
+    if !theme_session_is_active(state, session) {
+        return None;
+    }
+    state
+        .prefs
+        .theme_choices
+        .iter()
+        .find(|choice| choice.key == key)
+}
+
+/// Whether the editor of `session` can save: a new theme, or an owned theme
+/// of the active list.
+fn theme_save_allowed(state: &WorkerState, session: u64, theme_id: Option<i64>) -> bool {
+    match theme_id {
+        Some(id) => {
+            active_theme_row(state, session, &format!("server:{id}")).is_some_and(|row| row.mine)
+        }
+        None => theme_session_is_active(state, session),
+    }
+}
+
+/// Puts a downloaded wallpaper on the window, unless its session ended or a
+/// newer theme pick replaced it.
+fn apply_theme_background(
+    ui: &AppWindow,
+    session: Option<u64>,
+    generation: u64,
+    background: &ThemeBackground,
+    image: Option<slint::Image>,
+) {
+    if !theme_reply_is_current(session)
+        || THEME_BACKGROUND_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation
+    {
+        return;
+    }
+    match image {
+        Some(image) => {
+            ui.set_palette_background(image);
+            ui.set_palette_background_tile(background.tile);
+            ui.set_palette_background_opacity(f32::from(background.opacity) / 100.0);
+            ui.set_palette_background_set(true);
+        }
+        None => ui.set_palette_background_set(false),
+    }
+}
+
+/// Removes each theme value of an earlier session from the window: the
+/// gallery, the editor and the personal wallpaper.
+fn reset_theme_view(ui: &AppWindow) {
+    ui.set_theme_session(0);
+    ui.set_theme_choices(slint::ModelRc::default());
+    ui.set_theme_pair_active(false);
+    ui.set_theme_has_night(false);
+    ui.set_theme_editing_available(false);
+    ui.set_editor_theme_id(-1);
+    ui.set_editor_name("".into());
+    ui.set_editor_font_index(0);
+    ui.set_editor_colors(slint::ModelRc::default());
+    ui.set_editor_background_keys(slint::ModelRc::default());
+    ui.set_editor_background_names(slint::ModelRc::default());
+    ui.set_editor_background_index(0);
+    ui.set_editor_image_id("".into());
+    ui.set_editor_tile(false);
+    ui.set_editor_opacity(100);
+    if ui.get_settings_section() == "theme-editor" {
+        ui.set_settings_section("themes".into());
+    }
+    ui.set_palette_background_set(false);
+    ui.set_palette_background(slint::Image::default());
+    // Back to the look of the first screen: a built-in theme or the classic one.
+    let choice = saved_builtin_theme();
+    set_active_palette(choice.as_ref().map(|choice| choice.palette.clone()));
+    push_palette(ui, choice.as_ref());
+}
+
+/// The saved built-in color theme. A Grappa theme needs a session.
+fn saved_builtin_theme() -> Option<ThemeChoice> {
+    let key = persistence::load_settings()
+        .unwrap_or_default()
+        .color_theme?;
+    builtin_theme_choices()
+        .into_iter()
+        .find(|choice| choice.key == key)
+}
+
 /// Shows the theme's wallpaper behind the window (or removes it): the image
 /// is downloaded from Grappa into a temp file named after its path, since
 /// Slint loads images from files and caches them by path.
@@ -14249,6 +14394,7 @@ fn load_theme_background(
         let _ = ui.upgrade_in_event_loop(|ui| ui.set_palette_background_set(false));
         return;
     };
+    let session = theme_session(state);
     let ui = ui.clone();
     tokio::spawn(async move {
         let file = match client
@@ -14281,15 +14427,7 @@ fn load_theme_background(
                 temp_files::discard(&file);
                 image
             });
-            match image {
-                Some(image) => {
-                    ui.set_palette_background(image);
-                    ui.set_palette_background_tile(background.tile);
-                    ui.set_palette_background_opacity(f32::from(background.opacity) / 100.0);
-                    ui.set_palette_background_set(true);
-                }
-                None => ui.set_palette_background_set(false),
-            }
+            apply_theme_background(&ui, session, generation, &background, image);
         });
     });
 }
@@ -14347,6 +14485,17 @@ fn push_palette(ui: &AppWindow, choice: Option<&ThemeChoice>) {
 /// Mirrors the available color themes into Settings > Themes, marking
 /// `selected` (a choice key) as in use.
 fn push_theme_choices(state: &WorkerState, ui: &slint::Weak<AppWindow>, selected: Option<&str>) {
+    let update = theme_choices_update(state, selected);
+    let _ = ui.upgrade_in_event_loop(move |ui| update(&ui));
+}
+
+/// The window side of `push_theme_choices`. It does nothing after the session
+/// of `state` ends.
+fn theme_choices_update(
+    state: &WorkerState,
+    selected: Option<&str>,
+) -> impl FnOnce(&AppWindow) + Send + 'static {
+    let session = theme_session(state);
     let (day, night) = match &state.prefs.theme_pair {
         Some((day, night)) => (
             Some(day.key.as_str()),
@@ -14373,8 +14522,11 @@ fn push_theme_choices(state: &WorkerState, ui: &slint::Weak<AppWindow>, selected
         .any(|choice| choice.key.starts_with("server:"));
     let pair_active = state.prefs.theme_pair.is_some();
     let has_night = night.is_some();
-    let ui = ui.clone();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    move |ui: &AppWindow| {
+        if !theme_reply_is_current(session) {
+            return;
+        }
+        ui.set_theme_session(session.and_then(|s| i32::try_from(s).ok()).unwrap_or(0));
         ui.set_theme_pair_active(pair_active);
         ui.set_theme_has_night(has_night);
         ui.set_theme_editing_available(editable);
@@ -14409,7 +14561,7 @@ fn push_theme_choices(state: &WorkerState, ui: &slint::Weak<AppWindow>, selected
             })
             .collect();
         ui.set_theme_choices(Rc::new(slint::VecModel::from(rows)).into());
-    });
+    }
 }
 
 /// After sign-in: loads Grappa's theme gallery (falling back to the
@@ -14434,6 +14586,10 @@ async fn load_color_themes(state: &mut WorkerState, ui: &slint::Weak<AppWindow>)
                 }
             }
         }
+    }
+    // The session can end during the requests above.
+    if !theme_reply_is_current(theme_session(state)) {
+        return;
     }
     state.prefs.theme_choices = if server_choices.is_empty() {
         builtin_theme_choices()
@@ -14531,7 +14687,11 @@ async fn open_theme_editor(state: &WorkerState, ui: &slint::Weak<AppWindow>, key
         .position(|font| *font == source.font_family)
         .unwrap_or(0);
     let wire = source.background_wire.clone().unwrap_or_default();
+    let session = theme_session(state);
     let _ = ui.upgrade_in_event_loop(move |ui| {
+        if !theme_reply_is_current(session) {
+            return;
+        }
         let (keys, names) = editor_background_menu(&ui, &builtins);
         let background_index = match (wire.builtin.as_deref(), wire.image_id.as_deref()) {
             (Some(builtin), _) => keys
@@ -14861,6 +15021,10 @@ fn apply_color_theme(
     ui: &slint::Weak<AppWindow>,
     choice: Option<ThemeChoice>,
 ) {
+    let session = theme_session(state);
+    if !theme_reply_is_current(session) {
+        return;
+    }
     set_active_palette(choice.as_ref().map(|choice| choice.palette.clone()));
     load_theme_background(
         state,
@@ -14901,6 +15065,9 @@ fn apply_color_theme(
     refresh_mention_context(state);
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
+        if !theme_reply_is_current(session) {
+            return;
+        }
         push_palette(&ui, choice.as_ref());
         if let Some(lines) = current_lines {
             let model = match &current_roster {
