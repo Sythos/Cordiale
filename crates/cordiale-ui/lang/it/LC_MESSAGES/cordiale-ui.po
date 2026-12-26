@@ -369,6 +369,10 @@ msgid "The encrypted file {} could not be downloaded or opened."
 msgstr "Il file cifrato {} non si è potuto scaricare o aprire."
 
 msgctxt "AppWindow"
+msgid "The encrypted file {} could not be saved."
+msgstr "Il file cifrato {} non si è potuto salvare."
+
+msgctxt "AppWindow"
 msgid "The SAS codes match. This contact is verified."
 msgstr "I codici SAS coincidono. Questo contatto è verificato."
 
@@ -1583,6 +1587,22 @@ msgstr "Nessuna connessione: il server non ha confermato la richiesta sulla watc
 msgctxt "AppWindow"
 msgid "The server refused the watchlist request."
 msgstr "Il server ha rifiutato la richiesta sulla watchlist."
+
+msgctxt "AppWindow"
+msgid "Waiting for the watch list from the server."
+msgstr "In attesa della watchlist dal server."
+
+msgctxt "AppWindow"
+msgid "The watch list is empty."
+msgstr "La watchlist è vuota."
+
+msgctxt "AppWindow"
+msgid "Could not add {} to the watch list on {}."
+msgstr "Impossibile aggiungere {} alla watchlist su {}."
+
+msgctxt "AppWindow"
+msgid "Could not remove {} from the watch list on {}."
+msgstr "Impossibile rimuovere {} dalla watchlist su {}."
 
 msgctxt "AppWindow"
 msgid "Zoom out"
@@ -3397,6 +3417,14 @@ msgid "Couldn't save the profile."
 msgstr "Impossibile salvare il profilo."
 
 msgctxt "AppWindow"
+msgid "Couldn't load the profile. Select the network again to retry."
+msgstr "Impossibile caricare il profilo. Seleziona di nuovo la rete per riprovare."
+
+msgctxt "AppWindow"
+msgid "Loading the profile…"
+msgstr "Caricamento del profilo…"
+
+msgctxt "AppWindow"
 msgid "Avatar updated."
 msgstr "Avatar aggiornato."
 
@@ -4986,3 +5014,15 @@ msgstr "Nome del server IRC non trovato"
 msgctxt "AppWindow"
 msgid "The connection was closed"
 msgstr "La connessione è stata chiusa"
+
+msgctxt "AppWindow"
+msgid "The file is encrypted end to end."
+msgstr "Il file è cifrato end-to-end."
+
+msgctxt "AppWindow"
+msgid "The file is not encrypted end to end."
+msgstr "Il file non è cifrato end-to-end."
+
+msgctxt "AppWindow"
+msgid "The destination changed, so {} was not sent. Attach it again."
+msgstr "La destinazione è cambiata, quindi {} non è stato inviato. Allegalo di nuovo."

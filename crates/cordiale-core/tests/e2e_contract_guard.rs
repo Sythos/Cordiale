@@ -139,6 +139,37 @@ fn every_protocol_record_states_the_current_versions() {
     }
 }
 
+/// The protocol 59 note also states the declared version and names a test. The
+/// check reads only this section, so historical records stay valid.
+#[test]
+fn the_protocol_59_note_states_the_current_version() {
+    let notes = fs::read_to_string(
+        workspace_crates_dir()
+            .parent()
+            .expect("the workspace root")
+            .join("docs/protocol-notes.md"),
+    )
+    .expect("the protocol notes exist");
+    let (_, after_heading) = notes
+        .split_once("\n## E2E protocollo 59")
+        .expect("the protocol 59 section exists");
+    let section = after_heading
+        .split_once("\n## ")
+        .map_or(after_heading, |(section, _)| section);
+    let expected = format!(
+        "Cordiale dichiara {} (`CLIENT_PROTOCOL_VERSION`)",
+        cordiale_core::protocol::CLIENT_PROTOCOL_VERSION
+    );
+    assert!(
+        section.contains(&expected),
+        "the protocol 59 section must contain: {expected}"
+    );
+
+    let names = named_tests(section);
+    assert!(!names.is_empty(), "the protocol 59 section names no test");
+    assert_declared(&names, "the protocol 59 section");
+}
+
 /// The user guide must name the minimum version that the client enforces for
 /// encrypted channels.
 #[test]
@@ -170,9 +201,19 @@ fn every_test_that_the_contract_names_exists() {
     )
     .expect("the contract document exists");
 
-    // A name is a code span of lowercase words joined by at least three
-    // underscores, for example `a_202_answer_sets_the_accepted_state_only`.
-    let mut names: Vec<&str> = contract
+    let names = named_tests(&contract);
+    assert!(
+        names.len() >= 15,
+        "the contract names only {} tests",
+        names.len()
+    );
+    assert_declared(&names, "the contract");
+}
+
+/// A name is a code span of lowercase words joined by at least three
+/// underscores, for example `a_202_answer_sets_the_accepted_state_only`.
+fn named_tests(document: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = document
         .split('`')
         .skip(1)
         .step_by(2)
@@ -184,12 +225,10 @@ fn every_test_that_the_contract_names_exists() {
         .collect();
     names.sort_unstable();
     names.dedup();
-    assert!(
-        names.len() >= 15,
-        "the contract names only {} tests",
-        names.len()
-    );
+    names
+}
 
+fn assert_declared(names: &[&str], document: &str) {
     let mut files = Vec::new();
     rust_sources(&workspace_crates_dir(), &mut files);
     let sources: Vec<String> = files
@@ -200,7 +239,7 @@ fn every_test_that_the_contract_names_exists() {
         let declaration = format!("fn {name}(");
         assert!(
             sources.iter().any(|source| source.contains(&declaration)),
-            "the contract names `{name}` but no test or function has that name"
+            "{document} names `{name}` but no test or function has that name"
         );
     }
 }

@@ -2512,6 +2512,8 @@ export component AppWindow inherits Window {
     // True when the file goes to an encrypted chat. Such a video is always
     // processed to remove metadata, so the choice above does not apply.
     in property <bool> upload-confirm-e2e: false;
+    // The destination taken when the file was attached.
+    in property <string> upload-confirm-destination: "";
     callback upload-confirm-accepted();
     callback upload-confirm-cancelled();
     // The centered console mirrors only fresh NOTICE replies from the
@@ -2689,6 +2691,11 @@ export component AppWindow inherits Window {
     in-out property <bool> identity-realname-edited: false;
     // The CTCP USERINFO profile and own avatar of `settings-network`.
     // `profile-gender-index` is 0 for unset, then male, female, non-binary.
+    // `profile-network` and `profile-session` name the source of the fields.
+    in-out property <string> profile-network: "";
+    in-out property <string> profile-session: "";
+    in-out property <bool> profile-load-failed: false;
+    property <bool> profile-ready: settings-network != "" && profile-network == settings-network;
     in-out property <string> profile-age: "";
     in-out property <int> profile-gender-index: 0;
     in-out property <string> profile-location: "";
@@ -2710,6 +2717,17 @@ export component AppWindow inherits Window {
     in property <int> settings-vhost-state: 0;
     in property <string> settings-vhost-error: "";
     in property <[NotifyRow]> settings-notify-nicks: [];
+    // The network, account session and list generation of those rows. The
+    // network is "" until the list of `settings-network` is on screen.
+    in property <string> settings-notify-network: "";
+    in property <int> settings-notify-session: 0;
+    in property <int> settings-notify-generation: 0;
+    // Set once the server sent the list: only then no rows means empty.
+    in property <bool> settings-notify-loaded: false;
+    // "", "add" or "remove": the last watchlist change that failed.
+    in property <string> settings-notify-error: "";
+    in property <string> settings-notify-error-nick: "";
+    in property <string> settings-notify-error-network: "";
     in-out property <string> new-notify-nick: "";
     in property <[string]> settings-watch-patterns: [];
     // "" or why the server did not confirm the last watchlist request.
@@ -3868,6 +3886,8 @@ export component AppWindow inherits Window {
             return @tr("The encrypted file {} has expired.", status-attach-name);
         } else if status-kind == "e2e-file-open-failed" {
             return @tr("The encrypted file {} could not be downloaded or opened.", status-attach-name);
+        } else if status-kind == "e2e-file-save-failed" {
+            return @tr("The encrypted file {} could not be saved.", status-attach-name);
         } else if status-kind == "e2e-sas-verified" {
             return @tr("The SAS codes match. This contact is verified.");
         } else if status-kind == "e2e-sas-rejected" {
@@ -4315,6 +4335,8 @@ export component AppWindow inherits Window {
             return @tr("The upload of {} was refused for lack of space.", status-attach-name);
         } else if status-kind == "attach-read-failed" {
             return @tr("Couldn't read {}.", status-attach-name);
+        } else if status-kind == "attach-destination-changed" {
+            return @tr("The destination changed, so {} was not sent. Attach it again.", status-attach-name);
         } else if status-kind == "attach-source-changed" {
             return @tr("{} changed after the preview. Attach it again.", status-attach-name);
         } else if status-kind == "attach-no-window" {
@@ -7937,10 +7959,17 @@ export component AppWindow inherits Window {
                         text: @tr("What other people see when they look you up. Each field holds at most 100 bytes; leave one empty to clear it.");
                         wrap: word-wrap;
                     }
+                    if settings-network != "" && !profile-ready : Text {
+                        text: profile-load-failed
+                            ? @tr("Couldn't load the profile. Select the network again to retry.")
+                            : @tr("Loading the profile…");
+                        wrap: word-wrap;
+                    }
                     LineEdit {
                         placeholder-text: @tr("Age");
                         accessible-label: @tr("Age");
                         text <=> profile-age;
+                        enabled: profile-ready;
                     }
                     ComboBox {
                         model: [
@@ -7951,29 +7980,33 @@ export component AppWindow inherits Window {
                         ];
                         current-index <=> profile-gender-index;
                         accessible-label: @tr("Gender");
+                        enabled: profile-ready;
                     }
                     LineEdit {
                         placeholder-text: @tr("Location");
                         accessible-label: @tr("Location");
                         text <=> profile-location;
+                        enabled: profile-ready;
                     }
                     LineEdit {
                         placeholder-text: @tr("Languages");
                         accessible-label: @tr("Languages");
                         text <=> profile-languages;
+                        enabled: profile-ready;
                     }
                     LineEdit {
                         placeholder-text: @tr("Custom");
                         accessible-label: @tr("Custom");
                         text <=> profile-custom;
+                        enabled: profile-ready;
                     }
                     CompactButton {
                         text: "💾  " + @tr("Save profile");
                         a11y-label: @tr("Save profile");
-                        enabled: settings-network != "";
+                        enabled: profile-ready;
                         clicked => { profile-save-requested(); }
                     }
-                    Text {
+                    if profile-ready : Text {
                         text: profile-has-avatar
                             ? @tr("You have an avatar on this network.")
                             : @tr("You have no avatar on this network.");
@@ -7986,12 +8019,12 @@ export component AppWindow inherits Window {
                         CompactButton {
                             text: "🖼  " + @tr("Choose avatar…");
                             a11y-label: @tr("Choose avatar");
-                            enabled: settings-network != "";
+                            enabled: profile-ready;
                             clicked => { avatar-pick-requested(); }
                         }
                         CompactButton {
                             text: @tr("Remove avatar");
-                            enabled: settings-network != "" && profile-has-avatar;
+                            enabled: profile-ready && profile-has-avatar;
                             clicked => { avatar-remove-requested(); }
                         }
                     }
@@ -9085,6 +9118,14 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    if settings-network != "" && !settings-notify-loaded : Text {
+                        text: @tr("Waiting for the watch list from the server.");
+                        wrap: word-wrap;
+                    }
+                    if settings-notify-loaded && settings-notify-nicks.length == 0 : Text {
+                        text: @tr("The watch list is empty.");
+                        wrap: word-wrap;
+                    }
                     for row in settings-notify-nicks : HorizontalLayout {
                         spacing: 8px;
 
@@ -9114,12 +9155,15 @@ export component AppWindow inherits Window {
                         CompactButton {
                             text: "➕  " + @tr("Add");
                             a11y-label: @tr("Add");
-                            enabled: settings-network != "";
-                            clicked => {
-                                notify-add-requested(new-notify-nick);
-                                new-notify-nick = "";
-                            }
+                            enabled: settings-network != "" && settings-notify-network == settings-network;
+                            clicked => { notify-add-requested(new-notify-nick); }
                         }
+                    }
+                    if settings-notify-error != "" : Text {
+                        text: settings-notify-error == "add"
+                            ? @tr("Could not add {} to the watch list on {}.", settings-notify-error-nick, settings-notify-error-network)
+                            : @tr("Could not remove {} from the watch list on {}.", settings-notify-error-nick, settings-notify-error-network);
+                        wrap: word-wrap;
                     }
                 }
 
@@ -11425,7 +11469,7 @@ export component AppWindow inherits Window {
 
         Rectangle {
             width: min(480px, parent.width - 32px);
-            height: min(upload-confirm-kind == "video" ? 520px : 460px, parent.height - 32px);
+            height: min(upload-confirm-kind == "video" ? 550px : 490px, parent.height - 32px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-width: 1px;
@@ -11496,7 +11540,12 @@ export component AppWindow inherits Window {
                         : @tr("Document, {}", upload-confirm-size);
                 }
                 Text {
-                    text: @tr("The link will be posted in {}.", current-channel-label);
+                    text: @tr("The link will be posted in {}.", upload-confirm-destination);
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: upload-confirm-e2e ? @tr("The file is encrypted end to end.")
+                        : @tr("The file is not encrypted end to end.");
                     wrap: word-wrap;
                 }
                 HorizontalLayout {
@@ -11701,7 +11750,7 @@ export component AppWindow inherits Window {
 
     // Bare /cs, /ns and the other service shortcuts open this console.
     // Replies are mirrored here and remain in the normal transcript too.
-    if service-console-open : Rectangle {
+    if service-console-open && screen == "connected" : Rectangle {
         width: parent.width;
         height: parent.height;
         background: #00000099;

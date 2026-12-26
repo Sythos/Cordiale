@@ -369,6 +369,10 @@ msgid "The encrypted file {} could not be downloaded or opened."
 msgstr "No se pudo descargar o abrir el archivo cifrado {}."
 
 msgctxt "AppWindow"
+msgid "The encrypted file {} could not be saved."
+msgstr "No se pudo guardar el archivo cifrado {}."
+
+msgctxt "AppWindow"
 msgid "The SAS codes match. This contact is verified."
 msgstr "Los códigos SAS coinciden. Este contacto está verificado."
 
@@ -1583,6 +1587,22 @@ msgstr "Sin conexión: el servidor no confirmó la petición sobre la lista de s
 msgctxt "AppWindow"
 msgid "The server refused the watchlist request."
 msgstr "El servidor rechazó la petición sobre la lista de seguimiento."
+
+msgctxt "AppWindow"
+msgid "Waiting for the watch list from the server."
+msgstr "Esperando la lista de seguimiento del servidor."
+
+msgctxt "AppWindow"
+msgid "The watch list is empty."
+msgstr "La lista de seguimiento está vacía."
+
+msgctxt "AppWindow"
+msgid "Could not add {} to the watch list on {}."
+msgstr "No se pudo añadir {} a la lista de seguimiento en {}."
+
+msgctxt "AppWindow"
+msgid "Could not remove {} from the watch list on {}."
+msgstr "No se pudo quitar {} de la lista de seguimiento en {}."
 
 msgctxt "AppWindow"
 msgid "Zoom out"
@@ -3397,6 +3417,14 @@ msgid "Couldn't save the profile."
 msgstr "No se pudo guardar el perfil."
 
 msgctxt "AppWindow"
+msgid "Couldn't load the profile. Select the network again to retry."
+msgstr "No se pudo cargar el perfil. Vuelve a seleccionar la red para reintentarlo."
+
+msgctxt "AppWindow"
+msgid "Loading the profile…"
+msgstr "Cargando el perfil…"
+
+msgctxt "AppWindow"
 msgid "Avatar updated."
 msgstr "Avatar actualizado."
 
@@ -4986,3 +5014,15 @@ msgstr "No se ha encontrado el nombre del servidor IRC"
 msgctxt "AppWindow"
 msgid "The connection was closed"
 msgstr "La conexión se ha cerrado"
+
+msgctxt "AppWindow"
+msgid "The file is encrypted end to end."
+msgstr "El archivo está cifrado de extremo a extremo."
+
+msgctxt "AppWindow"
+msgid "The file is not encrypted end to end."
+msgstr "El archivo no está cifrado de extremo a extremo."
+
+msgctxt "AppWindow"
+msgid "The destination changed, so {} was not sent. Attach it again."
+msgstr "El destino cambió, así que {} no se envió. Adjúntalo de nuevo."
