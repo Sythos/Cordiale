@@ -820,10 +820,11 @@ canale già joined sia per uno solo in autojoin.
 **File locali, nelle cartelle standard di ogni piattaforma** (un solo punto,
 `persistence.rs`, decide i percorsi; con le variabili `XDG_*` su Linux):
 
-| | `settings.json`, `servers.json` | `credentials.json` (fallback offuscato) | `cordiale.log`, `cordiale.log.1` |
+| | `settings.json`, `servers.json` | `credentials.json` (fallback offuscato), `input_history.json` | `cordiale.log`, `cordiale.log.1` |
 |-|-|-|-|
 | Linux | `~/.config/cordiale` | `~/.local/share/cordiale` | `~/.local/state/cordiale` |
 | Windows | `%APPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` | `%LOCALAPPDATA%\Cordiale` |
+| macOS | `~/Library/Application Support/cordiale` | `~/Library/Application Support/cordiale` | `~/Library/Application Support/cordiale` |
 
 Le credenziali stanno nella cartella dati *locale* perché non devono mai
 roamare su un dominio Windows. Nei report (pagina Debug) la home è scritta `~`,
@@ -838,6 +839,60 @@ finale, così un crash o un disco pieno lasciano il file vecchio intatto. Un
 file che non è più JSON valido non viene sovrascritto dal default: al
 caricamento è rinominato in `<nome>.corrupt` (l'ultimo sostituisce quello
 precedente) e l'app riparte dai valori di default.
+
+**Cronologia dell'input (`input_history.json`).** È un file JSON locale, non
+cifrato da questa funzione, nella cartella dati locale (in `~/.cordiale/` se la
+migrazione qui sotto fallisce). Ogni lista contiene `account` (URL del server e
+identificativo dell'account), `network`, `channel` ed `entries`, con al massimo
+16 voci: restano le più recenti. Ogni combinazione di account, rete e canale ha
+la sua lista.
+
+- **Casella di composizione** (`input_history.rs`): salva solo l'input dei
+  canali in cui si è entrati, non di query, finestre server o canali non
+  joinati. La voce è salvata all'invio, senza attendere il server. Per i canali
+  cifrati il testo salvato è quello in chiaro.
+- **Console Services** (`main.rs`, `ServiceCommandHistory`): stesso file e
+  stesso limite, con `channel` = `service:<nome>`. Salva solo i comandi
+  accettati dal server e salta un comando uguale all'ultimo salvato. Chiudere
+  la console svuota solo la copia in memoria.
+
+**Chiusura e logout.** La chiusura normale dell'app scrive le modifiche in coda
+(attesa massima 2 secondi) e conserva il file. Il logout ("Disconnect", "Switch
+account", `/quit` o sessione terminata dal server) rimuove tutte le liste
+dell'account corrente, canali e console Services; le liste degli altri account
+restano, e se non ne resta nessuna il file è cancellato. Scollegare una singola
+rete non è un logout. Il logout non rimuove `input_history.json.corrupt`, la
+copia di un file che non era più JSON valido. Se il file non si può leggere o
+scrivere, le voci possono restare su disco.
+
+**Esclusioni, non complete.** `contains_secret` (`input_history_store.rs`)
+esamina solo le righe che iniziano con un solo `/`, senza distinguere maiuscole
+e minuscole, e confronta parole intere:
+
+- parole segrete: `identify`, `id`, `login`, `logon`, `auth`, `authenticate`,
+  `password`, `pass`, `passwd`, `register`, `recover`, `resetpass`, `sendpass`,
+  `confirm`, `verify`, `group`, `ghost`, `regain`, `release`, `oper`;
+- nomi dei servizi: `nickserv`, `chanserv`, `memoserv`, `hostserv`, `botserv`,
+  `operserv`, `authserv`, `userserv`, `global`, `services`, `ns`, `cs`, `ms`,
+  `hs`, `bs`, `os`, `q`, `x`.
+
+Sono escluse le righe in cui:
+
+- il nome del comando è una parola segreta;
+- il comando è il nome di un servizio, `/quote` o `/raw`, e un argomento è una
+  parola segreta;
+- `/msg`, `/query`, `/notice`, `/squery`, `/m` o `/privmsg` hanno un servizio
+  come destinatario e il testo contiene una parola segreta;
+- il comando è `/e2e join` o `/e2e code` con un argomento;
+- `/join` o `/j` hanno una chiave; `/mode` imposta `+k` con un argomento.
+
+La casella di composizione esclude anche le righe che iniziano con un alias
+dell'utente. La console Services esclude inoltre ogni comando, con o senza `/`,
+che contiene una parola segreta. Restano quindi salvati, per esempio, una
+password scritta come testo normale, `/cs set #canale mlock +k chiave`, un
+comando verso `NickServ@server` o una riga che inizia con `//`. Il filtro è
+riapplicato anche alla lettura del file. Se il filtro cambia, va aggiornato
+questo testo insieme al `README.md`.
 
 **Log limitato.** `cordiale.log` oltre 1 MiB è rinominato in `cordiale.log.1`
 (sostituendo il precedente) e ne parte uno nuovo: in tutto al massimo circa due
