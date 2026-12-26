@@ -1527,6 +1527,8 @@ struct PanelState {
     /// LUSERS unasked at registration; only a requested bundle is shown,
     /// and each request is consumed by the first matching bundle.
     lusers_requested: std::collections::HashSet<String>,
+    /// Networks with a `/links` awaiting its bundle.
+    links_requested: std::collections::HashSet<String>,
     /// The channel directory screen opened with `/list`, if any.
     directory: Option<DirectoryView>,
     /// DCC offers the server is holding for consent, in arrival order.
@@ -2265,6 +2267,7 @@ impl WorkerState {
                 whois_card: None,
                 side_whois: SideWhois::default(),
                 lusers_requested: std::collections::HashSet::new(),
+                links_requested: std::collections::HashSet::new(),
                 directory: None,
                 dcc_offers: Vec::new(),
                 archive: None,
@@ -4028,6 +4031,7 @@ async fn finish_connect(
             state.prefs.watchlist = WatchlistRequests::default();
             show_watchlist_error(ui, None);
             state.panels.lusers_requested.clear();
+            state.panels.links_requested.clear();
             close_directory(state, ui);
             state.panels.dcc_offers.clear();
             state.panels.archive = None;
@@ -4137,6 +4141,7 @@ async fn finish_connect(
                 reset_dcc_auto_accept_view(&ui, &identity_session);
                 reset_notify_session(&ui);
                 reset_security_page(&ui);
+                reset_links_view(&ui);
                 clear_perform_form(&ui);
                 ui.set_security_session(security_session);
                 // No Admin data of an earlier account stays.
@@ -9589,7 +9594,8 @@ fn push_watch_patterns(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
 /// `docs/protocol-notes.md` §4ter for why the user topic rather than a
 /// network topic Cordiale doesn't currently join. The result arrives
 /// later as a `links_bundle` frame, handled in `handle_frame`.
-fn handle_request_links(state: &WorkerState, network: String) {
+fn handle_request_links(state: &mut WorkerState, network: String) {
+    state.panels.links_requested.insert(network.clone());
     send_user_network_verb(state, &network, "links");
 }
 

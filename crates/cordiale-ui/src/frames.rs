@@ -853,7 +853,7 @@ pub(crate) async fn handle_frame(
         return;
     }
     if frame.event == "links_bundle" || payload_kind == "links_bundle" {
-        handle_links_bundle(ui, &frame.payload);
+        handle_links_bundle(state, ui, &frame.payload);
         return;
     }
 
@@ -2549,11 +2549,31 @@ pub(crate) fn update_members_from_frame(
 /// `cordiale_core::links`), and pushes an indented rendering and the graph
 /// to the floating `/links` panel. The current screen does not change. Never crashes on an unexpected shape: an
 /// unparseable `entries` array just shows nothing rather than erroring.
-fn handle_links_bundle(ui: &slint::Weak<AppWindow>, payload: &Value) {
-    let view = build_links_view(payload);
+fn handle_links_bundle(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, payload: &Value) {
+    let Some(view) = requested_links_view(state, payload) else {
+        return;
+    };
+    let session = state.conn.security_session;
     let _ = ui
         .clone()
-        .upgrade_in_event_loop(move |ui| apply_links_view(&ui, view));
+        .upgrade_in_event_loop(move |ui| apply_links_reply(&ui, session, view));
+}
+
+/// The view of a `links_bundle` that this session asked for, for that
+/// network. Each request is consumed by the first matching bundle.
+pub(crate) fn requested_links_view(state: &mut WorkerState, payload: &Value) -> Option<LinksView> {
+    let view = build_links_view(payload);
+    state
+        .panels
+        .links_requested
+        .remove(&view.network_label)
+        .then_some(view)
+}
+
+/// Shows `view` only while `session`, the sign-in that received it, is still
+/// the current one. A sign-out can come before this runs on the UI thread.
+pub(crate) fn apply_links_reply(ui: &AppWindow, session: i32, view: LinksView) {
+    apply_admin_reply(ui, session, |ui| apply_links_view(ui, view));
 }
 
 /// Everything the floating `/links` panel shows: the network label, the
@@ -2671,6 +2691,18 @@ pub(crate) fn apply_links_view(ui: &AppWindow, view: LinksView) {
     ui.set_links_graph_nodes(Rc::new(slint::VecModel::from(view.graph_nodes)).into());
     ui.set_links_zoom(1.0);
     ui.set_links_popup_open(true);
+}
+
+/// Closes the `/links` panel and empties it. The graph belongs to one
+/// sign-in.
+pub(crate) fn reset_links_view(ui: &AppWindow) {
+    ui.set_links_popup_open(false);
+    ui.set_links_network_label("".into());
+    ui.set_links_rows(slint::ModelRc::default());
+    ui.set_links_graph_edges_commands("".into());
+    ui.set_links_graph_canvas_size(760);
+    ui.set_links_graph_nodes(slint::ModelRc::default());
+    ui.set_links_zoom(1.0);
 }
 
 pub(crate) fn query_history_fetch_window(

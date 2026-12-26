@@ -647,6 +647,8 @@ pub(crate) fn register_navigation_callbacks(
             reset_dcc_auto_accept_view(&ui, "");
             // A reply of this account that is still queued is dropped.
             reset_admin_view(&ui);
+            // The server graph of this account.
+            reset_links_view(&ui);
             // The notification lists can name private nicks and channels.
             reset_notification_view(&ui);
             // A copy that is still running must not open the popup later.
