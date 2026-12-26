@@ -119,6 +119,9 @@ vodozemac = "0.12.0"
 ttf-parser = "0.25"
 # The slow mock server of the encrypted download tests.
 wiremock = "0.6"
+# A test moves the clock past the request timeout.
+tokio = { version = "1", features = ["test-util"] }
+
 [build-dependencies]
 slint-build = "1.19"
 winresource = "0.1"

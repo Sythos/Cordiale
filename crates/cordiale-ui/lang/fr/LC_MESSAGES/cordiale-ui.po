@@ -321,6 +321,22 @@ msgid "Couldn't send that message."
 msgstr "Impossible d'envoyer ce message."
 
 msgctxt "AppWindow"
+msgid "The server did not confirm the message. Check the chat before you send it again."
+msgstr "Le serveur n'a pas confirmé le message. Vérifie la discussion avant de le renvoyer."
+
+msgctxt "AppWindow"
+msgid "A message that was not sent is saved."
+msgstr "Un message non envoyé est conservé."
+
+msgctxt "AppWindow"
+msgid "Restore"
+msgstr "Restaurer"
+
+msgctxt "AppWindow"
+msgid "Discard"
+msgstr "Abandonner"
+
+msgctxt "AppWindow"
 msgid "This chat is not ready for encryption. Nothing was sent."
 msgstr "Ce chat n'est pas prêt pour le chiffrement. Rien n'a été envoyé."
 

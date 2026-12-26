@@ -76,8 +76,9 @@ fn handle_next_send(state: &mut WorkerState, queue: &mut Queue) {
         panic!("a send must be queued");
     };
     let ui = slint::Weak::<AppWindow>::default();
+    let (worker, _queued) = tokio::sync::mpsc::unbounded_channel();
     network_test_runtime().block_on(handle_send_request(
-        state, &ui, body, context, composer, aliases,
+        state, &ui, &worker, body, context, composer, aliases,
     ));
 }
 

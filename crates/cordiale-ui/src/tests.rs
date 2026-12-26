@@ -8971,7 +8971,7 @@ fn plain_query_e2e_actions_are_available_in_the_right_pane() {
     }
 }
 
-fn set_headless_software_platform() {
+pub(crate) fn set_headless_software_platform() {
     std::thread_local! {
         static SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -23367,6 +23367,24 @@ fn a_late_profile_answer_does_not_replace_the_selected_network() {
 }
 
 #[test]
+fn a_late_profile_save_answer_keeps_the_avatar_of_a_newer_upload() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    apply_profile_avatar(&ui, &alpha, false);
+    // The upload ends before the older answer of the save arrives.
+    apply_profile_avatar(&ui, &alpha, true);
+    apply_saved_profile(&ui, &alpha, located("Rome"), false);
+    assert!(ui.get_profile_has_avatar());
+    assert_eq!(ui.get_profile_location().as_str(), "Rome");
+
+    // An empty form takes the flag of the answer.
+    ui.invoke_settings_network_selected("beta".into());
+    ui.invoke_settings_network_selected("alpha".into());
+    apply_saved_profile(&ui, &alpha, located("Rome"), true);
+    assert!(ui.get_profile_has_avatar());
+}
+
+#[test]
 fn a_failed_profile_load_shows_an_error_until_the_next_selection() {
     let (ui, _worker_rx) = alpha_profile_window();
     let alpha = source_of("account", "alpha");
@@ -23430,7 +23448,7 @@ fn a_profile_save_goes_only_to_its_source_network() {
 fn an_avatar_request_goes_only_to_its_source_network() {
     let ui = slint::Weak::<AppWindow>::default();
     let (url, seen) = profile_server(200);
-    let state = profile_state(&url, "beta");
+    let mut state = profile_state(&url, "beta");
     let session = current_identity_session(&state);
     let dir = tempfile::tempdir().expect("test folder");
     let path = dir.path().join("avatar.png");
@@ -23438,11 +23456,15 @@ fn an_avatar_request_goes_only_to_its_source_network() {
     network_test_runtime().block_on(async {
         // Another network and an earlier session send nothing.
         for source in [source_of(&session, "alpha"), source_of("earlier", "beta")] {
-            handle_avatar_upload(&state, &ui, source.clone(), path.clone()).await;
+            let upload = start_avatar_upload(&mut state, &ui, source.clone(), path.clone());
+            assert!(upload.is_none());
             handle_avatar_remove(&state, &ui, source).await;
         }
         let beta = source_of(&session, "beta");
-        handle_avatar_upload(&state, &ui, beta.clone(), path.clone()).await;
+        start_avatar_upload(&mut state, &ui, beta.clone(), path.clone())
+            .expect("upload")
+            .await
+            .expect("task");
         handle_avatar_remove(&state, &ui, beta).await;
     });
     let seen = seen.lock().expect("log");
@@ -23918,6 +23940,66 @@ fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
     assert!(ui.get_admin_refresh_error().contains("users"));
 }
 
+/// An open window with a draft that holds a reply, and the line it sends.
+fn unsent_state(url: String, target: &str, query: bool) -> (WorkerState, (String, String), String) {
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(url));
+    state.conn.token = Some("test-token".to_string());
+    // Loaded already: a slash line asks the server for nothing else.
+    let load = state.prefs.aliases.begin_load();
+    state.prefs.aliases.publish(load, Aliases::default());
+    let key = history_key("libera", target);
+    state.windows.current_channel = Some(key.clone());
+    state.windows.current_query = query;
+    state.windows.current_query_ready = query;
+    let log = reply_presence::PresenceLog::default();
+    let casemapping = cordiale_core::isupport::CaseMapping::Rfc1459;
+    let (quote, context) =
+        reply_presence::new_reply(&log, &[], casemapping, "alice", "hello", None).unwrap();
+    let body = format!("{quote}my answer");
+    state.transcript.drafts.insert(key.clone(), body.clone());
+    state
+        .transcript
+        .reply_contexts
+        .insert(key.clone(), context.expect("a channel reply has a context"));
+    (state, key, body)
+}
+
+fn draft_of<'a>(state: &'a WorkerState, key: &(String, String)) -> Option<&'a str> {
+    state.transcript.drafts.get(key).map(String::as_str)
+}
+
+/// Sends `body` and returns the commands the worker queued for itself.
+fn send_and_collect(state: &mut WorkerState, body: &str) -> Vec<WorkerCommand> {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (worker, mut queued) = tokio::sync::mpsc::unbounded_channel();
+    network_test_runtime().block_on(unsent::send_composed(
+        state,
+        &ui,
+        &worker,
+        body.to_string(),
+        None,
+    ));
+    std::iter::from_fn(|| queued.try_recv().ok()).collect()
+}
+
+/// Runs a restore. In the open window, an empty compose field takes the line.
+fn restore_into_empty_field(state: &mut WorkerState, key: Option<(String, String)>) {
+    let ui = slint::Weak::<AppWindow>::default();
+    if let Some((key, text)) = unsent::offer(state, &ui, key) {
+        unsent::accept(state, &ui, &key, &text);
+    }
+}
+
+fn restore_queued(state: &mut WorkerState, queued: Vec<WorkerCommand>) {
+    for command in queued {
+        let WorkerCommand::RestoreUnsent(key) = command else {
+            panic!("only a restore is queued");
+        };
+        restore_into_empty_field(state, key);
+    }
+}
+
 #[test]
 fn a_late_dcc_auto_accept_result_changes_nothing() {
     set_headless_software_platform();
@@ -24010,6 +24092,196 @@ fn admin_uploads_route(request: &str) -> (u16, &'static str) {
     } else {
         (503, "{}")
     }
+}
+
+#[test]
+fn a_refused_send_gets_its_draft_and_reply_back() {
+    for (status, answer) in [
+        (429, r#"{"error":"rate_limited","retry_after_ms":2000}"#),
+        (503, r#"{"error":"not_registered"}"#),
+        (500, "{}"),
+    ] {
+        for (target, query) in [("#rust", false), ("Peer", true)] {
+            let url = one_shot_server_with_body(status, answer);
+            let (mut state, key, body) = unsent_state(url, target, query);
+            let queued = send_and_collect(&mut state, &body);
+            assert_eq!(queued.len(), 1, "{status} {target}");
+            restore_queued(&mut state, queued);
+            assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+            assert!(state.transcript.reply_contexts.contains_key(&key));
+            assert!(!unsent::held_in_open_window(&state));
+        }
+    }
+}
+
+#[test]
+fn a_refused_slash_message_gets_its_draft_back() {
+    let url = one_shot_server_with_body(429, r#"{"error":"rate_limited"}"#);
+    let (mut state, key, _) = unsent_state(url, "#rust", false);
+    let queued = send_and_collect(&mut state, "/me waves");
+    restore_queued(&mut state, queued);
+    assert_eq!(draft_of(&state, &key), Some("/me waves"));
+}
+
+#[test]
+fn a_successful_send_keeps_no_copy() {
+    let url = one_shot_server_with_body(200, r#"{"kind":"privmsg"}"#);
+    let (mut state, key, body) = unsent_state(url, "#rust", false);
+    assert!(send_and_collect(&mut state, &body).is_empty());
+    assert_eq!(draft_of(&state, &key), None);
+    assert!(!state.transcript.reply_contexts.contains_key(&key));
+    assert!(state.transcript.unsent.is_empty());
+}
+
+#[test]
+fn a_newer_draft_stays_and_the_failed_line_waits() {
+    let url = one_shot_server(500);
+    let (mut state, key, body) = unsent_state(url, "Peer", true);
+    let queued = send_and_collect(&mut state, &body);
+    // The edit made while the send was pending comes before the restore.
+    let ui = slint::Weak::<AppWindow>::default();
+    reply_presence::store_draft(&mut state, &ui, key.clone(), "newer".into());
+    restore_queued(&mut state, queued);
+    assert_eq!(draft_of(&state, &key), Some("newer"));
+    assert!(unsent::held_in_open_window(&state));
+    // The user empties the field and asks for the line.
+    reply_presence::store_draft(&mut state, &ui, key.clone(), String::new());
+    restore_into_empty_field(&mut state, None);
+    assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+    assert!(state.transcript.reply_contexts.contains_key(&key));
+    assert!(!unsent::held_in_open_window(&state));
+}
+
+#[test]
+fn a_draft_typed_before_the_field_takes_the_line_keeps_its_reply() {
+    let url = one_shot_server(500);
+    let (mut state, key, body) = unsent_state(url, "#rust", false);
+    send_and_collect(&mut state, &body);
+    let ui = slint::Weak::<AppWindow>::default();
+    // The line is offered, but the user types before the field takes it.
+    let offered = unsent::offer(&mut state, &ui, None);
+    assert_eq!(offered, Some((key.clone(), body.clone())));
+    reply_presence::store_draft(&mut state, &ui, key.clone(), "newer".into());
+    assert!(unsent::held_in_open_window(&state));
+    reply_presence::store_draft(&mut state, &ui, key.clone(), String::new());
+    restore_into_empty_field(&mut state, None);
+    assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+    assert!(state.transcript.reply_contexts.contains_key(&key));
+}
+
+#[test]
+fn a_failed_line_goes_back_to_its_window_after_a_window_change() {
+    let url = one_shot_server(500);
+    let (mut state, key, body) = unsent_state(url, "#rust", false);
+    let queued = send_and_collect(&mut state, &body);
+    let other = history_key("libera", "#go");
+    state.windows.current_channel = Some(other.clone());
+    restore_queued(&mut state, queued);
+    assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+    assert_eq!(draft_of(&state, &other), None);
+}
+
+#[test]
+fn the_user_can_discard_a_held_line() {
+    let url = one_shot_server(500);
+    let (mut state, key, body) = unsent_state(url, "#rust", false);
+    let queued = send_and_collect(&mut state, &body);
+    state.transcript.drafts.insert(key.clone(), "newer".into());
+    restore_queued(&mut state, queued);
+    unsent::discard(&mut state);
+    assert!(state.transcript.unsent.is_empty());
+    assert_eq!(draft_of(&state, &key), Some("newer"));
+}
+
+#[test]
+fn a_send_without_a_connection_keeps_the_line() {
+    let (mut state, key, body) = unsent_state(String::new(), "#rust", false);
+    state.conn.client = None;
+    let queued = send_and_collect(&mut state, &body);
+    restore_queued(&mut state, queued);
+    assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+}
+
+#[test]
+fn a_timeout_keeps_the_line_and_does_not_send_it_again() {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let (received, arrived) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut received = Some(received);
+        // The streams stay open and get no answer.
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let _ = stream.read(&mut [0u8; 1024]);
+            counter.fetch_add(1, Ordering::SeqCst);
+            if let Some(received) = received.take() {
+                let _ = received.send(());
+            }
+            open.push(stream);
+        }
+    });
+    let (mut state, key, body) = unsent_state(url, "Peer", true);
+    let ui = slint::Weak::<AppWindow>::default();
+    let (worker, mut queued) = tokio::sync::mpsc::unbounded_channel();
+    network_test_runtime().block_on(async {
+        let send = unsent::send_composed(&mut state, &ui, &worker, body.clone(), None);
+        let expire = async {
+            arrived.await.expect("the request arrives");
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        };
+        tokio::join!(send, expire);
+    });
+    restore_queued(
+        &mut state,
+        std::iter::from_fn(|| queued.try_recv().ok()).collect(),
+    );
+    assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn only_a_missing_answer_is_uncertain() {
+    let refused = |status: u16| GrappaClientError::Rejected {
+        status: status.try_into().expect("status"),
+        code: None,
+        retry_after: None,
+    };
+    for status in [408, 502, 504] {
+        assert!(unsent::is_uncertain(&refused(status)), "{status}");
+    }
+    for status in [400, 429, 500, 503] {
+        assert!(!unsent::is_uncertain(&refused(status)), "{status}");
+    }
+    let unreadable = GrappaClientError::InvalidResponse("no message");
+    assert!(unsent::is_uncertain(&unreadable));
+}
+
+#[test]
+fn a_line_that_cannot_be_queued_stays_in_the_field() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
+    drop(worker_rx);
+    ui.set_compose_text("keep me".into());
+    ui.invoke_send_chat_message("keep me".into());
+    assert_eq!(ui.get_compose_text(), "keep me");
 }
 
 #[test]
