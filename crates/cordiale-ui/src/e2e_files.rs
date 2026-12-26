@@ -628,8 +628,8 @@ fn show_decrypted(
 /// folder does not block the window. An ended session does not replace the
 /// file and gets no result. `failed` runs on the worker thread.
 ///
-/// The exit waits for this task, so that the temporary file does not stay.
-/// `None` when the exit already started.
+/// The exit waits for this task, and removes its temporary file when the wait
+/// ends first. `None` when the exit already started.
 fn start_save(
     path: std::path::PathBuf,
     plain: Vec<u8>,
@@ -642,7 +642,9 @@ fn start_save(
     Some(std::thread::spawn(move || {
         let _task = task;
         let wanted = || !session.is_cancelled();
-        if let Err(err) = safe_save::replace_file(&path, &plain, wanted, write, rename) {
+        let saved =
+            safe_save::replace_file(&temp_files::SCRATCH, &path, &plain, wanted, write, rename);
+        if let Err(err) = saved {
             persistence::log_line(&format!("encrypted file not saved: {err}"));
             if !session.is_cancelled() {
                 failed(session);
