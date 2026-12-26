@@ -381,6 +381,13 @@ fn a_refused_question_change_keeps_the_saved_behaviour() {
     upload_prefs::apply_save(&ui, 1, 1, on, SaveOutcome::Unknown);
     assert_eq!(ui.get_upload_confirm_state(), "save-unknown");
     assert!(upload_prefs::needs_confirmation(&ui));
+    // A refused retry does not end the doubt.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    upload_prefs::retry_saves(&ui, &tx);
+    assert_eq!(ui.get_upload_confirm_state(), "saving");
+    upload_prefs::apply_save(&ui, 1, 1, on, SaveOutcome::NotSaved);
+    assert_eq!(ui.get_upload_confirm_state(), "save-unknown");
+    assert!(upload_prefs::needs_confirmation(&ui));
     // The new read shows that the server has the value.
     upload_prefs::apply_save(&ui, 1, 1, on, SaveOutcome::Read(on));
     assert_eq!(ui.get_upload_confirm_state(), "confirmed");

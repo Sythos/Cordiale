@@ -7,7 +7,10 @@
 //! - confirmed: the control shows the saved value;
 //! - saving: a change waits for the answer of the server;
 //! - save-failed: the server does not have the change;
-//! - save-unknown (question only): the server possibly has the change.
+//! - save-unknown (question only): the server possibly has a change.
+//!
+//! `upload-confirm-unknown` keeps that doubt through later saves. Only a save
+//! or a read that gives the value of the server ends it.
 //!
 //! Rules for an unknown value:
 //! - the question: ask before the upload;
@@ -55,6 +58,7 @@ pub(crate) fn reset(ui: &AppWindow) {
     ui.set_saved_upload_confirm(false);
     ui.set_failed_upload_ttl_index(0);
     ui.set_failed_upload_confirm(false);
+    ui.set_upload_confirm_unknown(false);
     ui.set_upload_ttl_state(LOADING.into());
     ui.set_upload_confirm_state(LOADING.into());
 }
@@ -147,9 +151,14 @@ pub(crate) fn apply_save(
         UploadPrefChange::Confirm(confirm) => {
             ui.set_pref_upload_confirm(ui.get_saved_upload_confirm());
             ui.set_failed_upload_confirm(confirm);
+            // A refusal says nothing about an earlier save that had no
+            // clear answer.
+            let unknown = server.is_none()
+                && (outcome == SaveOutcome::Unknown || ui.get_upload_confirm_unknown());
+            ui.set_upload_confirm_unknown(unknown);
             let state = if saved {
                 CONFIRMED
-            } else if outcome == SaveOutcome::Unknown {
+            } else if unknown {
                 SAVE_UNKNOWN
             } else {
                 SAVE_FAILED

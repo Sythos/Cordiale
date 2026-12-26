@@ -2483,6 +2483,8 @@ export component AppWindow inherits Window {
     in-out property <bool> saved-upload-confirm: false;
     in-out property <int> failed-upload-ttl-index: 0;
     in-out property <bool> failed-upload-confirm: false;
+    // A save of the question had no clear answer: `saved-*` can be old.
+    in-out property <bool> upload-confirm-unknown: false;
     callback upload-ttl-changed();
     callback upload-confirm-pref-changed();
     callback upload-prefs-retry-requested();
