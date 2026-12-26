@@ -6,7 +6,8 @@
 //! current user on Unix, and gets a unique name that is created exclusively.
 //!
 //! At exit, [`Scratch::close`] refuses new files and tasks, waits for the
-//! active tasks and removes the folder.
+//! active tasks and removes the folder. It also removes the tracked files
+//! that a task still holds outside that folder.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -98,6 +99,8 @@ struct State {
     dir: Option<PathBuf>,
     tasks: usize,
     closing: bool,
+    /// Private files of running tasks outside the folder.
+    tracked: Vec<PathBuf>,
 }
 
 /// A private folder, with the tasks that write files in it.
@@ -118,6 +121,30 @@ impl Drop for Task<'_> {
     }
 }
 
+/// A tracked file outside the folder. The drop ends the tracking.
+pub(crate) struct Tracked<'a>(&'a Scratch, PathBuf);
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        self.0.state().tracked.retain(|path| *path != self.1);
+    }
+}
+
+/// Removes `paths`. A stalled drive can also block a removal, so each one runs
+/// on its own thread and the wait for a result takes at most `limit`.
+fn remove_within(paths: Vec<PathBuf>, limit: Duration) -> bool {
+    let count = paths.len();
+    let (done, results) = std::sync::mpsc::channel();
+    for path in paths {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(std::fs::remove_file(&path).is_ok() || !path.exists());
+        });
+    }
+    let removed = (0..count).filter(|_| results.recv_timeout(limit) == Ok(true));
+    removed.count() == count
+}
+
 impl Scratch {
     const fn new() -> Self {
         Self {
@@ -126,6 +153,7 @@ impl Scratch {
                 dir: None,
                 tasks: 0,
                 closing: false,
+                tracked: Vec::new(),
             }),
             idle: Condvar::new(),
         }
@@ -133,7 +161,7 @@ impl Scratch {
 
     /// A separate folder under `parent`, for a test.
     #[cfg(test)]
-    fn under(parent: &Path) -> Self {
+    pub(crate) fn under(parent: &Path) -> Self {
         Self {
             parent: Some(parent.to_path_buf()),
             ..Self::new()
@@ -164,6 +192,18 @@ impl Scratch {
         }
         state.tasks += 1;
         Some(Task(self))
+    }
+
+    /// Tracks a private file that a task writes outside the folder, so that
+    /// `close` removes it when the task does not end in time. `None` after the
+    /// exit started: the file must then stay without content.
+    pub(crate) fn track(&self, path: &Path) -> Option<Tracked<'_>> {
+        let mut state = self.state();
+        if state.closing {
+            return None;
+        }
+        state.tracked.push(path.to_path_buf());
+        Some(Tracked(self, path.to_path_buf()))
     }
 
     /// Runs `make` in the private folder, which is created on first use and
@@ -213,12 +253,12 @@ impl Scratch {
     }
 
     /// Stops, waits at most `limit` for the tasks and removes the folder with
-    /// everything in it. The limit covers a read that never returns, for
-    /// example on a lost network drive. Gives `false` when a task still ran
-    /// or the folder stayed.
+    /// everything in it, then the tracked files that are left. The limit covers
+    /// a read that never returns, for example on a lost network drive. Gives
+    /// `false` when a task still ran or a file or the folder stayed.
     pub(crate) fn close(&self, limit: Duration) -> bool {
         self.stop();
-        let (state, timeout) = self
+        let (mut state, timeout) = self
             .idle
             .wait_timeout_while(self.state(), limit, |state| state.tasks > 0)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -226,7 +266,9 @@ impl Scratch {
             Some(dir) => std::fs::remove_dir_all(dir).is_ok() || !dir.exists(),
             None => true,
         };
-        removed && !timeout.timed_out()
+        let tracked = std::mem::take(&mut state.tracked);
+        drop(state);
+        remove_within(tracked, limit) && removed && !timeout.timed_out()
     }
 
     /// Writes `bytes` to a new private file named `<prefix>-<unique><suffix>`.
@@ -462,6 +504,26 @@ mod tests {
         assert!(!files.close(Duration::from_millis(10)));
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
         drop(task);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn close_removes_the_tracked_file_of_a_stalled_task() {
+        let parent = scratch();
+        let files = Scratch::under(&parent);
+        let task = files.begin_task().expect("task");
+        let ended = parent.join("ended");
+        std::fs::write(&ended, b"data").unwrap();
+        drop(files.track(&ended).expect("tracked"));
+        let stalled = parent.join("stalled");
+        std::fs::write(&stalled, b"data").unwrap();
+        let tracked = files.track(&stalled).expect("tracked");
+        assert!(!files.close(Duration::from_secs(1)));
+        assert!(!stalled.exists());
+        // The tracking of this file ended before the exit.
+        assert!(ended.exists());
+        assert!(files.track(&ended).is_none());
+        drop((tracked, task));
         let _ = std::fs::remove_dir_all(&parent);
     }
 

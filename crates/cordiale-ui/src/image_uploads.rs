@@ -123,25 +123,26 @@ where
     .flatten()
 }
 
-/// Uploads a picked image as the Settings network's own avatar. The checks
-/// and their messages are the paperclip's: the avatar rides the same image
-/// allowlist and cap.
+/// Uploads a picked image as the own avatar of the source network. The
+/// checks and their messages are the paperclip's: the avatar rides the same
+/// image allowlist and cap.
 pub(crate) fn start_avatar_upload(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    source: ProfileSource,
     path: PathBuf,
 ) -> Option<JoinHandle<()>> {
     let filename = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (Some(client), Some(token), Some(network)) = (
-        state.conn.client.clone(),
-        state.conn.token.clone(),
-        state.prefs.settings_network.clone(),
-    ) else {
+    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return None;
     };
+    if !profile_request_applies(state, &source) {
+        set_attach_status(ui, "profile-failed", filename);
+        return None;
+    }
     let Some((mime, UploadCategory::Image)) = mime_for_filename(&filename) else {
         set_attach_status(ui, "attach-unsupported-type", filename);
         return None;
@@ -161,7 +162,7 @@ pub(crate) fn start_avatar_upload(
             move || read_image_file(&path, cap),
             |bytes| async {
                 client
-                    .upload_network_avatar(&token, &network, &filename, mime, bytes)
+                    .upload_network_avatar(&token, &source.network, &filename, mime, bytes)
                     .await
                     .map(|credential| has_avatar(&credential))
             },
@@ -178,7 +179,7 @@ pub(crate) fn start_avatar_upload(
                 &ui,
                 &binding,
                 current_prefs_session(),
-                &network,
+                &source,
                 filename,
                 outcome,
             );
@@ -190,16 +191,17 @@ fn apply_avatar_outcome(
     ui: &AppWindow,
     binding: &ImageBinding,
     current_session: u64,
-    network: &str,
+    source: &ProfileSource,
     filename: String,
     outcome: Result<bool, ImageUploadError>,
 ) {
-    if !binding.is_current(current_session) || ui.get_settings_network() != network {
+    if !binding.is_current(current_session) || ui.get_settings_network() != source.network.as_str()
+    {
         return;
     }
     let kind = match outcome {
         Ok(avatar) => {
-            ui.set_profile_has_avatar(avatar);
+            apply_profile_avatar(ui, source, avatar);
             "avatar-saved"
         }
         Err(ImageUploadError::TooLarge) => "attach-too-large",
@@ -359,8 +361,17 @@ mod tests {
         let mut state = WorkerState::new();
         state.conn.client = Some(GrappaClient::new(url));
         state.conn.token = Some("test-token".to_string());
+        state.conn.identifier = Some("alice".to_string());
         state.prefs.settings_network = Some("libera".to_string());
         (state, listener)
+    }
+
+    /// The source of the profile form for `libera` in `state`.
+    fn libera(state: &WorkerState) -> ProfileSource {
+        ProfileSource {
+            session: current_identity_session(state),
+            network: "libera".to_string(),
+        }
     }
 
     fn image(len: usize) -> (tempfile::TempDir, PathBuf) {
@@ -434,16 +445,23 @@ mod tests {
         set_headless_software_platform();
         let ui = AppWindow::new().unwrap();
         ui.set_settings_network("oftc".into());
+        ui.set_profile_network("oftc".into());
+        ui.set_profile_session("account".into());
         let current = binding();
-        apply_avatar_outcome(&ui, &current, 7, "libera", "me.png".into(), Ok(true));
+        let source = |network: &str| ProfileSource {
+            session: "account".to_string(),
+            network: network.to_string(),
+        };
+        let (libera, oftc) = (source("libera"), source("oftc"));
+        apply_avatar_outcome(&ui, &current, 7, &libera, "me.png".into(), Ok(true));
         assert!(!ui.get_profile_has_avatar());
         // A later session: logout or another account.
-        apply_avatar_outcome(&ui, &current, 8, "oftc", "me.png".into(), Ok(true));
+        apply_avatar_outcome(&ui, &current, 8, &oftc, "me.png".into(), Ok(true));
         assert!(!ui.get_profile_has_avatar());
         apply_wallpaper_outcome(&ui, &current, 8, "w.png".into(), Ok("abc".to_string()));
         assert_eq!(ui.get_editor_image_id(), "");
         // The result of the current network and session applies.
-        apply_avatar_outcome(&ui, &current, 7, "oftc", "me.png".into(), Ok(true));
+        apply_avatar_outcome(&ui, &current, 7, &oftc, "me.png".into(), Ok(true));
         assert!(ui.get_profile_has_avatar());
         apply_wallpaper_outcome(&ui, &current, 7, "w.png".into(), Ok("abc".to_string()));
         assert_eq!(ui.get_editor_image_id(), "abc");
@@ -458,7 +476,8 @@ mod tests {
         let (mut state, _listener) = silent_state();
         let (_dir, path) = image(3);
         // The call returns while the server is silent.
-        let upload = start_avatar_upload(&mut state, &ui.as_weak(), path).expect("upload");
+        let source = libera(&state);
+        let upload = start_avatar_upload(&mut state, &ui.as_weak(), source, path).expect("upload");
         cancel_avatar_upload(&mut state, &ui.as_weak());
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), upload)
@@ -476,8 +495,9 @@ mod tests {
         let _guard = runtime.enter();
         let (mut state, _listener) = silent_state();
         let (_dir, path) = image(3);
-        let avatar =
-            start_avatar_upload(&mut state, &ui.as_weak(), path.clone()).expect("avatar upload");
+        let source = libera(&state);
+        let avatar = start_avatar_upload(&mut state, &ui.as_weak(), source, path.clone())
+            .expect("avatar upload");
         let wallpaper =
             start_wallpaper_upload(&mut state, &ui.as_weak(), path).expect("wallpaper upload");
         // What `Disconnect` and a new sign-in do.

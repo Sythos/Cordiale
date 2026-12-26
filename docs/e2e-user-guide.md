@@ -317,6 +317,10 @@ If the message matters, ask the peer if they got it.
 - The file expires with the upload: after that time nobody can open it. Click
   the link in the row to open the file. Images and text open in the viewer.
   Other files open a save dialog.
+- Cordiale saves the decrypted file in the background. It replaces an earlier
+  file only after it writes the whole new file. If the save fails, the earlier
+  file stays as it is. If you sign out or close Cordiale before the save ends,
+  Cordiale does not save the file.
 - A line that starts with a slash is a command, not a message. Cordiale runs
   it as in a normal query and never sends it to the peer. Commands such as
   `/ns identify` keep their normal visibility: E2E does not protect them from
