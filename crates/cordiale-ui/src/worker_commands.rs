@@ -110,12 +110,56 @@ pub(crate) fn run_reload_display_prefs(
     }
 }
 
+/// Body of the `WorkerCommand::ThemeDelete` arm of `run_worker`. Only an owned
+/// row of the active list reaches the server.
+pub(crate) async fn run_theme_delete(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+    theme_id: i64,
+) {
+    let row = active_theme_row(state, session, &format!("server:{theme_id}"));
+    if !row.is_some_and(|row| row.mine) {
+        return;
+    }
+    if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
+        let result = client.delete_theme(&token, theme_id).await;
+        report_theme_action(ui, result.err());
+        load_color_themes(state, ui).await;
+    }
+}
+
+/// Body of the `WorkerCommand::ThemePublish` arm of `run_worker`.
+pub(crate) async fn run_theme_publish(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+    theme_id: i64,
+    published: bool,
+) {
+    let row = active_theme_row(state, session, &format!("server:{theme_id}"));
+    if !row.is_some_and(|row| row.mine) {
+        return;
+    }
+    if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
+        let result = client
+            .set_theme_published(&token, theme_id, published)
+            .await;
+        report_theme_action(ui, result.err());
+        load_color_themes(state, ui).await;
+    }
+}
+
 /// Body of the `WorkerCommand::ThemeCopy` arm of `run_worker`.
 pub(crate) async fn run_theme_copy(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    session: u64,
     theme_id: i64,
 ) {
+    if active_theme_row(state, session, &format!("server:{theme_id}")).is_none() {
+        return;
+    }
     if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
         match client.copy_theme(&token, theme_id).await {
             Ok(copy) => {

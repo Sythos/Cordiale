@@ -3,6 +3,7 @@ use super::*;
 use cordiale_core::slash::SlashCommand;
 
 mod send_binding;
+mod theme_sessions;
 
 #[test]
 fn a_late_video_preview_is_dropped() {

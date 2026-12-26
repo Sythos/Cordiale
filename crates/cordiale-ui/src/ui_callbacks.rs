@@ -621,6 +621,8 @@ pub(crate) fn register_navigation_callbacks(
         let _ = tx_for_disconnect.send(WorkerCommand::Disconnect);
         // A preference response of the closing session must not apply.
         begin_prefs_session();
+        // A wallpaper download of the closing session must not apply.
+        cancel_theme_backgrounds();
         // Before the sign-in screen shows: the console lies over every screen.
         if let Some(ui) = weak_for_disconnect.upgrade() {
             reset_service_console(&ui);
@@ -657,6 +659,8 @@ pub(crate) fn register_navigation_callbacks(
             reset_admin_view(&ui);
             // The server graph of this account.
             reset_links_view(&ui);
+            // The themes and the personal wallpaper of this account.
+            reset_theme_view(&ui);
             // The notification lists can name private nicks and channels.
             reset_notification_view(&ui);
             // The channel list and the search belong to this account.
@@ -1725,6 +1729,11 @@ fn update_emoji_suggestions(ui: &AppWindow, text: &str) {
     ui.set_emoji_suggestions(slint::ModelRc::new(slint::VecModel::from(items)));
 }
 
+/// The session of the theme rows and of the editor on screen.
+fn shown_theme_session(ui: &AppWindow) -> u64 {
+    u64::try_from(ui.get_theme_session()).unwrap_or(0)
+}
+
 /// Theme toggle, the taskbar badge, color themes and the theme editor.
 pub(crate) fn register_theme_callbacks(
     ui: &AppWindow,
@@ -1743,13 +1752,27 @@ pub(crate) fn register_theme_callbacks(
     });
 
     let tx_for_color_theme = worker_tx.clone();
+    let weak_for_color_theme = ui.as_weak();
     ui.on_color_theme_requested(move |key| {
-        let _ = tx_for_color_theme.send(WorkerCommand::SelectColorTheme(key.to_string()));
+        let Some(ui) = weak_for_color_theme.upgrade() else {
+            return;
+        };
+        let _ = tx_for_color_theme.send(WorkerCommand::SelectColorTheme {
+            session: shown_theme_session(&ui),
+            key: key.to_string(),
+        });
     });
 
     let tx_for_theme_edit = worker_tx.clone();
+    let weak_for_theme_edit = ui.as_weak();
     ui.on_theme_edit_requested(move |key| {
-        let _ = tx_for_theme_edit.send(WorkerCommand::ThemeEdit(key.to_string()));
+        let Some(ui) = weak_for_theme_edit.upgrade() else {
+            return;
+        };
+        let _ = tx_for_theme_edit.send(WorkerCommand::ThemeEdit {
+            session: shown_theme_session(&ui),
+            key: key.to_string(),
+        });
     });
 
     let tx_for_theme_delete = worker_tx.clone();
@@ -1759,27 +1782,40 @@ pub(crate) fn register_theme_callbacks(
         else {
             return;
         };
+        // Taken before the dialog: the session of the row that the user chose.
+        let session = shown_theme_session(&ui);
         let answer = rfd::MessageDialog::new()
             .set_title(ui.get_theme_delete_title().as_str())
             .set_description(ui.invoke_theme_delete_text(name).as_str())
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
         if matches!(answer, rfd::MessageDialogResult::Yes) {
-            let _ = tx_for_theme_delete.send(WorkerCommand::ThemeDelete(theme_id));
+            let _ = tx_for_theme_delete.send(WorkerCommand::ThemeDelete { session, theme_id });
         }
     });
 
     let tx_for_theme_publish = worker_tx.clone();
+    let weak_for_theme_publish = ui.as_weak();
     ui.on_theme_publish_requested(move |key, published| {
-        if let Some(theme_id) = server_theme_id(&key) {
-            let _ = tx_for_theme_publish.send(WorkerCommand::ThemePublish(theme_id, published));
+        let ui = weak_for_theme_publish.upgrade();
+        if let (Some(ui), Some(theme_id)) = (ui, server_theme_id(&key)) {
+            let _ = tx_for_theme_publish.send(WorkerCommand::ThemePublish {
+                session: shown_theme_session(&ui),
+                theme_id,
+                published,
+            });
         }
     });
 
     let tx_for_theme_copy = worker_tx.clone();
+    let weak_for_theme_copy = ui.as_weak();
     ui.on_theme_copy_requested(move |key| {
-        if let Some(theme_id) = server_theme_id(&key) {
-            let _ = tx_for_theme_copy.send(WorkerCommand::ThemeCopy(theme_id));
+        let ui = weak_for_theme_copy.upgrade();
+        if let (Some(ui), Some(theme_id)) = (ui, server_theme_id(&key)) {
+            let _ = tx_for_theme_copy.send(WorkerCommand::ThemeCopy {
+                session: shown_theme_session(&ui),
+                theme_id,
+            });
         }
     });
 
@@ -1827,6 +1863,7 @@ pub(crate) fn register_theme_callbacks(
             Some(payload) if !name.is_empty() && name.chars().count() <= 60 => {
                 let theme_id = i64::from(ui.get_editor_theme_id());
                 let _ = tx_for_editor_save.send(WorkerCommand::ThemeSave {
+                    session: shown_theme_session(&ui),
                     theme_id: (theme_id >= 0).then_some(theme_id),
                     name,
                     payload,
@@ -1852,8 +1889,15 @@ pub(crate) fn register_theme_callbacks(
     });
 
     let tx_for_night_theme = worker_tx.clone();
+    let weak_for_night_theme = ui.as_weak();
     ui.on_night_theme_requested(move |key| {
-        let _ = tx_for_night_theme.send(WorkerCommand::SelectNightTheme(key.to_string()));
+        let Some(ui) = weak_for_night_theme.upgrade() else {
+            return;
+        };
+        let _ = tx_for_night_theme.send(WorkerCommand::SelectNightTheme {
+            session: shown_theme_session(&ui),
+            key: key.to_string(),
+        });
     });
 
     watch_system_scheme(worker_tx.clone());
