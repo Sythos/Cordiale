@@ -104,6 +104,11 @@ pub fn contains_secret(text: &str) -> bool {
         "join" | "j" => rest.len() > 1,
         // `/mode +k <key>` and `/mode <target> +k <key>` set a channel key.
         "mode" => sets_channel_key(rest),
+        // An alias definition holds a command line that runs later.
+        "alias" => {
+            rest.len() > 1
+                && contains_secret(&format!("/{}", rest[1..].join(" ").trim_start_matches('/')))
+        }
         _ => false,
     }
 }
@@ -149,6 +154,35 @@ pub fn starts_with_alias<S: AsRef<str>>(text: &str, aliases: &[S]) -> bool {
             .trim_start_matches('/')
             .eq_ignore_ascii_case(first)
     })
+}
+
+/// True when the user aliases let the input history keep `text`. `None` means
+/// that the list is not known: then no command goes to the history, because
+/// an alias can replace any command name. Plain text always passes.
+pub fn aliases_allow_history<S: AsRef<str>>(text: &str, aliases: Option<&[S]>) -> bool {
+    let Some(command) = text.trim().strip_prefix('/') else {
+        return true;
+    };
+    if command.starts_with('/') {
+        return true;
+    }
+    let Some(aliases) = aliases else {
+        return false;
+    };
+    if starts_with_alias(text, aliases) {
+        return false;
+    }
+    // An alias definition can use another alias.
+    let mut words = command.split_whitespace();
+    if words
+        .next()
+        .is_some_and(|verb| verb.eq_ignore_ascii_case("alias"))
+    {
+        let expansion = words.skip(1).collect::<Vec<_>>().join(" ");
+        let expansion = format!("/{}", expansion.trim_start_matches('/'));
+        return aliases_allow_history(&expansion, Some(aliases));
+    }
+    true
 }
 
 /// The saved entries of one list, oldest first.
@@ -795,6 +829,30 @@ mod tests {
         assert!(!starts_with_alias("/join #rust", &aliases));
         assert!(!starts_with_alias("/", &aliases));
         assert!(!starts_with_alias("/signin pw", &[] as &[&str]));
+    }
+
+    #[test]
+    fn unknown_aliases_keep_commands_out_of_history() {
+        let unknown: Option<&[&str]> = None;
+        assert!(!aliases_allow_history("/signin pw", unknown));
+        assert!(!aliases_allow_history("  /join #rust", unknown));
+        assert!(aliases_allow_history("hello", unknown));
+        assert!(aliases_allow_history("//signin pw", unknown));
+
+        let aliases = ["SignIn"];
+        let known = Some(&aliases[..]);
+        assert!(!aliases_allow_history("/signin pw", known));
+        assert!(!aliases_allow_history("/alias x /signin pw", known));
+        assert!(aliases_allow_history("/alias x whois $1", known));
+        assert!(aliases_allow_history("/join #rust", known));
+    }
+
+    #[test]
+    fn alias_definitions_with_a_secret_are_secret() {
+        assert!(contains_secret("/alias x msg nickserv identify $1"));
+        assert!(contains_secret("/ALIAS x /ns identify $1"));
+        assert!(!contains_secret("/alias x whois $1"));
+        assert!(!contains_secret("/alias x"));
     }
 
     /// Storage in memory. Each save waits for one message on `gate` and fails

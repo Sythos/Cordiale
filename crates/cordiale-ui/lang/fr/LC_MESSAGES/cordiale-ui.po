@@ -369,6 +369,10 @@ msgid "The encrypted file {} could not be downloaded or opened."
 msgstr "Le fichier chiffré {} n'a pas pu être téléchargé ou ouvert."
 
 msgctxt "AppWindow"
+msgid "The encrypted file {} could not be saved."
+msgstr "Le fichier chiffré {} n'a pas pu être enregistré."
+
+msgctxt "AppWindow"
 msgid "The SAS codes match. This contact is verified."
 msgstr "Les codes SAS correspondent. Ce contact est vérifié."
 
@@ -3391,6 +3395,14 @@ msgstr "Les champs du profil doivent tenir sur une ligne et faire 100 octets au 
 msgctxt "AppWindow"
 msgid "Couldn't save the profile."
 msgstr "Impossible d'enregistrer le profil."
+
+msgctxt "AppWindow"
+msgid "Couldn't load the profile. Select the network again to retry."
+msgstr "Impossible de charger le profil. Sélectionne à nouveau le réseau pour réessayer."
+
+msgctxt "AppWindow"
+msgid "Loading the profile…"
+msgstr "Chargement du profil…"
 
 msgctxt "AppWindow"
 msgid "Avatar updated."
