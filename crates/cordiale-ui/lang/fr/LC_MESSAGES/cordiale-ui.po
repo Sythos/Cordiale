@@ -1565,6 +1565,22 @@ msgid "The server refused the watchlist request."
 msgstr "Le serveur a refusé la demande sur la liste de surveillance."
 
 msgctxt "AppWindow"
+msgid "Waiting for the watch list from the server."
+msgstr "En attente de la liste de surveillance du serveur."
+
+msgctxt "AppWindow"
+msgid "The watch list is empty."
+msgstr "La liste de surveillance est vide."
+
+msgctxt "AppWindow"
+msgid "Could not add {} to the watch list on {}."
+msgstr "Impossible d'ajouter {} à la liste de surveillance sur {}."
+
+msgctxt "AppWindow"
+msgid "Could not remove {} from the watch list on {}."
+msgstr "Impossible de retirer {} de la liste de surveillance sur {}."
+
+msgctxt "AppWindow"
 msgid "Zoom out"
 msgstr "Dézoomer"
 

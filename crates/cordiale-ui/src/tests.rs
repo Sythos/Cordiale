@@ -23575,3 +23575,176 @@ fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
     assert_eq!(ui.get_admin_users().row_count(), 0);
     assert!(ui.get_admin_refresh_error().contains("users"));
 }
+
+/// Networks `a` and `b` watch the same nick. The worker shows `b`.
+fn notify_state(base_url: &str) -> WorkerState {
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(base_url));
+    state.conn.token = Some("test-token".to_string());
+    state.conn.security_session = 7;
+    state.networks.network_ids = [("a".to_string(), 1), ("b".to_string(), 2)].into();
+    state.networks.notify_lists =
+        [(1, vec!["bob".to_string()]), (2, vec!["bob".to_string()])].into();
+    state.prefs.settings_network = Some("b".to_string());
+    state
+}
+
+fn notify_target_of_a() -> NotifyTarget {
+    NotifyTarget {
+        session: 7,
+        network: "a".to_string(),
+        generation: 1,
+    }
+}
+
+fn bob_rows() -> Vec<(String, &'static str)> {
+    vec![("bob".to_string(), "online")]
+}
+
+/// A window with the list of network `a` on screen.
+fn notify_window() -> (
+    AppWindow,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+) {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui.set_settings_network("a".into());
+    show_notify_rows(&ui, 7, "a", true, bob_rows());
+    (ui, worker_rx)
+}
+
+fn notify_command_target(command: WorkerCommand) -> NotifyTarget {
+    match command {
+        WorkerCommand::NotifyAdd { target, .. } | WorkerCommand::NotifyRemove { target, .. } => {
+            target
+        }
+        _ => panic!("expected a watchlist command"),
+    }
+}
+
+#[test]
+fn a_network_change_drops_the_watched_rows_and_ignores_a_late_list() {
+    use slint::Model;
+    let (ui, mut worker_rx) = notify_window();
+    let first = ui.get_settings_notify_generation();
+    ui.invoke_settings_network_selected("b".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SettingsNetworkSelected { .. })
+    ));
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    assert!(!ui.get_settings_notify_loaded());
+    // While the list of `b` loads, no action leaves the window.
+    ui.invoke_notify_remove_requested("bob".into());
+    ui.invoke_notify_add_requested("bob".into());
+    assert!(worker_rx.try_recv().is_err());
+    // A late list of `a` does not fill the page of `b`.
+    show_notify_rows(&ui, 7, "a", true, bob_rows());
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    // `a` to `b` to `a`: the new rows of `a` have a new generation.
+    ui.invoke_settings_network_selected("a".into());
+    let _ = worker_rx.try_recv();
+    show_notify_rows(&ui, 7, "b", true, bob_rows());
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    show_notify_rows(&ui, 7, "a", true, bob_rows());
+    ui.invoke_notify_remove_requested("bob".into());
+    let target = notify_command_target(worker_rx.try_recv().expect("command"));
+    assert_eq!(target.network, "a");
+    assert_eq!(target.session, 7);
+    assert_ne!(target.generation, first);
+}
+
+#[test]
+fn a_failed_watchlist_change_is_shown_and_keeps_the_draft() {
+    let (ui, mut worker_rx) = notify_window();
+    ui.set_new_notify_nick("carol".into());
+    ui.invoke_notify_add_requested(ui.get_new_notify_nick());
+    let target = notify_command_target(worker_rx.try_recv().expect("command"));
+    assert_eq!(ui.get_new_notify_nick(), "carol");
+    show_notify_result(&ui, &target, true, "carol", false);
+    assert_eq!(ui.get_settings_notify_error(), "add");
+    assert_eq!(ui.get_settings_notify_error_network(), "a");
+    assert_eq!(ui.get_new_notify_nick(), "carol");
+    // A late success of an earlier list keeps the draft of the new one.
+    ui.invoke_settings_network_selected("b".into());
+    show_notify_result(&ui, &target, true, "carol", true);
+    assert_eq!(ui.get_new_notify_nick(), "carol");
+    assert_eq!(ui.get_settings_notify_error(), "");
+}
+
+#[test]
+fn an_empty_watchlist_differs_from_one_that_did_not_arrive() {
+    use slint::Model;
+    let (ui, _worker_rx) = notify_window();
+    show_notify_rows(&ui, 7, "a", false, Vec::new());
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    assert!(!ui.get_settings_notify_loaded());
+    show_notify_rows(&ui, 7, "a", true, Vec::new());
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    assert!(ui.get_settings_notify_loaded());
+}
+
+#[test]
+fn a_logout_drops_the_watched_rows_and_the_draft() {
+    use slint::Model;
+    let (ui, mut worker_rx) = notify_window();
+    ui.set_new_notify_nick("carol".into());
+    reset_notify_session(&ui);
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    assert_eq!(ui.get_new_notify_nick(), "");
+    ui.invoke_notify_remove_requested("bob".into());
+    assert!(worker_rx.try_recv().is_err());
+}
+
+#[test]
+fn a_watchlist_change_goes_to_the_network_of_its_row() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = recording_server_with(|_| (200, "{}"));
+    let mut state = notify_state(&url);
+    let accepted = network_test_runtime().block_on(run_notify_remove(
+        &mut state,
+        &ui,
+        notify_target_of_a(),
+        "bob".to_string(),
+    ));
+    assert_eq!(accepted, Some(true));
+    assert!(state.networks.notify_lists[&1].is_empty());
+    assert_eq!(state.networks.notify_lists[&2], ["bob"]);
+    assert!(seen.lock().expect("log")[0]
+        .0
+        .starts_with("DELETE /networks/a/notify/bob "));
+    // After a new sign-in, an action of the old session is not sent.
+    state.conn.security_session = 8;
+    let dropped = network_test_runtime().block_on(run_notify_add(
+        &mut state,
+        &ui,
+        notify_target_of_a(),
+        "bob".to_string(),
+    ));
+    assert_eq!(dropped, None);
+    assert_eq!(seen.lock().expect("log").len(), 1);
+}
+
+#[test]
+fn a_refused_watchlist_change_keeps_the_cached_list() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let mut state = notify_state(&one_shot_server(500));
+    let added = network_test_runtime().block_on(run_notify_add(
+        &mut state,
+        &ui,
+        notify_target_of_a(),
+        "carol".to_string(),
+    ));
+    assert_eq!(added, Some(false));
+    let mut state = notify_state(&one_shot_server(500));
+    let removed = network_test_runtime().block_on(run_notify_remove(
+        &mut state,
+        &ui,
+        notify_target_of_a(),
+        "bob".to_string(),
+    ));
+    assert_eq!(removed, Some(false));
+    assert_eq!(state.networks.notify_lists[&1], ["bob"]);
+}
