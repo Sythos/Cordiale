@@ -50,6 +50,7 @@ mod frames;
 mod history;
 mod history_requests;
 mod home;
+mod image_uploads;
 mod input_history;
 mod invite_link;
 #[cfg(all(feature = "ctap-hid", target_os = "linux"))]
@@ -89,6 +90,7 @@ mod temp_files;
 mod totp;
 mod ui_callbacks;
 mod unread_divider;
+mod unsent;
 mod upload_prefs;
 mod watchlist;
 #[cfg(windows)]
@@ -157,6 +159,7 @@ use e2e_runtime::*;
 use frames::*;
 use history::*;
 use history_requests::*;
+use image_uploads::*;
 use mentions::*;
 use perform::*;
 use queries::*;
@@ -165,6 +168,7 @@ use send_context::*;
 use side_whois::*;
 use slash::*;
 use ui_callbacks::*;
+use unsent::SendOutcome;
 use watchlist::*;
 use worker_commands::*;
 
@@ -383,6 +387,16 @@ enum WorkerCommand {
         /// The line runs `/alias` or `/unalias`.
         changes_aliases: bool,
     },
+    /// Makes a line that was not sent the draft again (`None` is the open
+    /// window).
+    RestoreUnsent(Option<(String, String)>),
+    /// The compose field took a line that was not sent.
+    UnsentShown {
+        key: (String, String),
+        text: String,
+    },
+    /// The user gives up a line that was not sent.
+    DiscardUnsent,
     /// Sends a command from the centered Services console.
     ServiceConsoleSend(String),
     /// Stops mirroring notices into the Services console.
@@ -1740,6 +1754,9 @@ struct TranscriptState {
     /// Grappa/Cicchetto maintainer) so switching channels doesn't lose or
     /// leak what's half-typed.
     drafts: HashMap<(String, String), String>,
+    /// Keyed by `(network, channel)`; the lines that were not sent, oldest
+    /// first, see `unsent`.
+    unsent: HashMap<(String, String), VecDeque<unsent::Unsent>>,
     /// Keyed by `(network, channel)`; the channel topic, as pushed on the
     /// channel's Phoenix topic — see `handle_frame`.
     topics: HashMap<(String, String), String>,
@@ -1832,6 +1849,10 @@ struct SessionState {
     /// Set to stop the videos being shrunk for the session that ends (see
     /// `cancel_video_shrinks`).
     shrink_cancel: std::sync::Arc<CancelFlag>,
+    /// The avatar upload of the Settings network that can still apply.
+    avatar_upload: PendingImage,
+    /// The wallpaper upload of the theme editor that can still apply.
+    wallpaper_upload: PendingImage,
     /// A sign-in waiting for its second factor (issue #118).
     pending_totp: Option<PendingTotp>,
     /// The number of the session in Settings > Security (see
@@ -2159,6 +2180,8 @@ impl WorkerState {
                 chat_rebuild_tx: None,
                 own_listener_ready: std::collections::HashSet::new(),
                 shrink_cancel: new_session_cancel(),
+                avatar_upload: PendingImage::default(),
+                wallpaper_upload: PendingImage::default(),
                 pending_totp: None,
                 security_session: 0,
                 totp_enrollment: None,
@@ -2169,6 +2192,7 @@ impl WorkerState {
                 catch_up_attempts: std::collections::BTreeMap::new(),
                 messages: HashMap::new(),
                 drafts: HashMap::new(),
+                unsent: HashMap::new(),
                 topics: HashMap::new(),
                 channel_modes: HashMap::new(),
                 members: HashMap::new(),
@@ -2338,7 +2362,14 @@ async fn run_worker(
         }
     });
 
+    let mut shown_unsent = false;
     loop {
+        // A window switch, a failure or a restore changes the notice.
+        let held = unsent::held_in_open_window(&state);
+        if held != shown_unsent {
+            shown_unsent = held;
+            let _ = ui.upgrade_in_event_loop(move |ui| ui.set_unsent_message_held(held));
+        }
         let next_event = async {
             match &mut session_events {
                 Some(rx) => rx.recv().await,
@@ -2785,13 +2816,30 @@ async fn run_worker(
                         aliases,
                         changes_aliases,
                     }) => {
-                        handle_send_request(&mut state, &ui, body, context, composer, aliases)
-                            .await;
+                        handle_send_request(
+                            &mut state,
+                            &ui,
+                            &worker_self,
+                            body,
+                            context,
+                            composer,
+                            aliases,
+                        )
+                        .await;
                         // Also after a refused send: the compose box already
                         // counted the change.
                         if changes_aliases {
                             finish_alias_change(&mut state).await;
                         }
+                    }
+                    Some(WorkerCommand::RestoreUnsent(key)) => {
+                        unsent::restore(&mut state, &ui, key);
+                    }
+                    Some(WorkerCommand::UnsentShown { key, text }) => {
+                        unsent::accept(&mut state, &ui, &key, &text);
+                    }
+                    Some(WorkerCommand::DiscardUnsent) => {
+                        unsent::discard(&mut state);
                     }
                     Some(WorkerCommand::ServiceConsoleSend(command)) => {
                         send_service_console_command(&mut state, &ui, command, true).await;
@@ -2817,6 +2865,7 @@ async fn run_worker(
                         select_color_theme(&mut state, &ui, &key).await;
                     }
                     Some(WorkerCommand::ThemeEdit(key)) => {
+                        state.conn.wallpaper_upload.cancel();
                         open_theme_editor(&state, &ui, &key).await;
                     }
                     Some(WorkerCommand::ThemeSave {
@@ -2824,6 +2873,7 @@ async fn run_worker(
                         name,
                         payload,
                     }) => {
+                        state.conn.wallpaper_upload.cancel();
                         save_theme(&mut state, &ui, theme_id, &name, &payload).await;
                     }
                     Some(WorkerCommand::ThemeDelete(theme_id)) => {
@@ -2844,9 +2894,10 @@ async fn run_worker(
                         run_theme_copy(&mut state, &ui, theme_id).await;
                     }
                     Some(WorkerCommand::ThemeBackgroundUpload(path)) => {
-                        upload_theme_background(&state, &ui, &path).await;
+                        start_wallpaper_upload(&mut state, &ui, path);
                     }
                     Some(WorkerCommand::ThemeEditorCancel) => {
+                        state.conn.wallpaper_upload.cancel();
                         load_color_themes(&mut state, &ui).await;
                     }
                     Some(WorkerCommand::SelectNightTheme(key)) => {
@@ -3204,6 +3255,9 @@ async fn run_worker(
                                 current_nick.as_deref(),
                             );
                         }
+                        if state.prefs.settings_network.as_deref() != Some(network.as_str()) {
+                            cancel_avatar_upload(&mut state, &ui);
+                        }
                         state.prefs.settings_network = Some(network.clone());
                         // The watchlist is cached: show it before the reads.
                         push_notify_nicks(&state, &ui);
@@ -3217,9 +3271,15 @@ async fn run_worker(
                         handle_profile_save(&mut state, &ui, source, edited).await;
                     }
                     Some(WorkerCommand::AvatarUpload(source, path)) => {
-                        handle_avatar_upload(&state, &ui, source, path).await;
+                        start_avatar_upload(&mut state, &ui, source, path);
                     }
                     Some(WorkerCommand::AvatarRemove(source)) => {
+                        // A pending upload must not set the avatar again. A
+                        // stale request must not stop the upload of another
+                        // network.
+                        if profile_request_applies(&state, &source) {
+                            cancel_avatar_upload(&mut state, &ui);
+                        }
                         handle_avatar_remove(&state, &ui, source).await;
                     }
                     Some(WorkerCommand::BanTypeSave(ban_type)) => {
@@ -3929,6 +3989,7 @@ async fn finish_connect(
             state.transcript.members.clear();
             state.transcript.presence_log.clear();
             state.transcript.reply_contexts.clear();
+            state.transcript.unsent.clear();
             reply_presence::push_reply_presence(state, ui);
             state.transcript.messages = messages_from_boot(&outcome);
             state.networks.network_ids = network_ids_from_boot(&outcome);
@@ -5298,17 +5359,17 @@ async fn handle_send_message(
     ui: &slint::Weak<AppWindow>,
     body: String,
     snapshot: Option<Aliases>,
-) {
+) -> unsent::SendOutcome {
+    use unsent::SendOutcome::{Done, Failed};
     // A locked window sends text through the E2E engine only, never as plain
     // text. A line with a slash goes on as a command of the real peer.
     let locked = open_locked_window(state);
     if let Some((network, nick)) = &locked {
         if !body.trim_start().starts_with('/') {
-            handle_send_locked(state, ui, network.clone(), nick.clone(), body).await;
-            return;
+            return handle_send_locked(state, ui, network.clone(), nick.clone(), body).await;
         }
     } else if state.windows.current_query && !state.windows.current_query_ready {
-        return;
+        return Failed;
     }
     let body = if body.trim_start().starts_with('/') {
         let aliases = match snapshot {
@@ -5320,11 +5381,11 @@ async fn handle_send_message(
             Ok(line) => line,
             Err(AliasError::TooDeep(chain)) => {
                 set_command_status(ui, "alias-too-deep", chain);
-                return;
+                return Failed;
             }
             Err(AliasError::NoTarget(alias)) => {
                 set_command_status(ui, "alias-no-target", alias);
-                return;
+                return Failed;
             }
         }
     } else {
@@ -5336,7 +5397,7 @@ async fn handle_send_message(
         &state.windows.current_channel,
     ) else {
         let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("no-active-network".into()));
-        return;
+        return Failed;
     };
     // The network context of a command in a locked window is the real peer,
     // never the display name with the lock label. A command for the window
@@ -5348,30 +5409,29 @@ async fn handle_send_message(
         if let Some(words) =
             locked_ctcp_action(&body, &nick, network_casemapping(state, &locked_network))
         {
-            handle_send_locked_action(state, ui, locked_network, nick, words).await;
-            return;
+            return handle_send_locked_action(state, ui, locked_network, nick, words).await;
         }
         match classify_locked_input(&body) {
             LockedInput::Text(text) => {
-                handle_send_locked(state, ui, locked_network, nick, text).await;
-                return;
+                return handle_send_locked(state, ui, locked_network, nick, text).await;
             }
             LockedInput::Action(words) => {
-                handle_send_locked_action(state, ui, locked_network, nick, words).await;
-                return;
+                return handle_send_locked_action(state, ui, locked_network, nick, words).await;
             }
             LockedInput::NowPlaying => {
-                match now_playing_text(&radio_now_playing(), std::time::Instant::now()) {
+                return match now_playing_text(&radio_now_playing(), std::time::Instant::now()) {
                     Ok(line) => {
-                        handle_send_locked_action(state, ui, locked_network, nick, line).await;
+                        handle_send_locked_action(state, ui, locked_network, nick, line).await
                     }
-                    Err((kind, station)) => set_command_status(ui, kind, station),
-                }
-                return;
+                    Err((kind, station)) => {
+                        set_command_status(ui, kind, station);
+                        Failed
+                    }
+                };
             }
             LockedInput::Reject => {
                 let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("e2e-text-only".into()));
-                return;
+                return Failed;
             }
             LockedInput::Command => {}
         }
@@ -5380,7 +5440,7 @@ async fn handle_send_message(
         let _ = ui.upgrade_in_event_loop(|ui| {
             ui.set_status_kind("server-window-commands-only".into());
         });
-        return;
+        return Failed;
     }
 
     // `/links` isn't a chat message: it asks for the active server's
@@ -5389,14 +5449,14 @@ async fn handle_send_message(
     // doesn't scale (the user may have a dozen networks joined at once).
     if body.trim() == "/links" {
         handle_request_links(state, network.clone());
-        return;
+        return Done;
     }
     // `/recover` starts Grappa's guided NickServ identity recovery on the
     // active network; progress arrives only as `recover_progress` pushes,
     // which open the panel — nothing is shown optimistically, like Cicchetto.
     if body.trim() == "/recover" {
         send_user_network_verb(state, network, "recover");
-        return;
+        return Done;
     }
     // `/mentions` reopens the last away summary of the active network.
     if body.trim().eq_ignore_ascii_case("/mentions") {
@@ -5410,19 +5470,19 @@ async fn handle_send_message(
                 });
             }
         }
-        return;
+        return Done;
     }
     // `/archive` lists the active network's archived windows.
     if body.trim().eq_ignore_ascii_case("/archive") {
         let network = network.clone();
         open_archive(state, ui, network).await;
-        return;
+        return Done;
     }
     // `/list [search]` opens the channel directory of the active network.
     if let Some(query) = parse_list_command(&body) {
         let network = network.clone();
         open_directory(state, ui, network, query).await;
-        return;
+        return Done;
     }
     // Commands answered by a requester reply (shown on the reply screen,
     // never as a chat line) are pushed on the user topic, not sent as text.
@@ -5439,9 +5499,10 @@ async fn handle_send_message(
                 let _ = ui.upgrade_in_event_loop(|ui| {
                     ui.set_status_kind("command-usage".into());
                 });
+                return Failed;
             }
         }
-        return;
+        return Done;
     }
     let chantypes = network_chantypes(&state.networks.isupport_by_network, network);
     if let Some(command) = cordiale_core::slash::parse_for_network(&body, chantypes) {
@@ -5451,14 +5512,13 @@ async fn handle_send_message(
             .unwrap_or_default()
             .to_string();
         let (network, channel) = (network.clone(), channel.clone());
-        run_slash_command(state, ui, network, channel, command, label).await;
-        return;
+        return run_slash_command(state, ui, network, channel, command, label).await;
     }
 
     // A locked window never sends plain text.
     if locked.is_some() {
         let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("e2e-text-only".into()));
-        return;
+        return Failed;
     }
     let request = SendMessageRequest::plain(body);
     let target = if state.windows.current_query {
@@ -5467,8 +5527,14 @@ async fn handle_send_message(
         channel.clone()
     };
     match client.send_message(token, network, &target, &request).await {
-        Ok(_) => set_chat_follow_bottom(state, ui),
-        Err(err) => set_send_failed_status(ui, &err),
+        Ok(_) => {
+            set_chat_follow_bottom(state, ui);
+            Done
+        }
+        Err(err) => {
+            set_send_failed_status(ui, &err);
+            Failed
+        }
     }
 }
 
@@ -5494,12 +5560,20 @@ fn set_network_connecting_status(ui: &slint::Weak<AppWindow>) {
     let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind(NETWORK_CONNECTING.into()));
 }
 
+/// The server did not confirm a post: it can have gone out.
+fn set_send_uncertain_status(ui: &slint::Weak<AppWindow>) {
+    let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("send-uncertain".into()));
+}
+
 /// Reports a message post that failed: the network that is still
 /// connecting, the wait a throttle (`429`) asked for when it gave one, the
 /// generic failure otherwise.
 fn set_send_failed_status(ui: &slint::Weak<AppWindow>, err: &GrappaClientError) {
     if err.is_not_registered() {
         return set_network_connecting_status(ui);
+    }
+    if unsent::is_uncertain(err) {
+        return set_send_uncertain_status(ui);
     }
     match err.retry_after() {
         Some(wait) if err.status().is_some_and(|status| status.as_u16() == 429) => {
@@ -5825,7 +5899,8 @@ struct UploadOptions {
 }
 
 /// Stops the videos being shrunk for the session that is ending, so that
-/// they are not uploaded under the next one. Later uploads get a fresh flag.
+/// they are not uploaded under the next one. It also stops the avatar and
+/// wallpaper uploads. Later uploads get a fresh flag.
 fn cancel_video_shrinks(state: &mut WorkerState) {
     state.conn.shrink_cancel.cancel();
     state.conn.shrink_cancel = new_session_cancel();
@@ -9256,6 +9331,23 @@ pub(crate) fn apply_profile(
     ui.set_profile_network(source.network.as_str().into());
 }
 
+/// Shows the profile that a save returns. A save does not change the avatar,
+/// and its answer can be older than an avatar upload that runs at the same
+/// time, so a form that already shows `source` keeps its avatar flag.
+pub(crate) fn apply_saved_profile(
+    ui: &AppWindow,
+    source: &ProfileSource,
+    fields: ProfileFields,
+    avatar: bool,
+) {
+    let avatar = if shown_profile_source(ui).as_ref() == Some(source) {
+        ui.get_profile_has_avatar()
+    } else {
+        avatar
+    };
+    apply_profile(ui, source, fields, avatar);
+}
+
 /// Shows that the load for `source` failed. A form that already shows this
 /// network stays.
 pub(crate) fn apply_profile_load_failure(ui: &AppWindow, source: &ProfileSource) {
@@ -9390,7 +9482,8 @@ async fn handle_profile_save(
                 .prefs
                 .profile_baselines
                 .insert(source.clone(), saved.clone());
-            let _ = ui.upgrade_in_event_loop(move |ui| apply_profile(&ui, &source, saved, avatar));
+            let _ = ui
+                .upgrade_in_event_loop(move |ui| apply_saved_profile(&ui, &source, saved, avatar));
             set_status("profile-saved");
         }
         Err(err) => {
@@ -9398,73 +9491,6 @@ async fn handle_profile_save(
             set_status(profile_error_status(
                 err.status().map(|status| status.as_u16()),
             ));
-        }
-    }
-}
-
-/// Uploads a picked image as the own avatar of the source network. The
-/// checks and their messages are the paperclip's: the avatar rides the same
-/// image allowlist and cap.
-async fn handle_avatar_upload(
-    state: &WorkerState,
-    ui: &slint::Weak<AppWindow>,
-    source: ProfileSource,
-    path: std::path::PathBuf,
-) {
-    let filename = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let set_status = |kind: &'static str, name: String| {
-        let _ = ui.upgrade_in_event_loop(move |ui| {
-            ui.set_status_attach_name(name.into());
-            ui.set_status_kind(kind.into());
-        });
-    };
-    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
-        return;
-    };
-    if !profile_request_applies(state, &source) {
-        set_status("profile-failed", filename);
-        return;
-    }
-    let Some((mime, UploadCategory::Image)) = mime_for_filename(&filename) else {
-        set_status("attach-unsupported-type", filename);
-        return;
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            persistence::log_line(&format!("avatar read failed: {err}"));
-            set_status("attach-read-failed", filename);
-            return;
-        }
-    };
-    let over_cap = state
-        .prefs
-        .upload_limits
-        .as_ref()
-        .is_some_and(|limits| bytes.len() as u64 > upload_cap(limits, UploadCategory::Image));
-    if over_cap {
-        set_status("attach-too-large", filename);
-        return;
-    }
-    set_status("attach-uploading", filename.clone());
-    match client
-        .upload_network_avatar(token, &source.network, &filename, mime, bytes)
-        .await
-    {
-        Ok(credential) => {
-            let avatar = has_avatar(&credential);
-            let _ = ui.upgrade_in_event_loop(move |ui| apply_profile_avatar(&ui, &source, avatar));
-            set_status("avatar-saved", filename);
-        }
-        Err(err) => {
-            persistence::log_line(&format!("avatar upload failed: {err:?}"));
-            set_status(
-                attachment_error_status(err.status().map(|status| status.as_u16())),
-                filename,
-            );
         }
     }
 }
@@ -14558,56 +14584,6 @@ fn report_theme_action(ui: &slint::Weak<AppWindow>, err: Option<GrappaClientErro
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_status_command_hint(hint.into());
         ui.set_status_kind(kind.into());
-    });
-}
-
-/// Uploads a picked wallpaper to Grappa, which re-encodes it, and selects
-/// it in the editor.
-async fn upload_theme_background(
-    state: &WorkerState,
-    ui: &slint::Weak<AppWindow>,
-    path: &std::path::Path,
-) {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
-        return;
-    };
-    let filename = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "wallpaper".to_string());
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let mime = match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        _ => "application/octet-stream",
-    };
-    let result = match std::fs::read(path) {
-        Ok(bytes) => client
-            .upload_theme_background(&token, &filename, mime, bytes)
-            .await
-            .map_err(|err| {
-                persistence::log_line(&format!("wallpaper upload failed: {err:?}"));
-                err.status()
-                    .map(|status| status.as_u16().to_string())
-                    .unwrap_or_else(|| "network error".to_string())
-            }),
-        Err(err) => Err(err.to_string()),
-    };
-    let _ = ui.upgrade_in_event_loop(move |ui| match result {
-        Ok(image_id) => {
-            ui.set_editor_image_id(image_id.into());
-            ui.set_editor_background_index(1);
-        }
-        Err(reason) => {
-            ui.set_status_command_hint(reason.into());
-            ui.set_status_kind("theme-background-failed".into());
-        }
     });
 }
 

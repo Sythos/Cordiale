@@ -41,9 +41,15 @@ pub(crate) async fn run_slash_command(
     channel: String,
     command: SlashCommand,
     label: String,
-) {
+) -> SendOutcome {
+    use SendOutcome::{Done, Failed};
+    // Reports a command that did nothing, so its line is kept.
+    let refused = |kind: &'static str, hint: String| {
+        set_command_status(ui, kind, hint);
+        Failed
+    };
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
-        return;
+        return Failed;
     };
     // In a DM the open window keeps its original nick, while the peer may have
     // moved to a newer one: messages go to the latter, `/close` to the window.
@@ -57,22 +63,22 @@ pub(crate) async fn run_slash_command(
     let open_channel = || in_channel.then(|| channel.clone());
     if let SlashCommand::ServiceConsole(service) = &command {
         open_service_console(state, ui, &network, service.clone()).await;
-        return;
+        return Done;
     }
     // The pairing steps hold a link or a code: the label of the command is
     // only its first word, and nothing here logs the arguments.
     let command = match command {
         SlashCommand::E2ePair(action) => {
             run_e2e_pair(state, ui, network, action).await;
-            return;
+            return Done;
         }
         SlashCommand::E2eManage(cordiale_core::slash::E2eManageAction::Channel) => {
             enable_e2e_channel(state, ui, network, open_channel()).await;
-            return;
+            return Done;
         }
         SlashCommand::E2eManage(action) => {
             run_e2e_manage(state, ui, network, action).await;
-            return;
+            return Done;
         }
         other => other,
     };
@@ -82,8 +88,22 @@ pub(crate) async fn run_slash_command(
         let _ = ui.upgrade_in_event_loop(|ui| {
             ui.set_status_kind("server-window-commands-only".into());
         });
-        return;
+        return Failed;
     }
+    // A post that gets no clear answer can still be in the chat.
+    let is_post = matches!(
+        &command,
+        SlashCommand::Say(_)
+            | SlashCommand::Action(_)
+            | SlashCommand::Msg { .. }
+            | SlashCommand::Notice { .. }
+            | SlashCommand::Ctcp { .. }
+            | SlashCommand::Ping(_)
+            | SlashCommand::NowPlaying
+            | SlashCommand::FanOut { .. }
+    );
+    // Some channels of a fan-out can have the message already.
+    let mut partly_sent = false;
     let result: Result<(), GrappaClientError> = match command {
         SlashCommand::ServiceConsole(_) => unreachable!("handled before request dispatch"),
         SlashCommand::Say(text) => {
@@ -139,7 +159,7 @@ pub(crate) async fn run_slash_command(
             if let Some((open_network, label)) = state.windows.current_channel.clone() {
                 close_locked_query(state, ui, &open_network, &label);
             }
-            return;
+            return Done;
         }
         SlashCommand::Query(None) if state.windows.current_query => {
             send_user_verb(
@@ -151,11 +171,12 @@ pub(crate) async fn run_slash_command(
             Ok(())
         }
         SlashCommand::Query(None) => {
-            return set_command_status(ui, "command-usage-hint", "/query <nick>".to_string());
+            return refused("command-usage-hint", "/query <nick>".to_string());
         }
         // A network that is not connected asks before any request.
         SlashCommand::Join { channels, key } if network_needs_reconnect(state, &network) => {
-            return ask_reconnect_join(state, ui, network, channels, key, JoinOrigin::Command);
+            ask_reconnect_join(state, ui, network, channels, key, JoinOrigin::Command);
+            return Done;
         }
         SlashCommand::Join { channels, key } => {
             client
@@ -167,17 +188,17 @@ pub(crate) async fn run_slash_command(
             reason,
         } => {
             let Some(target) = target.or_else(open_channel) else {
-                return set_command_status(ui, "command-needs-channel", label);
+                return refused("command-needs-channel", label);
             };
             handle_part_channel(state, ui, network, target, reason).await;
-            return;
+            return Done;
         }
         SlashCommand::Cycle {
             channel: target,
             reason,
         } => {
             let Some(target) = target.or_else(open_channel) else {
-                return set_command_status(ui, "command-needs-channel", label);
+                return refused("command-needs-channel", label);
             };
             match client
                 .part_channel(&token, &network, &target, reason.as_deref())
@@ -192,13 +213,13 @@ pub(crate) async fn run_slash_command(
             text,
         } => {
             let Some(target) = target.or_else(open_channel) else {
-                return set_command_status(ui, "command-needs-channel", label);
+                return refused("command-needs-channel", label);
             };
             client.set_topic(&token, &network, &target, &text).await
         }
         SlashCommand::TopicClear { channel: target } => {
             let Some(target) = target.or_else(open_channel) else {
-                return set_command_status(ui, "command-needs-channel", label);
+                return refused("command-needs-channel", label);
             };
             send_user_verb(
                 state,
@@ -212,9 +233,9 @@ pub(crate) async fn run_slash_command(
         // `channel_modes_changed` snapshot); nothing goes to the server.
         SlashCommand::TopicShow { channel: target } => {
             let Some(target) = target.or_else(open_channel) else {
-                return set_command_status(ui, "command-needs-channel", label);
+                return refused("command-needs-channel", label);
             };
-            return match state
+            match state
                 .transcript
                 .topics
                 .get(&(network.clone(), target.clone()))
@@ -224,11 +245,12 @@ pub(crate) async fn run_slash_command(
                     set_command_status(ui, "command-topic", format!("{target}: {topic}"))
                 }
                 None => set_command_status(ui, "command-no-topic", target),
-            };
+            }
+            return Done;
         }
         SlashCommand::ModeShow { channel: target } => {
             let Some(target) = target.or_else(open_channel) else {
-                return set_command_status(ui, "command-needs-channel", label);
+                return refused("command-needs-channel", label);
             };
             let modes = state
                 .transcript
@@ -236,11 +258,12 @@ pub(crate) async fn run_slash_command(
                 .get(&(network.clone(), target.clone()))
                 .map(|snapshot| format_channel_modes(&snapshot.modes))
                 .unwrap_or_default();
-            return if modes.is_empty() {
-                set_command_status(ui, "command-no-modes", target)
+            if modes.is_empty() {
+                set_command_status(ui, "command-no-modes", target);
             } else {
-                set_command_status(ui, "command-modes", format!("{target} {modes}"))
-            };
+                set_command_status(ui, "command-modes", format!("{target} {modes}"));
+            }
+            return Done;
         }
         SlashCommand::Nick(nick) => client.change_nick(&token, &network, &nick).await,
         // The one user-topic verb addressed by slug rather than `network_id`.
@@ -327,7 +350,7 @@ pub(crate) async fn run_slash_command(
         | SlashCommand::Kick { .. }
         | SlashCommand::Ban(_)
         | SlashCommand::Unban(_) => {
-            return set_command_status(ui, "command-needs-channel", label);
+            return refused("command-needs-channel", label);
         }
         SlashCommand::Mode {
             target,
@@ -335,7 +358,7 @@ pub(crate) async fn run_slash_command(
             params,
         } => {
             let Some(target) = target.or_else(open_channel) else {
-                return set_command_status(ui, "command-needs-channel", label);
+                return refused("command-needs-channel", label);
             };
             send_user_verb(
                 state,
@@ -348,7 +371,7 @@ pub(crate) async fn run_slash_command(
         SlashCommand::NowPlaying => {
             let line = match now_playing_text(&radio_now_playing(), std::time::Instant::now()) {
                 Ok(line) => line,
-                Err((kind, station)) => return set_command_status(ui, kind, station),
+                Err((kind, station)) => return refused(kind, station),
             };
             let request = SendMessageRequest::plain(format!("\u{1}ACTION {line}\u{1}"));
             post_message(&client, &token, &network, &channel, request).await
@@ -356,7 +379,7 @@ pub(crate) async fn run_slash_command(
         SlashCommand::UmodeShow => {
             state.networks.umode_view_network = Some(network.clone());
             push_umode_view(state, ui, true);
-            return;
+            return Done;
         }
         SlashCommand::Umode(modes) => {
             send_user_verb(
@@ -369,7 +392,7 @@ pub(crate) async fn run_slash_command(
         }
         SlashCommand::Names(target) => {
             let Some(target) = target.or_else(open_channel) else {
-                return set_command_status(ui, "command-needs-channel", label);
+                return refused("command-needs-channel", label);
             };
             send_user_verb(
                 state,
@@ -436,7 +459,7 @@ pub(crate) async fn run_slash_command(
                 }
             }
             let _ = ui.upgrade_in_event_loop(|ui| ui.invoke_disconnect_requested());
-            return;
+            return Done;
         }
         SlashCommand::Highlight { add, pattern } => {
             let action = if add { "add" } else { "del" };
@@ -482,7 +505,7 @@ pub(crate) async fn run_slash_command(
                         "invalid-mask" => "ignore-invalid-mask",
                         _ => "command-failed",
                     };
-                    return set_command_status(ui, kind, label);
+                    return refused(kind, label);
                 }
             }
         }
@@ -492,7 +515,7 @@ pub(crate) async fn run_slash_command(
                 handle_load_notification_prefs(state, ui).await;
             }
             if state.prefs.notification_prefs.is_none() {
-                return set_command_status(ui, "notify-prefs-failed", String::new());
+                return refused("notify-prefs-failed", String::new());
             }
             let sound = state
                 .prefs
@@ -502,17 +525,19 @@ pub(crate) async fn run_slash_command(
                 .and_then(Value::as_str)
                 .unwrap_or("none")
                 .to_string();
-            return set_command_status(ui, "beep-current", sound);
+            set_command_status(ui, "beep-current", sound);
+            return Done;
         }
         SlashCommand::Beep(Some(sound)) => {
             if !NOTIFICATION_SOUNDS.contains(&sound.as_str()) {
-                return set_command_status(ui, "beep-unknown", NOTIFICATION_SOUNDS.join(", "));
+                return refused("beep-unknown", NOTIFICATION_SOUNDS.join(", "));
             }
             let edit = NotificationEdit::Sound(sound.clone());
             if !handle_notification_edit(state, ui, edit).await {
-                return;
+                return Failed;
             }
-            return set_command_status(ui, "beep-set", sound);
+            set_command_status(ui, "beep-set", sound);
+            return Done;
         }
         SlashCommand::AliasDefine { name, expansion } => {
             handle_alias_upsert(state, ui, Some((name, expansion))).await;
@@ -533,33 +558,43 @@ pub(crate) async fn run_slash_command(
             let mut result = Ok(());
             for target in joined_channels(state, &network) {
                 let request = SendMessageRequest::plain(body.clone());
-                if let Err(err) = post_message(&client, &token, &network, &target, request).await {
-                    result = Err(err);
+                match post_message(&client, &token, &network, &target, request).await {
+                    Ok(()) => partly_sent = true,
+                    Err(err) => result = Err(err),
                 }
             }
             result
         }
         SlashCommand::Usage(hint) => {
-            return set_command_status(ui, "command-usage-hint", hint.to_string());
+            return refused("command-usage-hint", hint.to_string());
         }
         SlashCommand::Unknown(name) => {
-            return set_command_status(ui, "command-unknown", name);
+            return refused("command-unknown", name);
         }
         SlashCommand::E2ePair(_) | SlashCommand::E2eManage(_) => {
             unreachable!("handled before request dispatch")
         }
     };
-    if let Err(err) = result {
-        persistence::log_line(&format!("{label} failed: {err:?}"));
-        if err.is_not_registered() {
-            return set_network_connecting_status(ui);
-        }
+    let Err(err) = result else {
+        return Done;
+    };
+    persistence::log_line(&format!("{label} failed: {err:?}"));
+    if err.is_not_registered() {
+        set_network_connecting_status(ui);
+    } else if is_post && unsent::is_uncertain(&err) {
+        set_send_uncertain_status(ui);
+    } else {
         let kind = if is_invalid_channel(&err) {
             "invalid-channel"
         } else {
             "command-failed"
         };
         set_command_status(ui, kind, label);
+    }
+    if partly_sent {
+        Done
+    } else {
+        Failed
     }
 }
 

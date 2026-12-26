@@ -1475,17 +1475,32 @@ pub(crate) fn register_composer_callbacks(
         if changes_aliases {
             aliases_for_send.begin_change();
         }
-        let _ = tx_for_send.send(WorkerCommand::SendMessage {
-            body,
-            context: SendContext::of_ui(&ui),
-            composer: true,
-            aliases,
-            changes_aliases,
-        });
+        // A line that cannot be queued stays in the field.
+        if tx_for_send
+            .send(WorkerCommand::SendMessage {
+                body,
+                context: SendContext::of_ui(&ui),
+                composer: true,
+                aliases,
+                changes_aliases,
+            })
+            .is_err()
+        {
+            return;
+        }
         ui.set_compose_text("".into());
         // The Send button takes the focus on a click: put it back in
         // the field so the next message can be typed at once.
         ui.set_compose_focus_request(ui.get_compose_focus_request() + 1);
+    });
+
+    let tx_for_unsent_restore = worker_tx.clone();
+    ui.on_unsent_restore_requested(move || {
+        let _ = tx_for_unsent_restore.send(WorkerCommand::RestoreUnsent(None));
+    });
+    let tx_for_unsent_discard = worker_tx.clone();
+    ui.on_unsent_discard_requested(move || {
+        let _ = tx_for_unsent_discard.send(WorkerCommand::DiscardUnsent);
     });
 
     let tx_for_history = worker_tx.clone();

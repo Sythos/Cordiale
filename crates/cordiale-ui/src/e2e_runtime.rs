@@ -4017,11 +4017,11 @@ pub(crate) async fn handle_send_locked_action(
     network: String,
     nick: String,
     words: String,
-) {
+) -> SendOutcome {
     if words.trim().is_empty() {
-        return;
+        return SendOutcome::Done;
     }
-    handle_send_locked(state, ui, network, nick, action_text(&words)).await;
+    handle_send_locked(state, ui, network, nick, action_text(&words)).await
 }
 
 pub(crate) async fn handle_send_locked(
@@ -4030,29 +4030,28 @@ pub(crate) async fn handle_send_locked(
     network: String,
     nick: String,
     body: String,
-) {
+) -> SendOutcome {
     if body.trim().is_empty() {
-        return;
+        return SendOutcome::Done;
     }
     // The locked window of a channel sends with the channel key, never to a
     // nick.
     if is_e2e_channel(state, &network, &nick) {
-        send_e2e_channel(state, ui, network, nick, body).await;
-        return;
+        return send_e2e_channel(state, ui, network, nick, body).await;
     }
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         set_e2e_status(ui, "e2e-not-ready");
-        return;
+        return SendOutcome::Failed;
     };
     // After a reset the locked query cannot send, and nothing goes out as
     // clear text.
     if state.e2e.reset.contains(&network) {
         set_e2e_status(ui, "e2e-not-ready");
-        return;
+        return SendOutcome::Failed;
     }
     let Some(mut engine) = state.e2e.engines.remove(&network) else {
         set_e2e_status(ui, "e2e-not-ready");
-        return;
+        return SendOutcome::Failed;
     };
     let result = engine
         .send_or_queue(&client, &token, &nick, &body, e2e_now())
@@ -4077,6 +4076,9 @@ pub(crate) async fn handle_send_locked(
     }
     if result.is_ok() {
         mark_active_window_read(state, ui);
+        SendOutcome::Done
+    } else {
+        SendOutcome::Failed
     }
 }
 
@@ -4422,21 +4424,25 @@ async fn send_e2e_channel(
     network: String,
     channel: String,
     body: String,
-) {
+) -> SendOutcome {
+    let refuse = |kind: &'static str| {
+        set_e2e_status(ui, kind);
+        SendOutcome::Failed
+    };
     let channel = channel_key(state, &network, &channel).1;
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
-        return set_e2e_status(ui, "e2e-not-ready");
+        return refuse("e2e-not-ready");
     };
     if state.e2e.reset.contains(&network) || !channel_allowed(state.conn.server_protocol_version) {
-        return set_e2e_status(ui, "e2e-not-ready");
+        return refuse("e2e-not-ready");
     }
     // A channel carries text only: a file would need its own channel path.
     // Nothing is sent.
     if is_file_text(&body) {
-        return set_e2e_status(ui, "e2e-send-failed");
+        return refuse("e2e-send-failed");
     }
     let Some(mut engine) = state.e2e.engines.remove(&network) else {
-        return set_e2e_status(ui, "e2e-not-ready");
+        return refuse("e2e-not-ready");
     };
     let result = match engine.channel_plan_send(&channel, false) {
         SendPlan::Encrypt => engine
@@ -4468,8 +4474,10 @@ async fn send_e2e_channel(
     settle_engine(state, ui, &network, engine).await;
     if sent {
         mark_active_window_read(state, ui);
+        SendOutcome::Done
     } else {
         sync_e2e_channel(state, ui, &network, &channel).await;
+        SendOutcome::Failed
     }
 }
 
