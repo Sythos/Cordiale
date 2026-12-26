@@ -23067,7 +23067,7 @@ fn alpha_profile_window() -> (
     set_headless_software_platform();
     let ui = AppWindow::new().unwrap();
     let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
-    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx, &AliasBook::default());
     ui.set_admin_e2e_session("account".into());
     ui.set_settings_network("alpha".into());
     apply_profile(&ui, &source_of("account", "alpha"), located("Turin"), true);
@@ -23937,7 +23937,7 @@ fn notify_window() -> (
     set_headless_software_platform();
     let ui = AppWindow::new().unwrap();
     let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
-    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx, &AliasBook::default());
     ui.set_settings_network("a".into());
     show_notify_rows(&ui, 7, "a", true, bob_rows());
     (ui, worker_rx)
