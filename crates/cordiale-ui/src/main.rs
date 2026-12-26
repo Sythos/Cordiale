@@ -46,6 +46,7 @@ mod e2e_files;
 mod e2e_runtime;
 mod e2e_view;
 mod emoji_picker;
+mod expired_refs;
 mod frames;
 mod history;
 mod history_requests;
@@ -158,6 +159,7 @@ use channels::*;
 use command_replies::*;
 use dcc_auto_accept::*;
 use e2e_runtime::*;
+use expired_refs::ExpiredRefs;
 use frames::*;
 use history::*;
 use history_requests::*;
@@ -254,6 +256,11 @@ enum WorkerCommand {
     },
     /// The bottom of a chat row, with this message id, came into view.
     ChatRowVisible(String),
+    /// The pane placed the held window with this token.
+    ChatWindowPlaced {
+        token: i32,
+        follow_bottom: bool,
+    },
     SelectNetwork(String),
     /// Home page: parks a connected network (after its confirmation).
     HomeDisconnect(String),
@@ -1530,7 +1537,7 @@ struct PanelState {
     pending_kickbans: HashMap<String, PendingKickBan>,
     /// Refs of the lookups that timed out or lost the connection: a late
     /// reply to one of them is ignored.
-    expired_kickbans: HashSet<String>,
+    expired_kickbans: ExpiredRefs,
     /// Nicks of the lookups that a disconnect dropped, reported again after
     /// the reconnect.
     dropped_kickbans: Vec<String>,
@@ -1929,10 +1936,11 @@ struct WindowState {
     /// opened, before the window read it. The unread divider reads it; no
     /// other rule does.
     unread_baseline: Option<((String, String), i64)>,
-    /// True while the open channel waits to start at its first unread
-    /// message. Reading the window is held back until the reader reaches the
-    /// bottom or no unread message is found.
-    unread_hold: std::cell::Cell<bool>,
+    /// The window with unread messages that its pane has not placed yet. No
+    /// read cursor of that window moves.
+    unread_hold: Option<unread_divider::UnreadHold>,
+    /// The token of the latest window that opened.
+    unread_hold_token: i32,
     /// Account-wide unread badge from `/me` or the latest read-cursor push.
     badge_count: u64,
     /// Network slug -> whether its channel list is expanded in the sidebar.
@@ -2285,7 +2293,7 @@ impl WorkerState {
                 admin_network_count_for: None,
                 admin_loads: AdminLoads::default(),
                 pending_kickbans: HashMap::new(),
-                expired_kickbans: HashSet::new(),
+                expired_kickbans: ExpiredRefs::default(),
                 dropped_kickbans: Vec::new(),
                 recover_panel: None,
                 reply_view: None,
@@ -2310,7 +2318,8 @@ impl WorkerState {
                 read_cursors: HashMap::new(),
                 read_cursor_sync: Arc::default(),
                 unread_baseline: None,
-                unread_hold: std::cell::Cell::new(false),
+                unread_hold: None,
+                unread_hold_token: 0,
                 badge_count: 0,
                 expanded_networks: HashMap::new(),
                 channel_entries: Vec::new(),
@@ -2626,10 +2635,6 @@ async fn run_worker(
                         visible,
                         follow_bottom,
                     }) => {
-                        // The reader came back to the bottom: the hold ends.
-                        if visible && follow_bottom {
-                            state.windows.unread_hold.set(false);
-                        }
                         let was_visible_at_bottom =
                             state.windows.chat_visible && state.windows.chat_follow_bottom;
                         if was_visible_at_bottom && (!visible || !follow_bottom) {
@@ -2643,6 +2648,9 @@ async fn run_worker(
                     }
                     Some(WorkerCommand::ChatRowVisible(id)) => {
                         unread_divider::mark_row_visible(&mut state, &ui, &id);
+                    }
+                    Some(WorkerCommand::ChatWindowPlaced { token, follow_bottom }) => {
+                        unread_divider::window_placed(&mut state, &ui, token, follow_bottom);
                     }
                     Some(WorkerCommand::SelectNetwork(network)) => {
                         state.windows.switch_unacknowledged = true;
@@ -10024,6 +10032,7 @@ fn normalize_badge_count(value: Option<&Value>) -> u64 {
 fn read_cursor_to_write(state: &mut WorkerState) -> Option<(String, String, i64)> {
     if !state.windows.chat_visible
         || !state.windows.chat_follow_bottom
+        || unread_divider::hold_token(state).is_some()
         || open_locked_window(state).is_some()
     {
         return None;
@@ -10096,11 +10105,18 @@ pub(crate) fn write_back_read_cursor_through(
         return false;
     }
     let key = window_state_key(network, channel);
-    if state
-        .windows
-        .read_cursors
-        .get(&key)
-        .is_some_and(|&cursor| cursor >= through)
+    let held = unread_divider::hold_token(state).is_some()
+        && state
+            .windows
+            .current_channel
+            .as_ref()
+            .is_some_and(|(open_network, open)| window_state_key(open_network, open) == key);
+    if held
+        || state
+            .windows
+            .read_cursors
+            .get(&key)
+            .is_some_and(|&cursor| cursor >= through)
     {
         return false;
     }
@@ -10215,7 +10231,7 @@ pub(crate) fn mark_active_window_read(
 ) -> bool {
     if !state.windows.chat_visible
         || !state.windows.chat_follow_bottom
-        || state.windows.unread_hold.get()
+        || unread_divider::hold_token(state).is_some()
     {
         return false;
     }
@@ -10271,6 +10287,7 @@ pub(crate) fn mark_active_window_read(
 pub(crate) fn active_window_is_visible(state: &WorkerState, key: &WindowCountsKey) -> bool {
     if !state.windows.chat_visible
         || !state.windows.chat_follow_bottom
+        || unread_divider::hold_token(state).is_some()
         || open_locked_window(state).is_some()
     {
         return false;

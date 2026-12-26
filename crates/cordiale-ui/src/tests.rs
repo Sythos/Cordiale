@@ -6942,7 +6942,10 @@ fn no_host_lookup_starts_without_a_connection() {
 #[test]
 fn an_ended_session_keeps_no_host_lookup() {
     let (mut state, _) = pending_lookup_state();
-    state.panels.expired_kickbans.insert("t2".to_string());
+    state
+        .panels
+        .expired_kickbans
+        .insert("t2".to_string(), std::time::Instant::now());
     state.panels.dropped_kickbans.push("troll".to_string());
     state.conn.socket_down = true;
     frames::forget_kickban_lookups(&mut state);
@@ -6950,6 +6953,52 @@ fn an_ended_session_keeps_no_host_lookup() {
     assert!(state.panels.expired_kickbans.is_empty());
     assert!(state.panels.dropped_kickbans.is_empty());
     assert!(!state.conn.socket_down);
+}
+
+#[test]
+fn thousands_of_timed_out_host_lookups_stay_bounded() {
+    use super::expired_refs::{EXPIRED_REF_LIMIT, PENDING_REF_LIMIT};
+    let ui = slint::Weak::<AppWindow>::default();
+    let mut state = WorkerState::new();
+    let pending = pending_kickban(cordiale_core::ban::BanType::Host);
+    let deadline = pending.deadline;
+    let count = PENDING_REF_LIMIT * 16;
+    for index in 0..count {
+        let ended = frames::track_kickban_lookup(
+            &mut state,
+            format!("t{index}"),
+            pending.clone(),
+            deadline,
+        );
+        assert_eq!(ended.is_some(), index >= PENDING_REF_LIMIT);
+    }
+    assert_eq!(state.panels.pending_kickbans.len(), PENDING_REF_LIMIT);
+    frames::expire_kickban_lookups(&mut state, &ui, deadline);
+    assert!(state.panels.pending_kickbans.is_empty());
+    assert_eq!(state.panels.expired_kickbans.len(), EXPIRED_REF_LIMIT);
+
+    // Each ref has the same deadline, so take the refs that stayed.
+    let kept = (0..count)
+        .filter(|index| {
+            frames::take_kickban_reply(&mut state, &format!("t{index}"), deadline)
+                == frames::KickBanReply::Late
+        })
+        .count();
+    assert_eq!(kept, EXPIRED_REF_LIMIT);
+    assert!(state.panels.expired_kickbans.is_empty());
+}
+
+#[test]
+fn a_host_lookup_reply_after_the_time_limit_is_unrelated() {
+    use super::expired_refs::EXPIRED_REF_TTL;
+    let ui = slint::Weak::<AppWindow>::default();
+    let (mut state, pending) = pending_lookup_state();
+    frames::expire_kickban_lookups(&mut state, &ui, pending.deadline);
+    assert_eq!(
+        frames::take_kickban_reply(&mut state, "t1", pending.deadline + EXPIRED_REF_TTL),
+        frames::KickBanReply::Unrelated
+    );
+    assert!(state.panels.expired_kickbans.is_empty());
 }
 
 #[test]
@@ -21846,11 +21895,101 @@ fn the_placement_of_another_channel_is_not_reused() {
 }
 
 #[test]
-fn reading_is_held_back_while_the_pane_waits_for_its_start() {
-    let state = WorkerState::new();
-    assert!(!state.windows.unread_hold.get());
-    state.windows.unread_hold.set(true);
-    assert!(state.windows.unread_hold.get());
+fn a_queued_switch_does_not_read_the_window_that_was_not_placed() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, _seen) = recording_server();
+    let (mut state, _dir) = key_request_state(&url);
+    let first = ("libera".to_string(), "#a".to_string());
+    let second = ("libera".to_string(), "#b".to_string());
+    let first_cursor = window_state_key(&first.0, &first.1);
+    let second_cursor = window_state_key(&second.0, &second.1);
+    for (key, ids) in [(&first, [10, 11, 12]), (&second, [20, 21, 22])] {
+        state
+            .windows
+            .read_cursors
+            .insert(window_state_key(&key.0, &key.1), ids[0]);
+        state
+            .windows
+            .window_messages
+            .insert(window_counts_key(&key.0, &key.1), 2);
+        state
+            .transcript
+            .messages
+            .insert(key.clone(), unread_rows(&ids));
+        state.transcript.history_start_reached.insert(key.clone());
+    }
+
+    network_test_runtime().block_on(async {
+        handle_select_channel(&mut state, &ui, first.0.clone(), first.1.clone()).await;
+        let first_token = unread_divider::hold_token(&state).expect("first hold");
+        // The next selection is queued before the pane reports anything.
+        write_back_read_cursor(&mut state);
+        handle_select_channel(&mut state, &ui, second.0.clone(), second.1.clone()).await;
+        assert_eq!(state.windows.read_cursors.get(&first_cursor), Some(&10));
+
+        // Late reports of the first window change nothing.
+        unread_divider::window_placed(&mut state, &ui, first_token, true);
+        unread_divider::mark_row_visible(&mut state, &ui, "12");
+        // A held window ignores its own rows and the cursor write.
+        unread_divider::mark_row_visible(&mut state, &ui, "22");
+        write_back_read_cursor(&mut state);
+        assert_eq!(state.windows.read_cursors.get(&second_cursor), Some(&20));
+        assert_eq!(
+            state
+                .windows
+                .window_messages
+                .get(&window_counts_key(&second.0, &second.1)),
+            Some(&2)
+        );
+
+        // The pane stops at the first unread message, then shows one row.
+        let second_token = unread_divider::hold_token(&state).expect("second hold");
+        unread_divider::window_placed(&mut state, &ui, second_token, false);
+        assert_eq!(state.windows.read_cursors.get(&second_cursor), Some(&20));
+        unread_divider::mark_row_visible(&mut state, &ui, "21");
+        assert_eq!(state.windows.read_cursors.get(&second_cursor), Some(&21));
+        assert_eq!(state.windows.read_cursors.get(&first_cursor), Some(&10));
+    });
+}
+
+#[test]
+fn the_pane_reports_its_placement_before_its_visible_rows() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let reports = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let placed = Rc::clone(&reports);
+    ui.on_chat_window_placed(move |token, follow_bottom| {
+        placed
+            .borrow_mut()
+            .push(format!("placed {token} {follow_bottom}"));
+    });
+    let rows = Rc::clone(&reports);
+    ui.on_chat_row_visible(move |id| rows.borrow_mut().push(format!("row {id}")));
+    ui.set_screen("connected".into());
+    ui.set_has_selected_channel(true);
+    ui.set_current_channel_label("net — #room".into());
+    ui.set_unread_start_hold(true);
+    ui.set_unread_start_label("net — #room".into());
+    ui.set_unread_start_row(100);
+    let lines = chat_lines_model(&unread_rows(&(1..=200).collect::<Vec<i64>>()), true);
+    ui.set_chat_lines(Rc::new(slint::VecModel::from(lines)).into());
+    ui.set_window_placement(7);
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1000., 700.));
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot().unwrap();
+    }
+
+    let reports = reports.borrow();
+    assert_eq!(
+        reports.first().map(String::as_str),
+        Some("placed 7 false"),
+        "{reports:?}"
+    );
+    assert!(!ui.get_unread_start_hold());
+    assert_eq!(ui.get_window_placement(), 0);
 }
 
 #[test]

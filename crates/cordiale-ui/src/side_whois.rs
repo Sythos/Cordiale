@@ -6,15 +6,15 @@
 //! the active query changes, with the `rail` source, and keeps them per
 //! account, network and peer nick.
 
-use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cordiale_core::isupport::CaseMapping;
 
+use super::expired_refs::ExpiredRefs;
 use super::*;
 
-/// How long received details stay current. A later selection asks again.
+///How long received details stay current. A later selection asks again.
 pub(crate) const SIDE_WHOIS_FRESH: Duration = Duration::from_secs(300);
 
 /// How long a request without details stops a new one: no reply, a refusal,
@@ -107,7 +107,7 @@ pub(crate) struct SideWhois {
     /// The refs of the `rail` requests that still wait for their reply.
     refs: HashMap<String, Request>,
     /// The latest refs that got no reply in time: a late reply is dropped.
-    expired: VecDeque<String>,
+    expired: ExpiredRefs<SIDE_WHOIS_LIMIT>,
     /// The manual requests in flight, by network and nick. The senders only
     /// read the worker state, so the list has its own lock.
     manual: Mutex<Vec<(String, String, Instant)>>,
@@ -229,7 +229,7 @@ impl SideWhois {
                 .map(|(message_ref, _)| message_ref.clone());
             if let Some(oldest) = oldest {
                 self.refs.remove(&oldest);
-                self.end_ref(oldest);
+                self.end_ref(oldest, now);
             }
         }
         let deadline = now + COMMAND_REPLY_TIMEOUT;
@@ -247,11 +247,8 @@ impl SideWhois {
         self.store(key, entry, now);
     }
 
-    fn end_ref(&mut self, message_ref: String) {
-        if self.expired.len() >= SIDE_WHOIS_LIMIT {
-            self.expired.pop_front();
-        }
-        self.expired.push_back(message_ref);
+    fn end_ref(&mut self, message_ref: String, now: Instant) {
+        self.expired.insert(message_ref, now);
     }
 
     /// Adds an avatar that the server cached after the reply.
@@ -276,7 +273,7 @@ impl SideWhois {
     pub(crate) fn take_reply(&mut self, message_ref: &str, accepted: bool, now: Instant) -> bool {
         let Some(Request { key, .. }) = self.refs.remove(message_ref) else {
             // A late reply changes nothing.
-            return self.expired.iter().any(|ended| ended == message_ref);
+            return self.expired.take(message_ref, now);
         };
         if !accepted && self.waits_for(&key, message_ref) {
             self.store(key, Entry::Unavailable { at: now }, now);
@@ -325,7 +322,7 @@ impl SideWhois {
             .collect();
         for message_ref in ended {
             self.refs.remove(&message_ref);
-            self.end_ref(message_ref);
+            self.end_ref(message_ref, now);
         }
         self.manual().retain(|(_, _, deadline)| now < *deadline);
     }
@@ -336,6 +333,12 @@ impl SideWhois {
             .retain(|_, entry| !matches!(entry, Entry::Pending { .. }));
         self.refs.clear();
         self.manual().clear();
+    }
+
+    /// The session ended: no ref of it stays.
+    pub(crate) fn forget_refs(&mut self) {
+        self.refs.clear();
+        self.expired.clear();
     }
 
     /// The session joined again: the next sync treats the active query as
