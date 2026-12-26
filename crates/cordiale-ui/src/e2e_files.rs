@@ -343,9 +343,9 @@ async fn prepare_and_upload(
             (&prepared.name, prepared.mime, prepared.category),
         );
         // The peer accepts only an upload of this server: check what is about
-        // to be sent with the same rules.
+        // to be sent with the same rules. The download limit does not apply.
         if descriptor
-            .validate(job.client.base_url(), chrono::Utc::now().timestamp())
+            .validate_upload(job.client.base_url(), chrono::Utc::now().timestamp())
             .is_err()
         {
             persistence::log_line("encrypted attachment answer was not an upload of this server");

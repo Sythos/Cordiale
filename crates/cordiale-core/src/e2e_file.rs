@@ -286,16 +286,30 @@ impl FileDescriptor {
         })
     }
 
-    /// Checks a descriptor of a peer before any download. `server_base` is
-    /// the configured server, `now` is the time in Unix seconds. The URL must
-    /// be an upload of that server and nothing else.
+    /// Checks a descriptor before any download. `server_base` is the
+    /// configured server, `now` is the time in Unix seconds. The URL must be
+    /// an upload of that server and nothing else, and the file must not be
+    /// over [`MAX_DOWNLOAD_BYTES`].
     pub fn validate(&self, server_base: &str, now: i64) -> Result<ValidFile, FileError> {
+        let valid = self.check_target(server_base, now)?;
+        if valid.size > MAX_DOWNLOAD_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        Ok(valid)
+    }
+
+    /// Checks the descriptor of an own upload before it goes to the peer. The
+    /// rules are those of [`FileDescriptor::validate`] without the download
+    /// limit: the server already accepted the size.
+    pub fn validate_upload(&self, server_base: &str, now: i64) -> Result<(), FileError> {
+        self.check_target(server_base, now).map(|_| ())
+    }
+
+    /// The checks that a download and an own upload share.
+    fn check_target(&self, server_base: &str, now: i64) -> Result<ValidFile, FileError> {
         let decoded = self.check_shape()?;
         if decoded.expires_at <= now {
             return Err(FileError::Expired);
-        }
-        if self.size > MAX_DOWNLOAD_BYTES {
-            return Err(FileError::TooLarge);
         }
         let url = upload_url(&self.url, server_base).ok_or(FileError::BadUrl)?;
         Ok(ValidFile {
@@ -789,6 +803,30 @@ mod tests {
         assert_eq!(over.validate(SERVER, NOW).err(), Some(FileError::TooLarge));
         // The history and the send path still read such a descriptor.
         assert!(over.check_shape().is_ok());
+    }
+
+    #[test]
+    fn an_own_upload_has_no_download_limit_but_keeps_the_other_checks() {
+        let (good, _) = descriptor_for(b"x");
+        let over = FileDescriptor {
+            size: MAX_DOWNLOAD_BYTES + 1,
+            ..good
+        };
+        assert_eq!(over.validate_upload(SERVER, NOW), Ok(()));
+        let at = parse_utc_seconds(LATER).expect("time");
+        assert_eq!(over.validate_upload(SERVER, at), Err(FileError::Expired));
+        assert_eq!(
+            over.validate_upload("https://other.example", NOW),
+            Err(FileError::BadUrl)
+        );
+        let too_big = FileDescriptor {
+            size: MAX_PLAIN_BYTES + 1,
+            ..over
+        };
+        assert_eq!(
+            too_big.validate_upload(SERVER, NOW),
+            Err(FileError::BadField)
+        );
     }
 
     #[test]
