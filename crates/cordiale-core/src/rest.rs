@@ -473,6 +473,25 @@ pub struct DisplayPrefs {
     pub date_format: Option<DateFormat>,
 }
 
+/// The preference object of a `/me/settings/display-prefs` reply: the
+/// `display_prefs` member, or the reply itself when it has no wrapper. It
+/// keeps every key, known or not. `None` when the reply is neither, so that
+/// no save starts from a map that the server did not send.
+pub fn display_prefs_map(body: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let object = body.as_object()?;
+    match object.get("display_prefs") {
+        Some(prefs) => prefs.as_object(),
+        // An envelope or an error without the wrapper is not a preference map.
+        None if ["persisted", "error", "field_errors"]
+            .iter()
+            .any(|key| object.contains_key(*key)) =>
+        {
+            None
+        }
+        None => Some(object),
+    }
+}
+
 /// `display_prefs.language` (protocol v69). The server accepts any language
 /// code, so it can hold one that Cordiale does not translate. It is not part
 /// of [`DisplayPrefs`]: a save of another preference keeps the stored value.
@@ -488,10 +507,10 @@ pub enum AccountLanguage {
 }
 
 impl AccountLanguage {
-    /// Reads a `{"display_prefs": {...}, "persisted": bool}` body.
+    /// Reads a reply that [`display_prefs_map`] accepts.
     pub fn from_response(body: &Value) -> Self {
-        let prefs = body.get("display_prefs").unwrap_or(body);
-        match prefs.get("language").and_then(Value::as_str) {
+        let language = display_prefs_map(body).and_then(|prefs| prefs.get("language"));
+        match language.and_then(Value::as_str) {
             None => Self::Absent,
             Some("auto") => Self::Auto,
             Some(code) => Language::from_tag(code).map_or(Self::Unsupported, Self::Known),
