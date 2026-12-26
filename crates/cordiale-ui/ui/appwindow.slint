@@ -2731,6 +2731,11 @@ export component AppWindow inherits Window {
     in-out property <string> profile-custom: "";
     in property <bool> profile-has-avatar: false;
     in property <[IgnoreRow]> settings-ignores: [];
+    // Counts the selections; a reply of an older one is dropped.
+    in-out property <int> settings-ignore-generation: 0;
+    // 0 loading, 1 ready, 2 read failed (see `ignores.rs`).
+    in-out property <int> settings-ignore-state: 0;
+    out property <bool> ignore-ready: settings-network != "" && settings-ignore-state == 1;
     in-out property <string> new-ignore-mask: "";
     in-out property <string> new-ignore-pattern: "";
     // Last refused ignore change: `invalid-text-pattern`, `invalid-mask`
@@ -9378,6 +9383,16 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                if settings-network != "" && settings-ignore-state == 0 : Text {
+                    text: @tr("Loading…");
+                    wrap: word-wrap;
+                }
+                if settings-network != "" && settings-ignore-state == 2 : Text {
+                    text: @tr("Couldn't load the ignore list. Select the network again to retry.");
+                    wrap: word-wrap;
+                    color: theme == "dark" ? #e57373 : #c0392b;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
                 for rule in settings-ignores : HorizontalLayout {
                     spacing: 8px;
 
@@ -9392,6 +9407,7 @@ export component AppWindow inherits Window {
                         a11y-label: rule.text-pattern == ""
                             ? @tr("Delete {}", rule.mask)
                             : @tr("Delete {} matching {}", rule.mask, rule.text-pattern);
+                        enabled: ignore-ready;
                         clicked => { ignore-remove-requested(rule.mask, rule.text-pattern); }
                     }
                 }
@@ -9413,7 +9429,7 @@ export component AppWindow inherits Window {
                     CompactButton {
                         text: "➕  " + @tr("Add");
                         a11y-label: @tr("Add");
-                        enabled: settings-network != "" && new-ignore-mask != "";
+                        enabled: ignore-ready && new-ignore-mask != "";
                         clicked => {
                             ignore-add-requested(new-ignore-mask, new-ignore-pattern);
                             new-ignore-mask = "";

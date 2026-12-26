@@ -50,6 +50,7 @@ mod frames;
 mod history;
 mod history_requests;
 mod home;
+mod ignores;
 mod image_uploads;
 mod input_history;
 mod invite_link;
@@ -160,6 +161,7 @@ use e2e_runtime::*;
 use frames::*;
 use history::*;
 use history_requests::*;
+use ignores::*;
 use image_uploads::*;
 use mentions::*;
 use perform::*;
@@ -624,6 +626,8 @@ enum WorkerCommand {
         leaving: Option<(String, IdentityDraft)>,
         /// The same selection, for the On-Connect Commands form.
         perform: PerformSelection,
+        /// The same selection, for the Ignore List.
+        ignore_generation: i32,
     },
     /// The edits of the form, with the network that the form shows.
     IdentitySave(IdentityEdits),
@@ -632,13 +636,15 @@ enum WorkerCommand {
     /// An image picked as the own avatar of the source network.
     AvatarUpload(ProfileSource, std::path::PathBuf),
     AvatarRemove(ProfileSource),
-    /// An ignore rule of the Settings network: mask and optional text
-    /// pattern, whose pair is the rule's identity (protocol v31).
+    /// An ignore rule of the shown list: mask and optional text pattern,
+    /// whose pair is the rule's identity (protocol v31).
     IgnoreAdd {
+        target: IgnoreTarget,
         mask: String,
         text_pattern: Option<String>,
     },
     IgnoreRemove {
+        target: IgnoreTarget,
         mask: String,
         text_pattern: Option<String>,
     },
@@ -1661,6 +1667,8 @@ struct SettingsState {
     /// The load generation of the last network selection, for the
     /// On-Connect Commands form.
     perform_generation: i32,
+    /// The same, for the Ignore List.
+    ignore_generation: i32,
     /// The On-Connect Commands text that the server did not confirm.
     perform_drafts: PerformDrafts,
     /// The ignore rules of each network the user opened a window on, as
@@ -2250,6 +2258,7 @@ impl WorkerState {
                 away_nick_suffix: None,
                 settings_network: None,
                 perform_generation: 0,
+                ignore_generation: 0,
                 perform_drafts: PerformDrafts::default(),
                 window_ignores: HashMap::new(),
                 profile_baselines: HashMap::new(),
@@ -3290,8 +3299,10 @@ async fn run_worker(
                         network,
                         leaving,
                         perform,
+                        ignore_generation,
                     }) => {
                         note_perform_selection(&mut state, perform);
+                        state.prefs.ignore_generation = ignore_generation;
                         if let Some((from, draft)) = leaving {
                             let session = current_identity_session(&state);
                             let current_nick = state.networks.own_nicks.get(&from).cloned();
@@ -3359,11 +3370,11 @@ async fn run_worker(
                     Some(WorkerCommand::DccAutoAcceptReload) => {
                         load_dcc_auto_accept(&mut state, &ui).await;
                     }
-                    Some(WorkerCommand::IgnoreAdd { mask, text_pattern }) => {
-                        run_ignore_add(&mut state, &ui, mask, text_pattern).await;
+                    Some(WorkerCommand::IgnoreAdd { target, mask, text_pattern }) => {
+                        run_ignore_add(&mut state, &ui, target, mask, text_pattern).await;
                     }
-                    Some(WorkerCommand::IgnoreRemove { mask, text_pattern }) => {
-                        run_ignore_remove(&mut state, &ui, mask, text_pattern).await;
+                    Some(WorkerCommand::IgnoreRemove { target, mask, text_pattern }) => {
+                        run_ignore_remove(&mut state, &ui, target, mask, text_pattern).await;
                     }
                     Some(WorkerCommand::PerformSave(request)) => {
                         run_perform_save(&mut state, &ui, request).await;
@@ -3455,7 +3466,10 @@ async fn run_worker(
                         state.prefs.foreground = foreground;
                         push_home(&state, &ui);
                         reply_presence::push_reply_presence(&state, &ui);
-                        let _ = ui.upgrade_in_event_loop(|ui| reset_notify_session(&ui));
+                        let _ = ui.upgrade_in_event_loop(|ui| {
+                            reset_notify_session(&ui);
+                            reset_ignore_view(&ui);
+                        });
                         // Like Cicchetto, signing out stops the radio.
                         radio.stop();
                         radio_state.stop();
@@ -4149,6 +4163,8 @@ async fn finish_connect(
             // Each preference reply of an earlier session is stale from here.
             let prefs_session = begin_prefs_session();
             state.prefs.prefs_session = prefs_session;
+            // The page restarts its count of selections below.
+            state.prefs.ignore_generation = 0;
             // No theme of an earlier account stays until this list loads.
             cancel_theme_backgrounds();
             state.prefs.theme_choices = Vec::new();
@@ -4159,6 +4175,7 @@ async fn finish_connect(
                 reset_identity_view(&ui, &identity_session);
                 reset_dcc_auto_accept_view(&ui, &identity_session);
                 reset_notify_session(&ui);
+                reset_ignore_view(&ui);
                 reset_security_page(&ui);
                 reset_links_view(&ui);
                 reset_theme_view(&ui);
@@ -8549,7 +8566,6 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         return;
     };
     let token = &token;
-    let settings_network = state.prefs.settings_network.clone();
 
     // Loading state: drop the old rows so no address of an earlier
     // server or account stays on the page while the list is read.
@@ -8562,21 +8578,7 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         });
     }
 
-    let ignores: Vec<IgnoreEntry> = match &settings_network {
-        Some(network) => match client.fetch_ignores(token, network).await {
-            Ok(entries) => {
-                // The nick menus read the same list.
-                state
-                    .prefs
-                    .window_ignores
-                    .insert(network.clone(), entries.clone());
-                push_window_ignores(state, ui);
-                entries
-            }
-            Err(_) => Vec::new(),
-        },
-        None => Vec::new(),
-    };
+    let ignore_load = load_ignores(state, ui).await;
     let perform_load = load_perform(state).await;
     // A failed read leaves the visible alias list untouched.
     let alias_load = state.prefs.aliases.begin_load();
@@ -8595,8 +8597,9 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
     let ui_for_dcc = ui.clone();
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.set_settings_ignores(ignore_rows_model(ignores));
-        ui.set_settings_ignore_error("".into());
+        if let Some(load) = ignore_load {
+            apply_ignore_load(&ui, load);
+        }
         if let Some(load) = perform_load {
             apply_perform_load(&ui, load);
         }
@@ -8610,43 +8613,19 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
     load_dcc_auto_accept(state, &ui_for_dcc).await;
 }
 
-/// The ignore list as Slint rows, keeping every pair (two rules may share
-/// a mask).
-fn ignore_rows_model(entries: Vec<IgnoreEntry>) -> slint::ModelRc<IgnoreRow> {
-    let rows: Vec<IgnoreRow> = entries
-        .into_iter()
-        .map(|entry| IgnoreRow {
-            mask: entry.mask.into(),
-            text_pattern: entry.text_pattern.unwrap_or_default().into(),
-        })
-        .collect();
-    Rc::new(slint::VecModel::from(rows)).into()
-}
-
-/// Shows `entries` as the Settings ignore list, with `error` under it.
-fn push_ignore_entries(
-    ui: &slint::Weak<AppWindow>,
-    entries: Vec<IgnoreEntry>,
-    error: &'static str,
-) {
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.set_settings_ignores(ignore_rows_model(entries));
-        ui.set_settings_ignore_error(error.into());
-    });
-}
-
 /// A Settings add/remove: the response carries the resulting list, which
 /// is rendered as is; a refusal keeps the list and says why.
 fn push_ignore_mutation(
     ui: &slint::Weak<AppWindow>,
+    target: IgnoreTarget,
     result: Result<cordiale_core::profile::IgnoreMutationResponse, GrappaClientError>,
 ) {
     match result {
-        Ok(response) => push_ignore_entries(ui, response.entries(), ""),
+        Ok(response) => push_ignore_entries(ui, target, response.entries()),
         Err(err) => {
             persistence::log_line(&format!("ignore change failed: {err:?}"));
             let error = ignore_error_key(&err);
-            let _ = ui.upgrade_in_event_loop(move |ui| ui.set_settings_ignore_error(error.into()));
+            let _ = ui.upgrade_in_event_loop(move |ui| apply_ignore_refusal(&ui, &target, error));
         }
     }
 }
