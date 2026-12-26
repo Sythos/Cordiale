@@ -1509,6 +1509,26 @@ msgid "Accept DCC files from open private conversations automatically"
 msgstr "Accepter automatiquement les fichiers DCC des conversations privées ouvertes"
 
 msgctxt "AppWindow"
+msgid "DCC auto-accept: waiting for the server…"
+msgstr "Acceptation automatique DCC : en attente du serveur…"
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. Last confirmed value: on."
+msgstr "Impossible de lire le réglage d'acceptation automatique DCC. Dernière valeur confirmée : activée."
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. Last confirmed value: off."
+msgstr "Impossible de lire le réglage d'acceptation automatique DCC. Dernière valeur confirmée : désactivée."
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. The value is unknown."
+msgstr "Impossible de lire le réglage d'acceptation automatique DCC. La valeur est inconnue."
+
+msgctxt "AppWindow"
+msgid "Cannot save the DCC auto-accept setting. The box shows the last confirmed value."
+msgstr "Impossible d'enregistrer le réglage d'acceptation automatique DCC. La case affiche la dernière valeur confirmée."
+
+msgctxt "AppWindow"
 msgid "You were kicked from this channel."
 msgstr "Vous avez été expulsé de ce salon."
 
@@ -2595,6 +2615,10 @@ msgstr "Ouvrir les messages du réseau {}"
 msgctxt "AppWindow"
 msgid "Select a network before entering a command."
 msgstr "Sélectionnez un réseau avant de saisir une commande."
+
+msgctxt "AppWindow"
+msgid "The window changed, so the message was not sent. The text stays in the draft of its window."
+msgstr "La fenêtre a changé, le message n'a donc pas été envoyé. Le texte reste dans le brouillon de sa fenêtre."
 
 msgctxt "AppWindow"
 msgid "The server window accepts only slash commands."

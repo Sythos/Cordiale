@@ -39,6 +39,7 @@ mod channels;
 mod command_replies;
 mod command_usage;
 mod dates;
+mod dcc_auto_accept;
 mod dcc_result;
 mod debug_info;
 mod e2e_files;
@@ -76,6 +77,7 @@ mod reply;
 mod reply_presence;
 mod reviewed_file;
 mod safe_save;
+mod send_context;
 mod side_whois;
 mod slash;
 mod startup;
@@ -149,6 +151,7 @@ use admin_loads::*;
 use attach_target::*;
 use channels::*;
 use command_replies::*;
+use dcc_auto_accept::*;
 use e2e_runtime::*;
 use frames::*;
 use history::*;
@@ -156,6 +159,7 @@ use history_requests::*;
 use mentions::*;
 use queries::*;
 use reconnect_join::{JoinOrigin, PendingReconnectJoin, ReconnectJoinOutcome};
+use send_context::*;
 use side_whois::*;
 use slash::*;
 use ui_callbacks::*;
@@ -365,8 +369,12 @@ enum WorkerCommand {
     UmodeClose,
     DismissPeerAway,
     ToggleNetwork(String),
+    /// A line for the window in `context`. `composer` is set for the text
+    /// of the compose box.
     SendMessage {
         body: String,
+        context: SendContext,
+        composer: bool,
         /// The alias snapshot that the compose box used for this line.
         /// `None` when it had none.
         aliases: Option<Aliases>,
@@ -401,7 +409,6 @@ enum WorkerCommand {
         ttl: bool,
         confirm: bool,
     },
-    ComposeTextChanged(String),
     /// Reply on a chat row: the author's nick and the raw message body.
     ReplyToMessage {
         nick: String,
@@ -599,7 +606,13 @@ enum WorkerCommand {
         /// doesn't offer the setting (older than protocol v32).
         away_nick_suffix: Option<String>,
     },
-    DccAutoAcceptToggle(bool),
+    DccAutoAcceptToggle {
+        /// The account session and network that the checkbox showed.
+        session: String,
+        network: String,
+        enabled: bool,
+    },
+    DccAutoAcceptReload,
     NotifyAdd {
         target: NotifyTarget,
         nick: String,
@@ -1611,6 +1624,8 @@ struct SettingsState {
     /// The profile fields as Grappa last reported them, for each session
     /// and network; a save sends only what differs from these.
     profile_baselines: HashMap<ProfileSource, ProfileFields>,
+    /// The DCC auto-accept values that the server confirmed.
+    dcc_auto_accept: DccAutoAccept,
     /// Upload limits from the latest `server_settings_changed`, shown read
     /// only in Settings (Cordiale doesn't upload files yet).
     upload_limits: Option<UploadLimits>,
@@ -1872,6 +1887,8 @@ struct WindowState {
     current_query: bool,
     current_query_ready: bool,
     current_channel: Option<(String, String)>,
+    /// A window request of the user that the UI still waits for.
+    switch_unacknowledged: bool,
     /// Whether the connected chat pane is currently shown, and whether its
     /// ListView follows the newest row. Read state advances only in this case.
     chat_visible: bool,
@@ -2180,6 +2197,7 @@ impl WorkerState {
                 notification_prefs: None,
                 prefs_session: 0,
                 web_bundle: None,
+                dcc_auto_accept: DccAutoAccept::default(),
                 watch_patterns: Vec::new(),
                 watchlist: WatchlistRequests::default(),
                 theme: settings.theme,
@@ -2228,6 +2246,7 @@ impl WorkerState {
                 current_query: false,
                 current_query_ready: false,
                 current_channel: None,
+                switch_unacknowledged: false,
                 chat_visible: false,
                 chat_follow_bottom: true,
                 e2e_send_confirmed: std::collections::HashSet::new(),
@@ -2518,8 +2537,10 @@ async fn run_worker(
                         });
                     }
                     Some(WorkerCommand::SelectChannel { network, channel }) => {
+                        state.windows.switch_unacknowledged = true;
                         write_back_read_cursor(&mut state);
                         handle_select_channel(&mut state, &ui, network, channel).await;
+                        acknowledge_window_switch(&mut state, &ui);
                     }
                     Some(WorkerCommand::ChatReadStateChanged {
                         visible,
@@ -2544,14 +2565,18 @@ async fn run_worker(
                         unread_divider::mark_row_visible(&mut state, &ui, &id);
                     }
                     Some(WorkerCommand::SelectNetwork(network)) => {
+                        state.windows.switch_unacknowledged = true;
                         run_select_network(&mut state, &ui, network).await;
+                        acknowledge_window_switch(&mut state, &ui);
                     }
                     Some(WorkerCommand::PartChannel { network, channel }) => {
                         handle_part_channel(&mut state, &ui, network, channel, None).await;
                     }
                     Some(WorkerCommand::SelectQuery { network, nick }) => {
+                        state.windows.switch_unacknowledged = true;
                         write_back_read_cursor(&mut state);
                         handle_select_query(&mut state, &ui, network, nick).await;
+                        acknowledge_window_switch(&mut state, &ui);
                     }
                     Some(WorkerCommand::CloseQuery { network, nick }) => {
                         if !close_locked_query(&mut state, &ui, &network, &nick) {
@@ -2742,27 +2767,26 @@ async fn run_worker(
                     }) => {
                         run_reload_upload_prefs(&state, &ui, session, ttl, confirm);
                     }
-                    Some(WorkerCommand::SendMessage { body, aliases, changes_aliases }) => {
-                        handle_send_message(&mut state, &ui, body, aliases).await;
+                    Some(WorkerCommand::SendMessage {
+                        body,
+                        context,
+                        composer,
+                        aliases,
+                        changes_aliases,
+                    }) => {
+                        handle_send_request(&mut state, &ui, body, context, composer, aliases)
+                            .await;
+                        // Also after a refused send: the compose box already
+                        // counted the change.
                         if changes_aliases {
                             finish_alias_change(&mut state).await;
                         }
-                        if let Some(key) = state.windows.current_channel.clone() {
-                            state.transcript.drafts.remove(&key);
-                            state.transcript.reply_contexts.remove(&key);
-                        }
-                        reply_presence::push_reply_presence(&state, &ui);
                     }
                     Some(WorkerCommand::ServiceConsoleSend(command)) => {
                         send_service_console_command(&mut state, &ui, command, true).await;
                     }
                     Some(WorkerCommand::ServiceConsoleClose) => {
                         state.service_console = None;
-                    }
-                    Some(WorkerCommand::ComposeTextChanged(text)) => {
-                        if let Some(key) = state.windows.current_channel.clone() {
-                            reply_presence::store_draft(&mut state, &ui, key, text);
-                        }
                     }
                     // A draft the worker was told about for the window it
                     // belongs to, not for whichever one is open by now.
@@ -3205,8 +3229,12 @@ async fn run_worker(
                         )
                         .await;
                     }
-                    Some(WorkerCommand::DccAutoAcceptToggle(enabled)) => {
-                        run_dcc_auto_accept_toggle(&mut state, enabled).await;
+                    Some(WorkerCommand::DccAutoAcceptToggle { session, network, enabled }) => {
+                        run_dcc_auto_accept_toggle(&mut state, &ui, session, network, enabled)
+                            .await;
+                    }
+                    Some(WorkerCommand::DccAutoAcceptReload) => {
+                        load_dcc_auto_accept(&mut state, &ui).await;
                     }
                     Some(WorkerCommand::IgnoreAdd { mask, text_pattern }) => {
                         run_ignore_add(&mut state, &ui, mask, text_pattern).await;
@@ -4014,6 +4042,7 @@ async fn finish_connect(
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                reset_dcc_auto_accept_view(&ui, &identity_session);
                 reset_notify_session(&ui);
                 reset_security_page(&ui);
                 ui.set_security_session(security_session);
@@ -8389,18 +8418,11 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
             .publish(alias_load, Arc::new(aliases.clone()));
     }
     let vhost = client.fetch_vhost_settings(token).await;
-    let dcc_auto_accept = match &state.prefs.settings_network {
-        Some(network) => client
-            .fetch_dcc_auto_accept(token, network)
-            .await
-            .unwrap_or(false),
-        None => false,
-    };
-
     let alias_rows = aliases.map(alias_rows);
 
     let (vhost_rows, vhost_state, vhost_error) = vhost_panel(vhost);
 
+    let ui_for_dcc = ui.clone();
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_settings_ignores(ignore_rows_model(ignores));
@@ -8412,8 +8434,8 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         ui.set_settings_vhost_options(Rc::new(slint::VecModel::from(vhost_rows)).into());
         ui.set_settings_vhost_state(vhost_state);
         ui.set_settings_vhost_error(vhost_error.into());
-        ui.set_pref_dcc_auto_accept(dcc_auto_accept);
     });
+    load_dcc_auto_accept(state, &ui_for_dcc).await;
 }
 
 /// The ignore list as Slint rows, keeping every pair (two rules may share

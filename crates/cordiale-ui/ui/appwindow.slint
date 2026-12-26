@@ -2097,6 +2097,9 @@ export component AppWindow inherits Window {
     // handles the click.
     in property <string> window-source-network: "";
     in property <string> window-source-target: "";
+    // Window requests that the worker has not shown yet. Send is off while
+    // the pane can be older than the worker's window.
+    in-out property <int> window-switches-pending: 0;
     in property <bool> current-server-window: false;
     // RPL_TOPIC-equivalent for the selected channel, shown above the chat
     // list; empty when the server hasn't sent one (falls back to the
@@ -2287,8 +2290,17 @@ export component AppWindow inherits Window {
     in-out property <bool> pref-show-peer-profiles: false;
     callback personal-prefs-save-requested();
     // Per-network DCC auto-accept for peers with an open private window.
+    // It has a meaning only in the two confirmed states.
     in-out property <bool> pref-dcc-auto-accept: false;
+    // 0 loading, 1 confirmed off, 2 confirmed on, 3 read failed.
+    in-out property <int> dcc-auto-accept-state: 0;
+    // The last value that the server confirmed: -1 none, 0 off, 1 on.
+    in-out property <int> dcc-auto-accept-last: -1;
+    in-out property <bool> dcc-auto-accept-save-failed: false;
+    // The account session of the value. Empty means no session.
+    in-out property <string> dcc-auto-accept-session: "";
     callback dcc-auto-accept-toggled(bool);
+    callback dcc-auto-accept-reload();
     // Upload limits from `server_settings_changed`, hidden until announced.
     in property <bool> server-upload-limits-known: false;
     in property <UploadLimitsRow> server-upload-limits;
@@ -4121,6 +4133,8 @@ export component AppWindow inherits Window {
             return @tr("{} only works in a channel window.", status-command-hint);
         } else if status-kind == "no-active-network" {
             return @tr("Select a network before entering a command.");
+        } else if status-kind == "send-window-changed" {
+            return @tr("The window changed, so the message was not sent. The text stays in the draft of its window.");
         } else if status-kind == "server-window-commands-only" {
             return @tr("The server window accepts only slash commands.");
         } else if status-kind == "server-history-failed" {
@@ -7266,7 +7280,8 @@ export component AppWindow inherits Window {
                         accessible-label: @tr("Send");
                         width: parent.width;
                         height: parent.height;
-                        enabled: current-query ? current-query-ready : has-selected-channel;
+                        enabled: window-switches-pending == 0
+                            && (current-query ? current-query-ready : has-selected-channel);
                         clicked => { send-chat-message(compose-text); }
                     }
 
@@ -7893,11 +7908,38 @@ export component AppWindow inherits Window {
                         enabled: settings-network != "" && identity-network == settings-network;
                         edited => { identity-realname-edited = true; }
                     }
-                    CheckBox {
+                    if dcc-auto-accept-state == 1 || dcc-auto-accept-state == 2 : CheckBox {
                         text: @tr("Accept DCC files from open private conversations automatically");
                         checked <=> pref-dcc-auto-accept;
                         enabled: settings-network != "";
                         toggled => { dcc-auto-accept-toggled(self.checked); }
+                    }
+                    if settings-network != "" && dcc-auto-accept-state == 0 : Text {
+                        text: @tr("DCC auto-accept: waiting for the server…");
+                        wrap: word-wrap;
+                    }
+                    if settings-network != "" && dcc-auto-accept-state == 3 : Text {
+                        text: dcc-auto-accept-last == 1
+                            ? @tr("Cannot read the DCC auto-accept setting. Last confirmed value: on.")
+                            : (dcc-auto-accept-last == 0
+                                ? @tr("Cannot read the DCC auto-accept setting. Last confirmed value: off.")
+                                : @tr("Cannot read the DCC auto-accept setting. The value is unknown."));
+                        wrap: word-wrap;
+                    }
+                    if settings-network != "" && dcc-auto-accept-save-failed : Text {
+                        text: @tr("Cannot save the DCC auto-accept setting. The box shows the last confirmed value.");
+                        wrap: word-wrap;
+                    }
+                    if settings-network != "" && (dcc-auto-accept-state == 3 || dcc-auto-accept-save-failed) : CompactButton {
+                        text: @tr("Retry");
+                        a11y-label: @tr("Retry");
+                        clicked => {
+                            if (dcc-auto-accept-save-failed) {
+                                dcc-auto-accept-toggled(!pref-dcc-auto-accept);
+                            } else {
+                                dcc-auto-accept-reload();
+                            }
+                        }
                     }
                     CompactButton {
                         text: "💾  " + @tr("Save");
