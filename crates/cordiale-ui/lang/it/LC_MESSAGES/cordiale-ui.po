@@ -4990,3 +4990,15 @@ msgstr "Impossibile salvare i comandi alla connessione. Il tuo testo resta qui. 
 msgctxt "AppWindow"
 msgid "Cannot save the on-connect commands of {}."
 msgstr "Impossibile salvare i comandi alla connessione di {}."
+
+msgctxt "AppWindow"
+msgid "The file is encrypted end to end."
+msgstr "Il file è cifrato end-to-end."
+
+msgctxt "AppWindow"
+msgid "The file is not encrypted end to end."
+msgstr "Il file non è cifrato end-to-end."
+
+msgctxt "AppWindow"
+msgid "The destination changed, so {} was not sent. Attach it again."
+msgstr "La destinazione è cambiata, quindi {} non è stato inviato. Allegalo di nuovo."

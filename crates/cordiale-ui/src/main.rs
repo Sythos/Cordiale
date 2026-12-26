@@ -27,6 +27,7 @@ slint::include_modules!();
 mod account_language;
 mod admin_handlers;
 mod admin_uploads;
+mod attach_target;
 mod audio_output;
 mod avif_image;
 mod ceremony;
@@ -141,6 +142,7 @@ use cordiale_core::wire_event::ClientEventKind;
 
 use account_language::*;
 use admin_handlers::*;
+use attach_target::*;
 use channels::*;
 use command_replies::*;
 use e2e_runtime::*;
@@ -368,7 +370,11 @@ enum WorkerCommand {
     /// Stops mirroring notices into the Services console.
     ServiceConsoleClose,
     /// A picked file and what was chosen for it.
-    AttachFile(reviewed_file::ReviewedFile, UploadOptions),
+    AttachFile(
+        reviewed_file::ReviewedFile,
+        UploadOptions,
+        Box<AttachTarget>,
+    ),
     /// A file of a locked window that is sealed and uploaded: its descriptor
     /// goes to the peer through the engine.
     E2eFileReady {
@@ -1756,6 +1762,10 @@ struct SessionState {
     session: Option<SessionHandle>,
     /// The session lost its socket and has not joined again yet.
     socket_down: bool,
+    /// Counts the losses of the socket, for the destination of an attachment.
+    link_epoch: u64,
+    /// The destination of an attachment that the UI thread knows.
+    published_attach_target: Option<AttachTarget>,
     /// The user-topic commands that wait for a reply.
     command_requests: CommandRequests,
     joined_topics: std::collections::HashSet<String>,
@@ -2071,6 +2081,8 @@ impl WorkerState {
                 login_identifier: None,
                 session: None,
                 socket_down: false,
+                link_epoch: 0,
+                published_attach_target: None,
                 command_requests: CommandRequests::default(),
                 joined_topics: std::collections::HashSet::new(),
                 server_protocol_version: None,
@@ -2258,6 +2270,7 @@ async fn run_worker(
         };
         // Any event can change the active query or its WHOIS details.
         sync_side_whois(&mut state, &ui);
+        publish_attach_target(&mut state, &ui);
         // Last, so a command outcome is the newest status of the event.
         report_command_notices(&mut state, &ui);
         let command_due = state.conn.command_requests.next_deadline();
@@ -2649,12 +2662,12 @@ async fn run_worker(
                         *expanded = !*expanded;
                         refresh_network_groups(&state, &ui);
                     }
-                    Some(WorkerCommand::AttachFile(file, options)) => {
+                    Some(WorkerCommand::AttachFile(file, options, target)) => {
                         handle_attach_file(
                             &mut state,
                             &ui,
                             file,
-                            options,
+                            (options, *target),
                             (&worker_self, Arc::clone(&shrink_notices)),
                         )
                         .await;
@@ -5379,7 +5392,7 @@ async fn handle_attach_file(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     file: reviewed_file::ReviewedFile,
-    options: UploadOptions,
+    (options, captured): (UploadOptions, AttachTarget),
     (worker_self, shrink_notices): (
         &mpsc::UnboundedSender<WorkerCommand>,
         Arc<Mutex<ShrinkNoticeTracker>>,
@@ -5397,14 +5410,20 @@ async fn handle_attach_file(
             ui.set_status_kind(kind.into());
         });
     };
+    // The file goes only where the user attached it, and in the same way.
+    if attach_target(state).as_ref() != Some(&captured) {
+        temp_files::discard_generated(file.path());
+        set_status("attach-destination-changed", filename);
+        return;
+    }
     // A locked window never uses the plain upload: its files are sealed on
     // this device and go up as ciphertext only. Nothing here falls back to
     // the plain path.
-    if let Some(locked) = open_locked_window(state) {
+    if captured.encrypted {
         e2e_files::handle_attach_locked(
             state,
             ui,
-            locked,
+            (captured.network, captured.target),
             file,
             options,
             worker_self,
@@ -5415,17 +5434,13 @@ async fn handle_attach_file(
     // A generated file is removed when the last reader drops this owner,
     // also on a failure below. A file the user picked is never removed.
     let owned = temp_files::Owned::new(file.path().to_path_buf());
-    // The window open when the upload starts is where the link goes, even
-    // if another one is opened while the file is on its way.
-    let Some((network, channel)) = state.windows.current_channel.clone() else {
-        set_status("attach-no-window", filename);
-        return;
-    };
-    let channel = if state.windows.current_query {
-        query_send_target(state, &network, &channel)
-    } else {
-        channel
-    };
+    // The captured destination is where the link goes, even if another
+    // window is opened while the file is on its way.
+    let AttachTarget {
+        network,
+        target: channel,
+        ..
+    } = captured;
     if channel == SERVER_WINDOW_NAME {
         let _ = ui.upgrade_in_event_loop(|ui| {
             ui.set_status_kind("server-window-commands-only".into());
@@ -6354,11 +6369,32 @@ fn confirm_and_attach(
     ui: &AppWindow,
     tx: &mpsc::UnboundedSender<WorkerCommand>,
     path: std::path::PathBuf,
+    target: Option<AttachTarget>,
 ) {
     if refuse_text_only_upload(ui) {
         temp_files::discard_generated(&path);
         return;
     }
+    // `target` is from before the file dialog: the window can change there.
+    let target = match target {
+        None => Err("attach-no-window"),
+        Some(target) if target.target == SERVER_WINDOW_NAME => Err("server-window-commands-only"),
+        Some(target) if Some(&target) != current_attach_target().as_ref() => {
+            Err("attach-destination-changed")
+        }
+        Some(target) => Ok(target),
+    };
+    let target = match target {
+        Ok(target) => target,
+        Err(kind) => {
+            if let Some(name) = path.file_name() {
+                ui.set_status_attach_name(name.to_string_lossy().as_ref().into());
+            }
+            ui.set_status_kind(kind.into());
+            temp_files::discard_generated(&path);
+            return;
+        }
+    };
     if upload_prefs::needs_confirmation(ui) {
         let name = path
             .file_name()
@@ -6400,8 +6436,9 @@ fn confirm_and_attach(
         ui.set_upload_confirm_size("…".into());
         ui.set_upload_confirm_ttl_index(upload_prefs::saved_ttl_index(ui));
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
-        // The locked flag keeps its value after the user leaves a query.
-        ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
+        ui.set_upload_confirm_e2e(target.encrypted);
+        ui.set_upload_confirm_destination(target.label().into());
+        set_confirm_target(target);
         ui.set_upload_confirm_open(true);
         // Look at the file on a background thread, before any copy of it. This
         // creates no private file, so the exit does not wait for it.
@@ -6428,7 +6465,7 @@ fn confirm_and_attach(
         ui.get_pref_shrink_videos(),
     );
     let file = reviewed_file::ReviewedFile::unreviewed(path);
-    let _ = tx.send(WorkerCommand::AttachFile(file, options));
+    let _ = tx.send(WorkerCommand::AttachFile(file, options, Box::new(target)));
 }
 
 /// Takes the size of the file for the open confirmation (read on a background
@@ -6590,6 +6627,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
     ui.set_upload_confirm_ready(false);
     ui.set_upload_confirm_preview(slint::Image::default());
     let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    let target = take_confirm_target();
     if let Some(file) = &file {
         if send && !file.is_unchanged() {
             // The file is not the one in the preview: nothing goes up, and
@@ -6610,7 +6648,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
             temp_files::discard_generated(file.path());
         }
     }
-    if let Some(command) = upload_command(file, options, send) {
+    if let Some(command) = upload_command(file, target, options, send) {
         let _ = tx.send(command);
     }
 }
@@ -6633,11 +6671,14 @@ fn upload_options(ttl_index: i32, shrink: bool) -> UploadOptions {
 /// starts an upload. Cancel, or no pending file, starts nothing.
 fn upload_command(
     file: Option<reviewed_file::ReviewedFile>,
+    target: Option<AttachTarget>,
     options: UploadOptions,
     send: bool,
 ) -> Option<WorkerCommand> {
-    match file {
-        Some(file) if send => Some(WorkerCommand::AttachFile(file, options)),
+    match (file, target) {
+        (Some(file), Some(target)) if send => {
+            Some(WorkerCommand::AttachFile(file, options, Box::new(target)))
+        }
         _ => None,
     }
 }
@@ -10271,7 +10312,12 @@ fn capture_service_console_notice(
     let Some(output) = record_service_console_line(console, id, body) else {
         return;
     };
-    let _ = ui.upgrade_in_event_loop(move |ui| ui.set_service_console_output(output.into()));
+    let session = current_identity_session(state);
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        apply_service_console_reply(&ui, &session, |ui| {
+            ui.set_service_console_output(output.into())
+        });
+    });
 }
 
 /// Adds one reply once and keeps the visible transcript bounded.
@@ -14738,6 +14784,8 @@ fn end_revoked_session(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, flo
         }
     }
     state.conn.token = None;
+    // A late notice of this session must not reach the console.
+    state.service_console = None;
     stop_read_cursor_sync(state);
     let status = if flood {
         "session-severed-flood"
