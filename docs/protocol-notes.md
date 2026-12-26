@@ -1176,11 +1176,14 @@ sorgente del server (`GrappaWeb.GrappaChannel`): tutte e tre le azioni
 rispondono `ok` con `{patterns: [string]}` (la lista risultante) oppure
 `error` con `{error: ...}` (`save_failed`, `not_found` per il `del` di un
 pattern assente). Cordiale traccia ogni push con
-`SessionHandle::send_tracked_command` e cambia la lista locale solo con una
-risposta `ok`. Una richiesta senza risposta scade dopo 15 secondi o alla
-caduta della connessione, con un errore a schermo; la risposta tardiva è
-ignorata. A ogni riconnessione la lista viene richiesta di nuovo. Non
-ancora provato contro un server reale.
+`SessionHandle::send_request_until` e cambia la lista locale solo con una
+risposta `ok`. La richiesta parte solo sulla connessione che l'ha accettata
+e prima della scadenza di 15 secondi: senza connessione fallisce subito e non
+viene inviata dopo la riconnessione. Una richiesta senza risposta scade dopo
+15 secondi o alla caduta della connessione, con un errore a schermo; la
+risposta tardiva è ignorata. Un comando già scritto sul socket può comunque
+essere applicato dal server: a ogni riconnessione la lista viene richiesta di
+nuovo. Non ancora provato contro un server reale.
 
 **Profilo esteso e avatar** (Settings → Generale → Profilo di rete) — `PATCH /networks/:slug/profile` con `{age?, gender?, location?, languages?, custom?}` (stringhe; campo omesso = invariato, `""` = cancella). `gender` ammette solo `male`, `female`, `nonbinary` o vuoto; gli altri quattro campi al massimo 100 byte (non caratteri) e senza CR/LF/NUL, altrimenti `422`. Non riavvia la connessione. `PUT /networks/:slug/avatar` è multipart con campo `file`: stessa allowlist MIME e stesso tetto per file delle immagini di `POST /api/uploads` (`415` tipo non immagine, `413` oltre il tetto, `507` spazio esaurito), `400` se il file manca; `DELETE /networks/:slug/avatar` risponde `200` anche senza avatar. Le tre chiamate rispondono con la credenziale aggiornata (`avatar_url`, `null` se assente). Cordiale invia solo i campi cambiati rispetto all'ultimo valore letto da `GET /networks`. Verificato sul codice del server, non ancora provato contro un server reale.
 

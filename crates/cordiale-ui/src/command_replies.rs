@@ -254,7 +254,7 @@ impl CommandRequests {
 fn failure_outcome(failure: CommandFailure) -> CommandOutcome {
     match failure {
         CommandFailure::NotConnected | CommandFailure::NotJoined => CommandOutcome::NotConnected,
-        CommandFailure::SendFailed => CommandOutcome::SendFailed,
+        CommandFailure::SendFailed | CommandFailure::Expired => CommandOutcome::SendFailed,
     }
 }
 

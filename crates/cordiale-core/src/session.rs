@@ -229,6 +229,8 @@ pub enum SessionCommand {
         message_ref: String,
         /// The number of the connection that was up when it was made.
         connection: u64,
+        /// The command does not go out at or after this time.
+        deadline: Option<Instant>,
     },
     /// The window went to (or left) the foreground. Reported to Grappa on the
     /// user topic, and repeated while it stays in the foreground.
@@ -252,6 +254,8 @@ pub enum CommandFailure {
     NotJoined,
     /// The socket did not take the frame.
     SendFailed,
+    /// The deadline of the command passed before the session could write it.
+    Expired,
 }
 
 /// A topic the caller wants joined. It stays until a leave, a close of the
@@ -398,6 +402,28 @@ impl SessionHandle {
         event: impl Into<String>,
         payload: serde_json::Value,
     ) -> Result<String, CommandFailure> {
+        self.push_request(topic.into(), event.into(), payload, None)
+    }
+
+    /// Like `send_request`, for a command that is also useless after
+    /// `deadline`: the session does not write it then.
+    pub fn send_request_until(
+        &self,
+        topic: impl Into<String>,
+        event: impl Into<String>,
+        payload: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<String, CommandFailure> {
+        self.push_request(topic.into(), event.into(), payload, Some(deadline))
+    }
+
+    fn push_request(
+        &self,
+        topic: String,
+        event: String,
+        payload: serde_json::Value,
+        deadline: Option<Instant>,
+    ) -> Result<String, CommandFailure> {
         let connection = self.live_connection.load(Ordering::SeqCst);
         if connection == 0 {
             return Err(CommandFailure::NotConnected);
@@ -405,11 +431,12 @@ impl SessionHandle {
         let message_ref = tracked_ref(&self.tracked_refs);
         self.commands
             .send(SessionCommand::Request {
-                topic: topic.into(),
-                event: event.into(),
+                topic,
+                event,
                 payload,
                 message_ref: message_ref.clone(),
                 connection,
+                deadline,
             })
             .map_err(|_| CommandFailure::NotConnected)?;
         Ok(message_ref)
@@ -1139,9 +1166,12 @@ async fn run_session(
                             payload,
                             message_ref,
                             connection: made_for,
+                            deadline,
                         }) => {
                             let failure = if made_for != connection {
                                 Some(CommandFailure::NotConnected)
+                            } else if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                                Some(CommandFailure::Expired)
                             } else if let Some(join_ref) = written_join_ref(&joined_topics, &topic) {
                                 let message = PhoenixMessage {
                                     join_ref: Some(join_ref),
@@ -2315,6 +2345,106 @@ mod tests {
 
         assert_eq!(requests.try_recv(), Ok(1));
         assert!(requests.try_recv().is_err());
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_past_its_deadline_is_not_written() {
+        let (url, mut frames, server) = mock_reporting_server().await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+
+        // The session task does not run between the call and the next await,
+        // so the deadline is in the past when it reads the command.
+        let expired = handle
+            .send_request_until(
+                "grappa:user:bob",
+                "expired",
+                serde_json::json!({}),
+                Instant::now(),
+            )
+            .expect("the session is connected");
+        handle
+            .send_request_until(
+                "grappa:user:bob",
+                "in_time",
+                serde_json::json!({}),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .expect("the session is connected");
+
+        match next_non_frame(&mut events).await {
+            SessionEvent::CommandFailed {
+                message_ref,
+                failure,
+            } => {
+                assert_eq!(message_ref, expired);
+                assert_eq!(failure, CommandFailure::Expired);
+            }
+            other => panic!("expected an expired command: {other:?}"),
+        }
+        loop {
+            let name = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("the command in time arrives")
+                .expect("server alive");
+            assert_ne!(name, "expired");
+            if name == "in_time" {
+                break;
+            }
+        }
+
+        handle.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_of_an_old_connection_is_not_written() {
+        let (url, mut frames, server) = mock_reporting_server().await;
+        let (handle, mut events) = spawn_session(url, "token".to_string(), "bob".to_string());
+        assert!(matches!(
+            next_event(&mut events).await,
+            SessionEvent::Connected { .. }
+        ));
+
+        // The current connection has the number 1.
+        handle
+            .commands
+            .send(SessionCommand::Request {
+                topic: "grappa:user:bob".to_string(),
+                event: "stale".to_string(),
+                payload: serde_json::json!({}),
+                message_ref: "t9".to_string(),
+                connection: 0,
+                deadline: None,
+            })
+            .expect("the session is open");
+        handle
+            .send_request("grappa:user:bob", "current", serde_json::json!({}))
+            .expect("the session is connected");
+
+        assert!(matches!(
+            next_non_frame(&mut events).await,
+            SessionEvent::CommandFailed {
+                failure: CommandFailure::NotConnected,
+                ..
+            }
+        ));
+        loop {
+            let name = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("the current command arrives")
+                .expect("server alive");
+            assert_ne!(name, "stale");
+            if name == "current" {
+                break;
+            }
+        }
 
         handle.shutdown();
         server.abort();
