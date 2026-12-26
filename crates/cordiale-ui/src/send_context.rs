@@ -67,9 +67,12 @@ impl SendContext {
 
 /// Body of the `WorkerCommand::SendMessage` arm of `run_worker`. `composer`
 /// is set for the text of the compose box, which owns a draft and a reply.
+/// A failed line of the compose box is kept, see `unsent`. Any other line
+/// leaves the draft alone.
 pub(crate) async fn handle_send_request(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    worker: &mpsc::UnboundedSender<WorkerCommand>,
     body: String,
     context: SendContext,
     composer: bool,
@@ -79,12 +82,11 @@ pub(crate) async fn handle_send_request(
         refuse_stale_send(state, ui, body, context, composer);
         return;
     }
-    handle_send_message(state, ui, body, aliases).await;
     if composer {
-        // The source window, also when the command opened another one.
-        let key = context.key();
-        state.transcript.drafts.remove(&key);
-        state.transcript.reply_contexts.remove(&key);
+        // The open window is the source window: `matches` checked it.
+        unsent::send_composed(state, ui, worker, body, aliases).await;
+    } else {
+        handle_send_message(state, ui, body, aliases).await;
     }
     reply_presence::push_reply_presence(state, ui);
 }
