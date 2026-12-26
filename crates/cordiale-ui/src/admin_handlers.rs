@@ -253,7 +253,7 @@ pub(crate) fn admin_write_failure(
 /// form it came from; a refusal shows the HTTP status (409 for a duplicate
 /// or a network still in use, 422 for invalid values).
 pub(crate) async fn handle_admin_write(
-    state: &WorkerState,
+    state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     write: AdminWrite,
 ) {
@@ -478,7 +478,7 @@ pub(crate) async fn handle_admin_write(
             });
         }
     }
-    handle_admin_refresh(state, ui).await;
+    handle_admin_refresh(state, ui, true);
 }
 
 /// The editor's view of `GET /admin/settings`.
@@ -582,20 +582,29 @@ pub(crate) fn admin_settings_body(
     Some(Value::Object(body))
 }
 
-pub(crate) async fn handle_admin_settings_load(
+pub(crate) fn handle_admin_settings_load(state: &mut WorkerState, restart: bool) {
+    start_admin_load(
+        state,
+        AdminLoadKind::Settings,
+        "",
+        restart,
+        |client, token| async move {
+            match client.fetch_admin_settings(&token).await {
+                Ok(settings) => AdminLoadOutput::Settings(Some(settings)),
+                Err(err) => {
+                    persistence::log_line(&format!("admin settings load failed: {err:?}"));
+                    AdminLoadOutput::Settings(None)
+                }
+            }
+        },
+    );
+}
+
+pub(crate) fn apply_admin_settings(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    settings: Value,
 ) {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
-        return;
-    };
-    let settings = match client.fetch_admin_settings(&token).await {
-        Ok(settings) => settings,
-        Err(err) => {
-            persistence::log_line(&format!("admin settings load failed: {err:?}"));
-            return;
-        }
-    };
     let form = admin_settings_form(&settings);
     state.panels.admin_settings = Some(settings);
     post_admin_reply(ui, state.conn.security_session, move |ui| {
@@ -669,14 +678,31 @@ pub(crate) fn admin_vhost_rows(
     (vhost_rows, grant_rows)
 }
 
-pub(crate) async fn push_admin_servers(
-    state: &WorkerState,
-    ui: &slint::Weak<AppWindow>,
+/// Starts the read of the servers and the featured channels of the network
+/// being edited.
+pub(crate) fn load_admin_network(state: &mut WorkerState, network_id: &str, restart: bool) {
+    let id = network_id.to_string();
+    start_admin_load(
+        state,
+        AdminLoadKind::Network,
+        network_id,
+        restart,
+        move |client, token| async move {
+            let servers = admin_servers_reply(&client, &token, &id).await;
+            let featured = admin_featured_reply(&client, &token, &id).await;
+            AdminLoadOutput::Network(Box::new(move |ui: &AppWindow| {
+                servers(ui);
+                featured(ui);
+            }))
+        },
+    );
+}
+
+async fn admin_servers_reply(
+    client: &GrappaClient,
+    token: &str,
     network_id: &str,
-) {
-    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
-        return;
-    };
+) -> impl FnOnce(&AppWindow) + Send + 'static {
     let servers = match client.fetch_admin_servers(token, network_id).await {
         Ok(servers) => servers,
         Err(err) => {
@@ -703,20 +729,16 @@ pub(crate) async fn push_admin_servers(
             }
         })
         .collect();
-    post_admin_reply(ui, state.conn.security_session, move |ui| {
+    move |ui: &AppWindow| {
         ui.set_admin_servers(Rc::new(slint::VecModel::from(rows)).into());
-    });
+    }
 }
 
-/// Loads the featured channels of the network being edited.
-pub(crate) async fn push_admin_featured(
-    state: &WorkerState,
-    ui: &slint::Weak<AppWindow>,
+async fn admin_featured_reply(
+    client: &GrappaClient,
+    token: &str,
     network_id: &str,
-) {
-    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
-        return;
-    };
+) -> impl FnOnce(&AppWindow) + Send + 'static {
     let channels = match client
         .fetch_admin_featured_channels(token, network_id)
         .await
@@ -738,33 +760,44 @@ pub(crate) async fn push_admin_featured(
             })
         })
         .collect();
-    post_admin_reply(ui, state.conn.security_session, move |ui| {
+    move |ui: &AppWindow| {
         ui.set_admin_featured(Rc::new(slint::VecModel::from(rows)).into());
-    });
+    }
 }
 
 /// Asks how many messages deleting a network would take with it, for the
 /// confirmation. A 404 or any failure is "can't say", never zero, and the
 /// answer is dropped if the confirmation moved on to another network.
-pub(crate) async fn handle_admin_network_count(
+pub(crate) fn handle_admin_network_count(state: &mut WorkerState, network_id: String) {
+    state.panels.admin_network_count_for = None;
+    let target = network_id.clone();
+    start_admin_load(
+        state,
+        AdminLoadKind::NetworkCount,
+        &target,
+        true,
+        move |client, token| async move {
+            let count = match client
+                .fetch_admin_network_message_count(&token, &network_id)
+                .await
+            {
+                Ok(count) => count,
+                Err(err) => {
+                    persistence::log_line(&format!("admin network message count failed: {err:?}"));
+                    None
+                }
+            };
+            AdminLoadOutput::NetworkCount { network_id, count }
+        },
+    );
+}
+
+pub(crate) fn apply_admin_network_count(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     network_id: String,
+    count: Option<u64>,
 ) {
-    state.panels.admin_network_count_for = None;
-    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
-        return;
-    };
-    let count = match client
-        .fetch_admin_network_message_count(token, &network_id)
-        .await
-    {
-        Ok(count) => count,
-        Err(err) => {
-            persistence::log_line(&format!("admin network message count failed: {err:?}"));
-            None
-        }
-    };
     if count.is_some() {
         state.panels.admin_network_count_for = Some(network_id.clone());
     }
@@ -799,15 +832,27 @@ pub(crate) fn admin_overview_text(overview: &cordiale_core::admin::AdminOverview
     )
 }
 
-pub(crate) async fn handle_admin_refresh(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
-    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
-        return;
-    };
-
-    let session = state.conn.security_session;
-    post_admin_reply(ui, session, |ui| ui.set_admin_loading(true));
-    let reply = admin_refresh_reply(client, token).await;
-    post_admin_reply(ui, session, reply);
+/// Starts the read of the panel. `restart` is for a refresh after a write.
+pub(crate) fn handle_admin_refresh(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    restart: bool,
+) {
+    let started = start_admin_load(
+        state,
+        AdminLoadKind::Panel,
+        "",
+        restart,
+        |client, token| async move {
+            AdminLoadOutput::Panel(Box::new(admin_refresh_reply(&client, &token).await))
+        },
+    );
+    if started {
+        state.panels.admin_loads.live_overview = None;
+        post_admin_reply(ui, state.conn.security_session, |ui| {
+            ui.set_admin_loading(true);
+        });
+    }
 }
 
 /// Sends the requests of an Admin refresh and returns what writes their
@@ -1093,33 +1138,54 @@ pub(crate) fn admin_refresh_error_text(failed: &[&str]) -> String {
     failed.join(", ")
 }
 
-/// Loads Admin > Uploads. `error` is shown instead of the load's own
-/// outcome when a delete just failed, so the refreshed list still says so.
-pub(crate) async fn handle_admin_uploads_refresh(
+/// Starts the read of Admin > Uploads. `restart` is for a read after a
+/// delete. `delete_error` is shown instead of the load's own outcome when the
+/// delete failed, so the refreshed list still says so.
+pub(crate) fn handle_admin_uploads_refresh(
+    state: &mut WorkerState,
+    restart: bool,
+    delete_error: Option<&'static str>,
+) {
+    start_admin_load(
+        state,
+        AdminLoadKind::Uploads,
+        "",
+        restart,
+        move |client, token| async move {
+            let view = client.fetch_admin_uploads(&token).await.map_err(|err| {
+                persistence::log_line(&format!("admin uploads load failed: {err:?}"));
+                admin_uploads::error_key(err.status().map(|status| status.as_u16()), "failed")
+            });
+            AdminLoadOutput::Uploads { view, delete_error }
+        },
+    );
+}
+
+/// A failed read keeps the last good list of this sign-in and shows the
+/// error.
+pub(crate) fn apply_admin_uploads(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
-    error: Option<&'static str>,
+    view: Result<cordiale_core::admin::AdminUploadsResponse, &'static str>,
+    delete_error: Option<&'static str>,
 ) {
-    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
-        return;
-    };
     let session = state.conn.security_session;
-    let (view, load_error) = match client.fetch_admin_uploads(&token).await {
-        Ok(view) => (Some(view), ""),
-        Err(err) => {
-            persistence::log_line(&format!("admin uploads load failed: {err:?}"));
-            let key =
-                admin_uploads::error_key(err.status().map(|status| status.as_u16()), "failed");
-            (None, key)
+    let view = match view {
+        Ok(view) => view,
+        Err(load_error) => {
+            let error = delete_error.unwrap_or(load_error);
+            post_admin_reply(ui, session, move |ui| {
+                ui.set_admin_uploads_error(error.into());
+                ui.set_admin_upload_confirm_id("".into());
+                ui.set_admin_upload_confirm_name("".into());
+            });
+            return;
         }
     };
-    state.panels.admin_uploads = view.clone();
-    let error = error.unwrap_or(load_error);
-    let rows = view
-        .as_ref()
-        .map(|view| admin_uploads::upload_rows(view, format_file_size, format_iso_timestamp))
-        .unwrap_or_default();
-    let budget = view.as_ref().map(admin_uploads::budget);
+    let rows = admin_uploads::upload_rows(&view, format_file_size, format_iso_timestamp);
+    let (used, cap, share) = admin_uploads::budget(&view);
+    state.panels.admin_uploads = Some(view);
+    let error = delete_error.unwrap_or("");
     post_admin_reply(ui, session, move |ui| {
         let rows: Vec<AdminUploadRow> = rows
             .into_iter()
@@ -1136,14 +1202,12 @@ pub(crate) async fn handle_admin_uploads_refresh(
             })
             .collect();
         ui.set_admin_uploads(Rc::new(slint::VecModel::from(rows)).into());
-        ui.set_admin_uploads_loaded(budget.is_some());
-        if let Some((used, cap, share)) = budget {
-            ui.set_admin_uploads_used(format_file_size(used).into());
-            ui.set_admin_uploads_cap(format_file_size(cap).into());
-            ui.set_admin_uploads_share(
-                share.map_or(-1, |share| i32::try_from(share).unwrap_or(i32::MAX)),
-            );
-        }
+        ui.set_admin_uploads_loaded(true);
+        ui.set_admin_uploads_used(format_file_size(used).into());
+        ui.set_admin_uploads_cap(format_file_size(cap).into());
+        ui.set_admin_uploads_share(
+            share.map_or(-1, |share| i32::try_from(share).unwrap_or(i32::MAX)),
+        );
         ui.set_admin_uploads_error(error.into());
         ui.set_admin_upload_confirm_id("".into());
         ui.set_admin_upload_confirm_name("".into());
@@ -1152,11 +1216,7 @@ pub(crate) async fn handle_admin_uploads_refresh(
 
 /// Deletes a live upload before its expiry, then re-reads the registry:
 /// the row stays, now with its deletion time and no Delete button.
-pub(crate) async fn handle_admin_upload_delete(
-    state: &mut WorkerState,
-    ui: &slint::Weak<AppWindow>,
-    upload_id: String,
-) {
+pub(crate) async fn handle_admin_upload_delete(state: &mut WorkerState, upload_id: String) {
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
@@ -1173,5 +1233,5 @@ pub(crate) async fn handle_admin_upload_delete(
             ))
         }
     };
-    handle_admin_uploads_refresh(state, ui, error).await;
+    handle_admin_uploads_refresh(state, true, error);
 }
