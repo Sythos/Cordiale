@@ -628,6 +628,9 @@ fn show_decrypted(
 /// folder does not block the window. An ended session does not replace the
 /// file and gets no result. `failed` runs on the worker thread.
 ///
+/// A save waits for the earlier saves to the same path, so an older save never
+/// replaces a newer one.
+///
 /// The exit waits for this task, and removes its temporary file when the wait
 /// ends first. `None` when the exit already started.
 fn start_save(
@@ -639,8 +642,11 @@ fn start_save(
     failed: impl FnOnce(Arc<FileRequest>) + Send + 'static,
 ) -> Option<std::thread::JoinHandle<()>> {
     let task = temp_files::SCRATCH.begin_task()?;
+    // Taken on the caller thread, which keeps the order of the requests.
+    let mut turn = safe_save::SAVES.join(&path);
     Some(std::thread::spawn(move || {
         let _task = task;
+        turn.wait();
         let wanted = || !session.is_cancelled();
         let saved =
             safe_save::replace_file(&temp_files::SCRATCH, &path, &plain, wanted, write, rename);
@@ -788,6 +794,69 @@ mod tests {
         save.join().expect("save thread");
         case.assert_only_file_holds(b"content");
         assert!(reported.try_recv().is_err());
+    }
+
+    /// Starts a save of `content` that does not wait in its write. The
+    /// receiver gets a message when the write starts.
+    fn start_next(
+        path: &std::path::Path,
+        session: &Arc<FileRequest>,
+        content: &[u8],
+    ) -> (std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+        let (started, writing) = std::sync::mpsc::channel();
+        let save = start_save(
+            path.to_path_buf(),
+            content.to_vec(),
+            Arc::clone(session),
+            move |file, bytes| {
+                let _ = started.send(());
+                file.write_all(bytes)
+            },
+            safe_save::publish,
+            |_| panic!("no failure"),
+        )
+        .expect("save task");
+        (writing, save)
+    }
+
+    #[test]
+    fn saves_to_the_same_path_keep_their_order() {
+        let case = SaveCase::new();
+        let (release, _reported, first) = case.start_held(false);
+        let (writing, second) = start_next(&case.path, &case.session, b"newer");
+        // The second save waits for the first one.
+        assert!(writing
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        release.send(()).expect("release");
+        first.join().expect("first save");
+        second.join().expect("second save");
+        case.assert_only_file_holds(b"newer");
+    }
+
+    #[test]
+    fn a_failed_save_does_not_stop_the_next_one() {
+        let case = SaveCase::new();
+        let (release, reported, first) = case.start_held(true);
+        let (_writing, second) = start_next(&case.path, &case.session, b"newer");
+        release.send(()).expect("release");
+        first.join().expect("first save");
+        second.join().expect("second save");
+        assert!(reported.try_recv().is_ok());
+        case.assert_only_file_holds(b"newer");
+    }
+
+    #[test]
+    fn a_save_to_another_path_does_not_wait() {
+        let case = SaveCase::new();
+        let (release, _reported, first) = case.start_held(false);
+        let other = case.dir.path().join("other.pdf");
+        let (_writing, second) = start_next(&other, &case.session, b"other");
+        // Ends while the first save still waits.
+        second.join().expect("second save");
+        assert_eq!(std::fs::read(&other).expect("read"), b"other");
+        release.send(()).expect("release");
+        first.join().expect("first save");
     }
 
     #[test]
