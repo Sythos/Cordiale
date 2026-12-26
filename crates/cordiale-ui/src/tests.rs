@@ -2,6 +2,8 @@ use super::*;
 
 use cordiale_core::slash::SlashCommand;
 
+mod send_binding;
+
 #[test]
 fn a_late_video_preview_is_dropped() {
     let path = std::path::Path::new("clip.mp4");
@@ -23935,13 +23937,11 @@ fn a_revoked_session_drops_the_worker_services_console() {
     set_headless_software_platform();
     let ui = AppWindow::new().unwrap();
     let mut state = WorkerState::new();
-    state.service_console = Some(ServiceConsoleState {
-        network: "libera".into(),
-        service: "NickServ".into(),
-        since_id: None,
-        seen_ids: std::collections::HashSet::new(),
-        lines: Vec::new(),
-    });
+    state.service_console = Some(ServiceConsoleState::new(
+        "libera".into(),
+        "NickServ".into(),
+        None,
+    ));
 
     end_revoked_session(&mut state, &ui.as_weak(), false);
 
