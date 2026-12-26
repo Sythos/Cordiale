@@ -112,7 +112,6 @@ folder:
 
 - Linux: `~/.local/share/cordiale` (or `$XDG_DATA_HOME/cordiale`)
 - Windows: `%LOCALAPPDATA%\Cordiale`
-- macOS: `~/Library/Application Support/cordiale`
 
 If the copy of an old `~/.cordiale` folder fails, the file is in that folder.
 The file is local JSON, and Cordiale does not encrypt it. It contains the
