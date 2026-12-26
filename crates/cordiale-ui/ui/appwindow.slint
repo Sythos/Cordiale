@@ -3832,16 +3832,23 @@ export component AppWindow inherits Window {
         return @tr("the list has no device");
     }
 
+    // The join steps on the new device, for both protocol paths. Protocol 55
+    // offers the pairing. An older server needs the typed pairing code. The
+    // comparison code comes later and only checks both devices.
+    pure function e2e-join-steps() -> string {
+        return @tr("With server protocol 55 or later, review the Pairing offer window on this device and select Accept, or type /e2e accept. With an older server, type on this device /e2e join and the pairing code that the other device shows. Later, both devices show a comparison code: check that it is the same, then type /e2e code and the comparison code.");
+    }
+
     // The recovery text: the reason, the listed devices, the pairing advice
     // and the warning about a new identity. `status-message` is the pairing
     // help (`pair`, `none` or `unknown`).
     function e2e-recovery-text(head: string) -> string {
         if status-message == "pair" {
-            return @tr("{} Devices: {}. Type /e2e pair on a listed device that holds the identity. Then type /e2e join and the link on this device, or type /e2e accept for its invite. Replace the identity only as the last step: /e2e reset asks for a confirmation. A new identity can change the public key that your peers checked.", head, status-command-hint);
+            return @tr("{} Devices: {}. Type /e2e pair on a listed device that holds the identity. {} Replace the identity only as the last step: /e2e reset asks for a confirmation. A new identity can change the public key that your peers checked.", head, status-command-hint, e2e-join-steps());
         } else if status-message == "none" {
             return @tr("{} Devices: {}. No other listed device can pair with this device. Replacing the identity needs /e2e reset and a confirmation. A new identity can change the public key that your peers checked.", head, status-command-hint);
         }
-        return @tr("{} Devices: {}. If another device of this account is online, type /e2e pair on that device. Then type /e2e join and the link on this device, or type /e2e accept for its invite. Replacing the identity needs /e2e reset and a confirmation. A new identity can change the public key that your peers checked.", head, status-command-hint);
+        return @tr("{} Devices: {}. If another device of this account is online, type /e2e pair on that device. {} Replacing the identity needs /e2e reset and a confirmation. A new identity can change the public key that your peers checked.", head, status-command-hint, e2e-join-steps());
     }
 
     // The recovery text of a replaced identity. This device still holds its
@@ -3852,7 +3859,7 @@ export component AppWindow inherits Window {
         if status-message == "none" {
             return e2e-recovery-text(head);
         }
-        return @tr("{} Devices: {}. This device holds the old keys, so a pairing cannot work yet. Type /e2e forget on this device: it asks for a confirmation and removes only the keys of this device. Then type /e2e pair on a listed device that holds the identity of the server. Then type /e2e join and the link on this device, or type /e2e accept for its invite.", head, status-command-hint);
+        return @tr("{} Devices: {}. This device holds the old keys, so a pairing cannot work yet. Type /e2e forget on this device: it asks for a confirmation and removes only the keys of this device. Then type /e2e pair on a listed device that holds the identity of the server. {}", head, status-command-hint, e2e-join-steps());
     }
 
     // True when the notice offers the forget and create recovery: the
@@ -3925,9 +3932,9 @@ export component AppWindow inherits Window {
         } else if status-kind == "e2e-sas-failed" {
             return @tr("The master key of this contact changed. The check was not saved.");
         } else if status-kind == "e2e-pair-manual" {
-            return @tr("This server cannot offer the pairing. On the new device, type /e2e join and this code: {}.", status-command-hint);
+            return @tr("With a server protocol older than 55, the server cannot offer the pairing. On the new device, type /e2e join and this pairing code: {}. Then compare the comparison code on both devices.", status-command-hint);
         } else if status-kind == "e2e-pair-offered" {
-            return @tr("The pairing is offered to your other devices. Accept it on the new device, then compare the code.");
+            return @tr("The pairing is offered to your other devices. On the new device, select Accept or type /e2e accept. Then compare the comparison code.");
         } else if status-kind == "e2e-pair-offer-none" {
             return @tr("No pairing offer is open.");
         } else if status-kind == "e2e-key-verified" {
@@ -3937,7 +3944,7 @@ export component AppWindow inherits Window {
         } else if status-kind == "e2e-pair-waiting" {
             return @tr("Waiting for the new device to join.");
         } else if status-kind == "e2e-pair-code" {
-            return @tr("Pairing code: {}. If both devices show it, type /e2e code and the code here.", status-command-hint);
+            return @tr("Comparison code: {}. If both devices show it, type /e2e code and this comparison code here.", status-command-hint);
         } else if status-kind == "e2e-pair-await" {
             return @tr("Confirmed. Waiting for the other device.");
         } else if status-kind == "e2e-pair-done" {
@@ -3949,7 +3956,7 @@ export component AppWindow inherits Window {
         } else if status-kind == "e2e-pair-failed" {
             return @tr("Pairing failed. Start again.");
         } else if status-kind == "e2e-pair-wrong-code" {
-            return @tr("The code is not the same. Pairing stopped. Start again.");
+            return @tr("The comparison code is not the same. Pairing stopped. Start again.");
         } else if status-kind == "e2e-pair-full" {
             return @tr("This identity has three devices. Revoke a device before you add a new one.");
         } else if status-kind == "e2e-pair-unavailable" {
@@ -3985,7 +3992,7 @@ export component AppWindow inherits Window {
         } else if status-kind == "e2e-forget-confirm" {
             return @tr("This removes the old E2E keys of this device. The identity on the server stays. To confirm, type /e2e forget yes.");
         } else if status-kind == "e2e-forget-done" {
-            return @tr("The old E2E keys were removed. Type /e2e pair on a listed device, then /e2e join and the link on this device.");
+            return @tr("The old E2E keys were removed. Type /e2e pair on a listed device. {}", e2e-join-steps());
         } else if status-kind == "e2e-forget-failed" {
             return @tr("The old E2E keys were not removed.");
         } else if status-kind == "e2e-forget-not-needed" {
@@ -12045,11 +12052,11 @@ export component AppWindow inherits Window {
                     }
 
                     if e2e-pair-offered : Text {
-                        text: @tr("The pairing is offered to your other devices. On the new device, accept the offer. Then compare the code on both devices.");
+                        text: @tr("The pairing is offered to your other devices. On the new device, select Accept in the Pairing offer window, or type /e2e accept. Then compare the comparison code on both devices.");
                         wrap: word-wrap;
                     }
                     if !e2e-pair-offered : Text {
-                        text: @tr("This server cannot offer the pairing to your other devices. The status bar shows the code to type on the new device.");
+                        text: @tr("With a server protocol older than 55, the server cannot offer the pairing. The Notice window shows the pairing code. On the new device, type /e2e join and this pairing code. Then compare the comparison code on both devices.");
                         wrap: word-wrap;
                     }
                     Text {
@@ -12106,7 +12113,7 @@ export component AppWindow inherits Window {
                         font-weight: 600;
                     }
                     Text {
-                        text: @tr("Another device of your account offers to pair with this device. Accept only if you started it. Then compare the code on both devices.");
+                        text: @tr("Another device of your account offers to pair with this device. Accept only if you started it. Then compare the comparison code on both devices.");
                         wrap: word-wrap;
                     }
                     HorizontalLayout {
