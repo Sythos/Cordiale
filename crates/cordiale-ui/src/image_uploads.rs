@@ -10,9 +10,10 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
-/// The size limit of `POST /themes/background`. The server publishes no limit
-/// for this route, so the client has none: the server refuses with 413.
-const WALLPAPER_UPLOAD_CAP: Option<u64> = None;
+/// The size limit of `POST /themes/background`: `@max_bytes` in the server
+/// module `Grappa.Themes.BackgroundImage`. The server refuses a larger file
+/// with 413.
+const WALLPAPER_UPLOAD_CAP: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 enum ImageUploadError {
@@ -257,7 +258,7 @@ pub(crate) fn start_wallpaper_upload(
     Some(tokio::spawn(async move {
         let outcome = run_image_upload(
             &binding,
-            move || read_image_file(&path, WALLPAPER_UPLOAD_CAP),
+            move || read_image_file(&path, Some(WALLPAPER_UPLOAD_CAP)),
             |bytes| client.upload_theme_background(&token, &filename, mime, bytes),
         )
         .await;
@@ -389,6 +390,31 @@ mod tests {
             Err(ImageUploadError::TooLarge)
         ));
         assert_eq!(read_image_file(&path, Some(9)).expect("read").len(), 9);
+    }
+
+    #[test]
+    fn a_wallpaper_over_the_server_limit_is_not_sent() {
+        set_headless_software_platform();
+        let ui = AppWindow::new().unwrap();
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let (mut state, listener) = silent_state();
+        let (_dir, path) = image(0);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len(WALLPAPER_UPLOAD_CAP + 1))
+            .expect("grow");
+        // A sent file would wait for the silent server until the timeout.
+        let upload = start_wallpaper_upload(&mut state, &ui.as_weak(), path).expect("upload");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), upload)
+                .await
+                .expect("refused")
+                .expect("task");
+        });
+        listener.set_nonblocking(true).expect("nonblocking");
+        assert!(listener.accept().is_err());
     }
 
     #[test]

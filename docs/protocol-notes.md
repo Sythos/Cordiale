@@ -1189,10 +1189,11 @@ ancora provato contro un server reale.
 **Limiti di avatar e sfondo** — L'avatar usa `image_per_file_cap_bytes`:
 Cordiale controlla la dimensione prima di leggere il file e non legge più di
 un byte oltre il tetto. Se il server non ha annunciato i limiti, decide il
-server (`413`). Per `POST /themes/background` non c'è un tetto confermato:
-`docs/CLIENT_PROTOCOL.md` di Grappa non lo indica e il sorgente del server
-non è stato verificato. Cordiale non ne inventa uno e mostra il `413` del
-server. `MAX_WALLPAPER_BYTES` riguarda solo il download. Lettura e invio
+server (`413`). `POST /themes/background` ha un tetto fisso di 8 MiB
+(`@max_bytes` in `Grappa.Themes.BackgroundImage`, verificato sul sorgente del
+server; `docs/CLIENT_PROTOCOL.md` non lo indica): oltre, il server risponde
+`413` `too_large`. Cordiale applica lo stesso tetto prima di leggere il file.
+`MAX_WALLPAPER_BYTES` riguarda solo il download. Lettura e invio
 girano in un task separato; logout, cambio rete (avatar) e chiusura
 dell'editor (sfondo) li annullano.
 
