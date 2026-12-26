@@ -51,57 +51,73 @@ pub(crate) async fn send_composed(
 
 /// Makes the oldest held line of a window (`None` is the open one) its draft
 /// again, with its reply. A window with a newer draft keeps that draft, and
-/// the line stays held.
+/// the line stays held. In the open window, the line and its reply also stay
+/// held until the compose field takes the text.
 pub(crate) fn restore(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     key: Option<(String, String)>,
 ) {
-    let Some(key) = key.or_else(|| state.windows.current_channel.clone()) else {
+    let Some((key, text)) = offer(state, ui, key) else {
         return;
     };
-    if state.transcript.drafts.contains_key(&key) {
-        return;
-    }
-    let Some(Unsent { text, reply }) = take_oldest(state, &key) else {
+    let Some(worker) = state.conn.chat_rebuild_tx.clone() else {
         return;
     };
-    state.transcript.drafts.insert(key.clone(), text.clone());
-    if let Some(reply) = reply {
-        state.transcript.reply_contexts.insert(key.clone(), reply);
-        // Members can leave while the reply is set aside.
-        reply_presence::refresh_roster(state, &key);
-    }
-    if state.windows.current_channel.as_ref() != Some(&key) {
-        return;
-    }
-    reply_presence::push_reply_presence(state, ui);
-    let worker = state.conn.chat_rebuild_tx.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        if ui.get_window_source_network() != key.0.as_str()
-            || ui.get_window_source_target() != key.1.as_str()
+        if ui.get_window_source_network() == key.0.as_str()
+            && ui.get_window_source_target() == key.1.as_str()
+            && ui.get_compose_text().is_empty()
         {
-            return;
-        }
-        if ui.get_compose_text().is_empty() {
-            ui.set_compose_text(text.into());
+            ui.set_compose_text(text.as_str().into());
             ui.set_compose_focus_request(ui.get_compose_focus_request() + 1);
-        } else if let Some(worker) = worker {
-            // The user typed since the restore: hold the line again.
-            let _ = worker.send(WorkerCommand::KeepUnsent { key, text });
+            // The worker handles the earlier edits before this answer.
+            let _ = worker.send(WorkerCommand::UnsentShown { key, text });
         }
     });
 }
 
-/// Holds `text` again, ahead of the other lines of the window.
-pub(crate) fn keep(state: &mut WorkerState, key: (String, String), text: String) {
-    let reply = state.transcript.reply_contexts.remove(&key);
-    state
-        .transcript
-        .unsent
-        .entry(key)
-        .or_default()
-        .push_front(Unsent { text, reply });
+/// The worker part of [`restore`]. A closed window takes its line at once.
+/// For the open window, returns the line that the compose field must take.
+pub(crate) fn offer(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    key: Option<(String, String)>,
+) -> Option<((String, String), String)> {
+    let key = key.or_else(|| state.windows.current_channel.clone())?;
+    if state.transcript.drafts.contains_key(&key) {
+        return None;
+    }
+    let text = state.transcript.unsent.get(&key)?.front()?.text.clone();
+    if state.windows.current_channel.as_ref() == Some(&key) {
+        return Some((key, text));
+    }
+    accept(state, ui, &key, &text);
+    None
+}
+
+/// Makes the held line `text` the draft of `key`, with its reply. Does nothing
+/// when that line is not the oldest one now.
+pub(crate) fn accept(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    key: &(String, String),
+    text: &str,
+) {
+    let oldest = state.transcript.unsent.get(key).and_then(VecDeque::front);
+    if oldest.is_none_or(|line| line.text != text) {
+        return;
+    }
+    let Some(Unsent { text, reply }) = take_oldest(state, key) else {
+        return;
+    };
+    state.transcript.drafts.insert(key.clone(), text);
+    if let Some(reply) = reply {
+        state.transcript.reply_contexts.insert(key.clone(), reply);
+        // Members can leave while the reply is set aside.
+        reply_presence::refresh_roster(state, key);
+    }
+    reply_presence::push_reply_presence(state, ui);
 }
 
 /// The user gives up the oldest held line of the open window.
@@ -135,6 +151,8 @@ pub(crate) fn is_uncertain(err: &GrappaClientError) -> bool {
     match err {
         GrappaClientError::Http(err) => !err.is_connect() && !err.is_builder(),
         GrappaClientError::Rejected { status, .. } => matches!(status.as_u16(), 408 | 502 | 504),
+        // The server answered with a success, but not with a usable reply.
+        GrappaClientError::InvalidResponse(_) => true,
         GrappaClientError::InvalidUrl(_) | GrappaClientError::TooLarge { .. } => false,
     }
 }

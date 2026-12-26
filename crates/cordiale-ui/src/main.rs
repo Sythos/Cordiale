@@ -380,8 +380,8 @@ enum WorkerCommand {
     /// Makes a line that was not sent the draft again (`None` is the open
     /// window).
     RestoreUnsent(Option<(String, String)>),
-    /// Holds a restored line again: the compose field was not empty.
-    KeepUnsent {
+    /// The compose field took a line that was not sent.
+    UnsentShown {
         key: (String, String),
         text: String,
     },
@@ -2762,8 +2762,8 @@ async fn run_worker(
                     Some(WorkerCommand::RestoreUnsent(key)) => {
                         unsent::restore(&mut state, &ui, key);
                     }
-                    Some(WorkerCommand::KeepUnsent { key, text }) => {
-                        unsent::keep(&mut state, key, text);
+                    Some(WorkerCommand::UnsentShown { key, text }) => {
+                        unsent::accept(&mut state, &ui, &key, &text);
                     }
                     Some(WorkerCommand::DiscardUnsent) => {
                         unsent::discard(&mut state);

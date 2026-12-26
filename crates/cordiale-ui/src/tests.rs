@@ -23726,12 +23726,20 @@ fn send_and_collect(state: &mut WorkerState, body: &str) -> Vec<WorkerCommand> {
     std::iter::from_fn(|| queued.try_recv().ok()).collect()
 }
 
+/// Runs a restore. In the open window, an empty compose field takes the line.
+fn restore_into_empty_field(state: &mut WorkerState, key: Option<(String, String)>) {
+    let ui = slint::Weak::<AppWindow>::default();
+    if let Some((key, text)) = unsent::offer(state, &ui, key) {
+        unsent::accept(state, &ui, &key, &text);
+    }
+}
+
 fn restore_queued(state: &mut WorkerState, queued: Vec<WorkerCommand>) {
     for command in queued {
         let WorkerCommand::RestoreUnsent(key) = command else {
             panic!("only a restore is queued");
         };
-        unsent::restore(state, &slint::Weak::<AppWindow>::default(), key);
+        restore_into_empty_field(state, key);
     }
 }
 
@@ -23826,10 +23834,27 @@ fn a_newer_draft_stays_and_the_failed_line_waits() {
     assert!(unsent::held_in_open_window(&state));
     // The user empties the field and asks for the line.
     reply_presence::store_draft(&mut state, &ui, key.clone(), String::new());
-    unsent::restore(&mut state, &ui, None);
+    restore_into_empty_field(&mut state, None);
     assert_eq!(draft_of(&state, &key), Some(body.as_str()));
     assert!(state.transcript.reply_contexts.contains_key(&key));
     assert!(!unsent::held_in_open_window(&state));
+}
+
+#[test]
+fn a_draft_typed_before_the_field_takes_the_line_keeps_its_reply() {
+    let url = one_shot_server(500);
+    let (mut state, key, body) = unsent_state(url, "#rust", false);
+    send_and_collect(&mut state, &body);
+    let ui = slint::Weak::<AppWindow>::default();
+    // The line is offered, but the user types before the field takes it.
+    let offered = unsent::offer(&mut state, &ui, None);
+    assert_eq!(offered, Some((key.clone(), body.clone())));
+    reply_presence::store_draft(&mut state, &ui, key.clone(), "newer".into());
+    assert!(unsent::held_in_open_window(&state));
+    reply_presence::store_draft(&mut state, &ui, key.clone(), String::new());
+    restore_into_empty_field(&mut state, None);
+    assert_eq!(draft_of(&state, &key), Some(body.as_str()));
+    assert!(state.transcript.reply_contexts.contains_key(&key));
 }
 
 #[test]
@@ -23923,6 +23948,8 @@ fn only_a_missing_answer_is_uncertain() {
     for status in [400, 429, 500, 503] {
         assert!(!unsent::is_uncertain(&refused(status)), "{status}");
     }
+    let unreadable = GrappaClientError::InvalidResponse("no message");
+    assert!(unsent::is_uncertain(&unreadable));
 }
 
 #[test]
