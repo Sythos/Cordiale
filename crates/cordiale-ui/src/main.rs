@@ -362,6 +362,11 @@ enum WorkerCommand {
     ToggleNetwork(String),
     SendMessage {
         body: String,
+        /// The alias snapshot that the compose box used for this line.
+        /// `None` when it had none.
+        aliases: Option<Aliases>,
+        /// The line runs `/alias` or `/unalias`.
+        changes_aliases: bool,
     },
     /// Sends a command from the centered Services console.
     ServiceConsoleSend(String),
