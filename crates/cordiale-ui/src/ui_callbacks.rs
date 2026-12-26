@@ -651,6 +651,7 @@ pub(crate) fn register_navigation_callbacks(
             ui.set_upload_confirm_loading(false);
             ui.set_upload_confirm_ready(false);
             upload_prefs::reset(&ui);
+            reset_display_prefs(&ui);
             ui.set_screen("connect".into());
             ui.set_connection_destination("".into());
             ui.set_status_kind("".into());
@@ -1796,7 +1797,8 @@ pub(crate) fn register_notification_callbacks(
                         .then(|| DateFormat::ALL[index.min(DateFormat::ALL.len() - 1)]),
                 },
             );
-            let _ = tx_for_prefs.send(WorkerCommand::SaveDisplayPrefs(prefs));
+            let session = current_prefs_session();
+            let _ = tx_for_prefs.send(WorkerCommand::SaveDisplayPrefs(prefs, session));
         }
     });
 

@@ -433,7 +433,8 @@ enum WorkerCommand {
     Foreground(bool),
     /// The app is quitting: tells Grappa, then signals `done`.
     Quit(std::sync::mpsc::Sender<()>),
-    SaveDisplayPrefs(DisplayPrefs),
+    /// The number is the preference session of the screen that was used.
+    SaveDisplayPrefs(DisplayPrefs, u64),
     SaveAccountLanguage(persistence::Language),
     LoadNotificationPrefs,
     EditNotificationPrefs(NotificationEdit),
@@ -2791,11 +2792,13 @@ async fn run_worker(
                     Some(WorkerCommand::SaveNotificationPrefs(toggles)) => {
                         handle_save_notification_prefs(&mut state, &ui, toggles).await;
                     }
-                    Some(WorkerCommand::SaveDisplayPrefs(prefs)) => {
-                        if let Some(bold) = prefs.bold_mentions {
+                    Some(WorkerCommand::SaveDisplayPrefs(prefs, session)) => {
+                        // After a sign-out the renderer keeps the default.
+                        let bold = prefs.bold_mentions;
+                        if let Some(bold) = bold.filter(|_| prefs_session_matches(session)) {
                             BOLD_MENTIONS.store(bold, std::sync::atomic::Ordering::Relaxed);
                         }
-                        handle_save_display_prefs(&state, &ui, prefs).await;
+                        handle_save_display_prefs(&state, &ui, prefs, session).await;
                         if let Some(key) = state.windows.current_channel.clone() {
                             push_members_update(&state, &ui, &key);
                         }
@@ -3958,7 +3961,10 @@ async fn finish_connect(
             let prefs_session = begin_prefs_session();
             // The values of an earlier account must not stay. The two upload
             // reads run apart, so they do not wait for the other preferences.
-            let _ = ui.upgrade_in_event_loop(|ui| upload_prefs::reset(&ui));
+            let _ = ui.upgrade_in_event_loop(|ui| {
+                upload_prefs::reset(&ui);
+                reset_display_prefs(&ui);
+            });
             tokio::spawn(upload_prefs::load(
                 prefs_client.clone(),
                 prefs_token.clone(),
@@ -3976,12 +3982,15 @@ async fn finish_connect(
                     language_choices,
                 )
                 .await;
-                if let Ok(prefs) = prefs_client.fetch_display_prefs(&prefs_token).await {
-                    let _ = ui_for_prefs.upgrade_in_event_loop(move |ui| {
-                        if prefs_session_matches(prefs_session) {
-                            apply_display_prefs(&ui, &prefs);
-                        }
-                    });
+                match prefs_client.fetch_display_prefs(&prefs_token).await {
+                    Ok(prefs) => {
+                        let _ = ui_for_prefs.upgrade_in_event_loop(move |ui| {
+                            apply_session_display_prefs(&ui, prefs_session, &prefs);
+                        });
+                    }
+                    Err(err) => {
+                        persistence::log_line(&format!("display prefs fetch failed: {err:?}"));
+                    }
                 }
                 load_picker_aliases(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session)
                     .await;
@@ -7996,11 +8005,12 @@ async fn handle_save_display_prefs(
     state: &WorkerState,
     ui: &slint::Weak<AppWindow>,
     prefs: DisplayPrefs,
+    session: u64,
 ) {
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
-    if prefs.date_format.is_some() {
+    if prefs.date_format.is_some() && prefs_session_matches(session) {
         dates::set_format(prefs.date_format);
     }
     let Err(err) = client.update_display_prefs(token, &prefs).await else {
@@ -8010,6 +8020,10 @@ async fn handle_save_display_prefs(
     let kind = display_prefs_error_key(err.status().map(|status| status.as_u16()));
     let stored = client.fetch_display_prefs(token).await.ok();
     let _ = ui.upgrade_in_event_loop(move |ui| {
+        // The account that saved can be gone.
+        if !prefs_session_matches(session) {
+            return;
+        }
         if let Some(stored) = stored {
             apply_display_prefs(&ui, &stored);
         }
@@ -10563,26 +10577,35 @@ fn local_timestamp(payload: &Value) -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
+/// Forgets the display preferences of an account. The controls stay in the
+/// loading state until a response applies.
+pub(crate) fn reset_display_prefs(ui: &AppWindow) {
+    ui.set_display_prefs_loaded(false);
+    show_display_prefs(ui, &DisplayPrefs::default());
+}
+
 fn apply_display_prefs(ui: &AppWindow, prefs: &DisplayPrefs) {
-    if let Some(bold) = prefs.bold_mentions {
-        BOLD_MENTIONS.store(bold, std::sync::atomic::Ordering::Relaxed);
-    }
+    show_display_prefs(ui, prefs);
     ui.set_display_prefs_loaded(true);
-    if let Some(value) = prefs.colored_nicklist {
-        ui.set_pref_colored_nicklist(value);
+}
+
+/// Applies a response only while the session that asked for it is current.
+fn apply_session_display_prefs(ui: &AppWindow, session: u64, prefs: &DisplayPrefs) {
+    if prefs_session_matches(session) {
+        apply_display_prefs(ui, prefs);
     }
-    if let Some(value) = prefs.show_bottom_bar {
-        ui.set_pref_show_bottom_bar(value);
-    }
-    if let Some(value) = prefs.strip_formatting {
-        ui.set_pref_strip_formatting(value);
-    }
-    if let Some(value) = prefs.show_event_badge {
-        ui.set_pref_show_event_badge(value);
-    }
-    if let Some(value) = prefs.bold_mentions {
-        ui.set_pref_bold_mentions(value);
-    }
+}
+
+/// Shows the display preferences on screen and in the renderer. An absent
+/// field takes its default, never the value shown before.
+fn show_display_prefs(ui: &AppWindow, prefs: &DisplayPrefs) {
+    let bold = prefs.bold_mentions.unwrap_or(true);
+    BOLD_MENTIONS.store(bold, std::sync::atomic::Ordering::Relaxed);
+    ui.set_pref_bold_mentions(bold);
+    ui.set_pref_colored_nicklist(prefs.colored_nicklist.unwrap_or(true));
+    ui.set_pref_show_bottom_bar(prefs.show_bottom_bar.unwrap_or(true));
+    ui.set_pref_strip_formatting(prefs.strip_formatting.unwrap_or(false));
+    ui.set_pref_show_event_badge(prefs.show_event_badge.unwrap_or(true));
     // Absent means the server default; the selector shows `auto` without
     // marking it as the user's choice.
     dates::set_format(prefs.date_format);

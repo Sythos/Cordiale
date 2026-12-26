@@ -342,6 +342,10 @@ mod tests {
 
     #[test]
     fn an_absent_preference_is_auto() {
+        // A preference reset in another test writes the same global format.
+        let _guard = crate::tests::PREFS_SESSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         set_format(None);
         assert_eq!(current_format(), DateFormat::Auto);
         set_format(Some(DateFormat::Ymd));

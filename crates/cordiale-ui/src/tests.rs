@@ -5888,7 +5888,7 @@ fn response_after_logout_is_ignored() {
 
 /// Each test that starts a preference session holds this lock, so parallel
 /// tests cannot change the global counter.
-static PREFS_SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static PREFS_SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn prefs_session_counter_and_loaded_session_follow_login_and_logout() {
@@ -23346,4 +23346,117 @@ fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
     refresh(&bad_url, second);
     assert_eq!(ui.get_admin_users().row_count(), 0);
     assert!(ui.get_admin_refresh_error().contains("users"));
+}
+
+/// Every field away from its default. The date format is `auto`, so the date
+/// format of the parallel tests does not change.
+fn changed_display_prefs() -> DisplayPrefs {
+    DisplayPrefs {
+        colored_nicklist: Some(false),
+        show_bottom_bar: Some(false),
+        strip_formatting: Some(true),
+        show_event_badge: Some(false),
+        bold_mentions: Some(false),
+        date_format: Some(DateFormat::Auto),
+    }
+}
+
+fn default_shown_display_prefs() -> DisplayPrefs {
+    DisplayPrefs {
+        colored_nicklist: Some(true),
+        show_bottom_bar: Some(true),
+        strip_formatting: Some(false),
+        show_event_badge: Some(true),
+        bold_mentions: Some(true),
+        date_format: None,
+    }
+}
+
+/// The values on screen and in the renderer, as one preference object.
+fn shown_display_prefs(ui: &AppWindow) -> DisplayPrefs {
+    assert_eq!(
+        BOLD_MENTIONS.load(std::sync::atomic::Ordering::Relaxed),
+        ui.get_pref_bold_mentions()
+    );
+    assert_eq!(ui.get_pref_date_format_index(), 0);
+    DisplayPrefs {
+        colored_nicklist: Some(ui.get_pref_colored_nicklist()),
+        show_bottom_bar: Some(ui.get_pref_show_bottom_bar()),
+        strip_formatting: Some(ui.get_pref_strip_formatting()),
+        show_event_badge: Some(ui.get_pref_show_event_badge()),
+        bold_mentions: Some(ui.get_pref_bold_mentions()),
+        date_format: ui.get_pref_date_format_set().then_some(DateFormat::Auto),
+    }
+}
+
+#[test]
+fn display_preferences_never_cross_accounts() {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_notification_callbacks(&ui, &tx);
+
+    // Account A: a complete response.
+    let a = begin_prefs_session();
+    reset_display_prefs(&ui);
+    assert!(!ui.get_display_prefs_loaded());
+    apply_session_display_prefs(&ui, a, &changed_display_prefs());
+    assert!(ui.get_display_prefs_loaded());
+    assert_eq!(shown_display_prefs(&ui), changed_display_prefs());
+
+    // Account B signs in. Its response is delayed or fails.
+    let b = begin_prefs_session();
+    reset_display_prefs(&ui);
+    assert!(!ui.get_display_prefs_loaded());
+    assert_eq!(shown_display_prefs(&ui), default_shown_display_prefs());
+
+    // A late response of A changes nothing.
+    apply_session_display_prefs(&ui, a, &changed_display_prefs());
+    assert!(!ui.get_display_prefs_loaded());
+    assert_eq!(shown_display_prefs(&ui), default_shown_display_prefs());
+
+    // A partial response of B: the absent fields have their defaults.
+    let partial = DisplayPrefs {
+        colored_nicklist: Some(false),
+        ..DisplayPrefs::default()
+    };
+    apply_session_display_prefs(&ui, b, &partial);
+    let expected = DisplayPrefs {
+        colored_nicklist: Some(false),
+        ..default_shown_display_prefs()
+    };
+    assert!(ui.get_display_prefs_loaded());
+    assert_eq!(shown_display_prefs(&ui), expected);
+
+    // The response of A arrives after the response of B.
+    apply_session_display_prefs(&ui, a, &changed_display_prefs());
+    assert_eq!(shown_display_prefs(&ui), expected);
+
+    // No reset and no response saves a value.
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn sign_out_resets_the_display_preferences() {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &tx, &history, &usage);
+    apply_session_display_prefs(&ui, begin_prefs_session(), &changed_display_prefs());
+
+    ui.invoke_disconnect_requested();
+
+    assert!(!ui.get_display_prefs_loaded());
+    assert_eq!(shown_display_prefs(&ui), default_shown_display_prefs());
+    // The sign-out saves no preference.
+    assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Disconnect)));
+    assert!(rx.try_recv().is_err());
 }

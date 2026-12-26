@@ -8001,26 +8001,31 @@ export component AppWindow inherits Window {
                 CheckBox {
                     text: @tr("Colored nicklist");
                     checked <=> pref-colored-nicklist;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(0); }
                 }
                 CheckBox {
                     text: @tr("Bold mentions");
                     checked <=> pref-bold-mentions;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(1); }
                 }
                 CheckBox {
                     text: @tr("Strip formatting");
                     checked <=> pref-strip-formatting;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(2); }
                 }
                 CheckBox {
                     text: @tr("Show event badge");
                     checked <=> pref-show-event-badge;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(3); }
                 }
                 CheckBox {
                     text: @tr("Show bottom bar");
                     checked <=> pref-show-bottom-bar;
+                    enabled: display-prefs-loaded;
                     toggled => { display-prefs-changed(4); }
                 }
                 HorizontalLayout {
@@ -8039,6 +8044,7 @@ export component AppWindow inherits Window {
                             @tr("Year-month-day ({})", date-format-examples[3])
                         ];
                         current-index <=> pref-date-format-index;
+                        enabled: display-prefs-loaded;
                         horizontal-stretch: 0;
                         min-width: 220px;
                         selected => {
