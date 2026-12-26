@@ -64,8 +64,22 @@ const TARGET_COMMANDS: &[&str] = &["msg", "query", "notice", "squery", "m", "pri
 /// Commands that send a raw line to the server.
 const RAW_COMMANDS: &[&str] = &["quote", "raw"];
 
+/// True when `text` is a command that sends a raw line to the server. A
+/// double slash line is text, not a command.
+pub fn is_raw_command(text: &str) -> bool {
+    let Some(command) = text.trim().strip_prefix('/') else {
+        return false;
+    };
+    command.split_whitespace().next().is_some_and(|first| {
+        RAW_COMMANDS
+            .iter()
+            .any(|raw| first.eq_ignore_ascii_case(raw))
+    })
+}
+
 /// True when `text` is a command that can carry a password or another
 /// secret. A pairing link, a pairing code and a channel key are secrets too.
+/// A raw command can carry any of them, so every raw command counts.
 /// Such an entry never goes to the history file. Plain text is never
 /// a secret here: only a line that starts with a slash can be a command.
 pub fn contains_secret(text: &str) -> bool {
@@ -76,11 +90,15 @@ pub fn contains_secret(text: &str) -> bool {
         // A double slash sends the line as text.
         return false;
     }
+    if is_raw_command(text) {
+        return true;
+    }
     let words: Vec<String> = command
         .split_whitespace()
         .map(str::to_ascii_lowercase)
         .collect();
-    let is_secret_word = |word: &String| SECRET_WORDS.contains(&word.as_str());
+    // A colon can start the last IRC parameter.
+    let is_secret_word = |word: &String| SECRET_WORDS.contains(&word.trim_start_matches(':'));
     let Some(first) = words.first() else {
         return false;
     };
@@ -88,7 +106,7 @@ pub fn contains_secret(text: &str) -> bool {
     if is_secret_word(first) {
         return true;
     }
-    if SERVICE_NAMES.contains(&first.as_str()) || RAW_COMMANDS.contains(&first.as_str()) {
+    if SERVICE_NAMES.contains(&first.as_str()) {
         return rest.iter().any(is_secret_word);
     }
     if TARGET_COMMANDS.contains(&first.as_str()) {
@@ -255,6 +273,24 @@ impl InputHistoryStore {
             .filter(|list| !list.entries.is_empty())
             .collect();
         Ok(lists)
+    }
+
+    /// Writes the file again when it holds content that [`Self::load`] drops,
+    /// so an old secret does not stay on the device. Nothing is written when
+    /// the read fails. Call this before a writer uses the file.
+    pub fn remove_dropped_entries(&self) -> io::Result<()> {
+        let file = StoredFile {
+            lists: self.load()?,
+        };
+        let stored = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if serde_json::to_vec(&file).map_err(io::Error::other)? == stored {
+            return Ok(());
+        }
+        self.save(&file.lists)
     }
 
     /// Replaces the file with `lists`. No list removes the file.
@@ -688,6 +724,7 @@ mod tests {
             return;
         }
         assert!(store.load().is_err());
+        assert!(store.remove_dropped_entries().is_err());
         assert!(store.entries("a", "libera", "#rust").is_err());
         assert!(store.forget_account("a").is_err());
         assert!(store
@@ -719,6 +756,38 @@ mod tests {
             Some("entry 19")
         );
         assert_eq!(loaded[0].entries[0], "entry 4");
+    }
+
+    #[test]
+    fn old_raw_commands_are_removed_from_the_file() {
+        let (_dir, path) = scratch_path("raw");
+        let store = InputHistoryStore::at(path.clone());
+        store
+            .save(&[
+                list("a", "#rust", &["one", "/raw JOIN #room fake-key"]),
+                list("a", "#go", &["/QUOTE  MODE #room +k fake-key"]),
+                list("b", "#rust", &["//raw is text"]),
+            ])
+            .expect("save");
+        store.remove_dropped_entries().expect("rewrite");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("fake-key"));
+        assert_eq!(
+            store.load().expect("load"),
+            [
+                list("a", "#rust", &["one"]),
+                list("b", "#rust", &["//raw is text"])
+            ]
+        );
+        // A file with raw commands only is removed.
+        store
+            .save(&[list("a", "#rust", &["/raw PASS fake-password"])])
+            .expect("save");
+        store.remove_dropped_entries().expect("rewrite");
+        assert!(!path.exists());
+        store
+            .remove_dropped_entries()
+            .expect("a missing file is fine");
     }
 
     #[test]
@@ -795,6 +864,13 @@ mod tests {
             "/mode #rust +k key",
             "/MODE #rust +nk key",
             "/mode #rust +lk 5 key",
+            "/msg NickServ :IDENTIFY fake-password",
+            "/raw JOIN #room fake-key",
+            "  /RAW   JOIN   #room   fake-key",
+            "/quote MODE #room +k fake-key",
+            "/Quote PRIVMSG NickServ :IDENTIFY fake-password",
+            "/ quote PASS :fake-password",
+            "/raw WHOIS alice",
         ] {
             assert!(contains_secret(text), "{text}");
         }
@@ -807,6 +883,10 @@ mod tests {
             "/e2e join",
             "/e2e devices",
             "//identify",
+            "//raw JOIN #room fake-key",
+            "  //quote PASS fake-password",
+            "/rawr JOIN",
+            "raw JOIN #room fake-key",
             "/",
             "",
             "/mode #rust +k",

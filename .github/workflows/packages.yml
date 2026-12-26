@@ -188,7 +188,7 @@ jobs:
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: |
           $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
-          cargo build --release --package cordiale-ui --target "${{ matrix.target }}" --features hw-decode
+          cargo build --locked --release --package cordiale-ui --target "${{ matrix.target }}" --features hw-decode
           if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
           }
@@ -199,7 +199,7 @@ jobs:
           matrix.target != 'aarch64-unknown-linux-gnu' &&
           steps.win_hw_build.outcome != 'success'
         shell: bash
-        run: cargo build --release --package cordiale-ui --target "${{ matrix.target }}"
+        run: cargo build --locked --release --package cordiale-ui --target "${{ matrix.target }}"
 
       - name: Report hardware decoding fallback
         if: >-
@@ -213,7 +213,7 @@ jobs:
       - name: Build release binary (cross, aarch64 Linux)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         shell: bash
-        run: cross build --release --package cordiale-ui --target "${{ matrix.target }}"
+        run: cross build --locked --release --package cordiale-ui --target "${{ matrix.target }}"
 
       - name: Verify Windows GUI subsystem
         if: runner.os == 'Windows'

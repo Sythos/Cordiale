@@ -3232,6 +3232,7 @@ export component AppWindow inherits Window {
     // Grappa's push notifications (`/me/settings/notification-prefs`),
     // read when Settings > Notifications opens.
     in property <bool> notify-prefs-loaded: false;
+    in property <bool> notify-prefs-failed: false;
     in-out property <bool> notify-channel-mentions: true;
     in-out property <bool> notify-channel-all: false;
     in-out property <bool> notify-private-all: true;
@@ -8550,8 +8551,17 @@ export component AppWindow inherits Window {
                     text: @tr("Push notifications Grappa sends to your devices (such as Cicchetto on a phone) while none of them is in use.");
                     wrap: word-wrap;
                 }
-                if !notify-prefs-loaded : Text {
+                if !notify-prefs-loaded && !notify-prefs-failed : Text {
                     text: @tr("Loading…");
+                }
+                if !notify-prefs-loaded && notify-prefs-failed : Text {
+                    text: @tr("Could not load the notification settings.");
+                    wrap: word-wrap;
+                }
+                if !notify-prefs-loaded && notify-prefs-failed : CompactButton {
+                    text: @tr("Retry");
+                    a11y-label: @tr("Retry");
+                    clicked => { notification-prefs-requested(); }
                 }
                 if notify-prefs-loaded : VerticalLayout {
                     spacing: 6px;

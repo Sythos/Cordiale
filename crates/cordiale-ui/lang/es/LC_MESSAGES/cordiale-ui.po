@@ -2605,6 +2605,10 @@ msgid "Could not load the server messages. Live messages may still arrive."
 msgstr "No se pudieron cargar los mensajes del servidor. Los mensajes en directo aún pueden llegar."
 
 msgctxt "AppWindow"
+msgid "Could not load the notification settings."
+msgstr "No se pudieron cargar los ajustes de notificaciones."
+
+msgctxt "AppWindow"
 msgid "Could not load the history."
 msgstr "No se pudo cargar el historial."
 

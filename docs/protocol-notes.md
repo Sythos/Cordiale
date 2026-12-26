@@ -1156,14 +1156,13 @@ aggiunta/rimozione (nessun endpoint diff, quindi si rilegge sempre lo
 stato attuale prima di scrivere).
 
 **Perform** (per-rete) — `GET/PUT /networks/:slug/perform`, body
-`{perform_list?, oper_pass?}` (`oper_pass` write-only, vuoto = invariato;
-una chiave legacy `nickserv_pass` nel body riceve `410 Gone` lato
-server). **Semplificazione consapevole**: Cordiale tratta `perform_list`
-come una singola stringa via un `LineEdit` (Slint non ha, verificato,
-un widget multi-riga usato altrove in questo progetto), non un editor
-multi-riga — l'utente deve separare i comandi con `;` o secondo il
-formato che Grappa effettivamente accetta, non confermato riga per riga.
-`oper_pass` non esposto in UI per ora (dato sensibile, scope minimo).
+`{perform_list?, oper_pass?}` (`oper_pass` write-only, omesso = invariato,
+e una chiave legacy `nickserv_pass` nel body riceve `410 Gone` lato
+server). In Cordiale l'editor è un `TextEdit` multi-riga, con un comando
+IRC per riga. Il testo, a capo compresi, è inviato senza modifiche come
+unica stringa `perform_list` tramite la `PUT` della rete selezionata.
+`oper_pass` non è esposto in UI (dato sensibile, scope minimo) e Cordiale
+non lo invia mai.
 
 **Watchlist di presenza** (per-rete, REST) — `POST /networks/:slug/notify
 {nicks: [string]}`, `DELETE /networks/:slug/notify/:nick`. **Nessun
