@@ -235,6 +235,7 @@ fn handle_admin_feed(
                 serde_json::from_value::<cordiale_core::admin::AdminOverview>(frame.payload.clone())
             {
                 let text = admin_overview_text(&overview);
+                state.panels.admin_loads.live_overview = Some(text.clone());
                 post_admin_reply(ui, state.conn.security_session, move |ui| {
                     ui.set_admin_overview_text(text.into());
                 });
@@ -4931,6 +4932,7 @@ fn handle_notify_list(
         return;
     };
     state.networks.notify_lists = lists;
+    state.networks.notify_lists_received = true;
     push_notify_nicks(state, ui);
 }
 

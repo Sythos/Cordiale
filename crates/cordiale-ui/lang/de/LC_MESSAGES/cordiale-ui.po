@@ -377,6 +377,10 @@ msgid "Other downloads are in progress. Open {} again later."
 msgstr "Andere Downloads laufen. Öffne {} später erneut."
 
 msgctxt "AppWindow"
+msgid "The encrypted file {} could not be saved."
+msgstr "Die verschlüsselte Datei {} konnte nicht gespeichert werden."
+
+msgctxt "AppWindow"
 msgid "The SAS codes match. This contact is verified."
 msgstr "Die SAS-Codes stimmen überein. Dieser Kontakt ist verifiziert."
 
@@ -1571,6 +1575,22 @@ msgstr "Keine Verbindung: Der Server hat die Anfrage zur Beobachtungsliste nicht
 msgctxt "AppWindow"
 msgid "The server refused the watchlist request."
 msgstr "Der Server hat die Anfrage zur Beobachtungsliste abgelehnt."
+
+msgctxt "AppWindow"
+msgid "Waiting for the watch list from the server."
+msgstr "Warten auf die Beobachtungsliste vom Server."
+
+msgctxt "AppWindow"
+msgid "The watch list is empty."
+msgstr "Die Beobachtungsliste ist leer."
+
+msgctxt "AppWindow"
+msgid "Could not add {} to the watch list on {}."
+msgstr "{} konnte nicht zur Beobachtungsliste auf {} hinzugefügt werden."
+
+msgctxt "AppWindow"
+msgid "Could not remove {} from the watch list on {}."
+msgstr "{} konnte nicht von der Beobachtungsliste auf {} entfernt werden."
 
 msgctxt "AppWindow"
 msgid "Zoom out"
@@ -3385,6 +3405,14 @@ msgid "Couldn't save the profile."
 msgstr "Das Profil konnte nicht gespeichert werden."
 
 msgctxt "AppWindow"
+msgid "Couldn't load the profile. Select the network again to retry."
+msgstr "Das Profil konnte nicht geladen werden. Wähle das Netzwerk erneut aus, um es noch einmal zu versuchen."
+
+msgctxt "AppWindow"
+msgid "Loading the profile…"
+msgstr "Profil wird geladen…"
+
+msgctxt "AppWindow"
 msgid "Avatar updated."
 msgstr "Avatar aktualisiert."
 
@@ -4974,3 +5002,15 @@ msgstr "Der Name des IRC-Servers wurde nicht gefunden"
 msgctxt "AppWindow"
 msgid "The connection was closed"
 msgstr "Die Verbindung wurde geschlossen"
+
+msgctxt "AppWindow"
+msgid "The file is encrypted end to end."
+msgstr "Die Datei ist Ende-zu-Ende-verschlüsselt."
+
+msgctxt "AppWindow"
+msgid "The file is not encrypted end to end."
+msgstr "Die Datei ist nicht Ende-zu-Ende-verschlüsselt."
+
+msgctxt "AppWindow"
+msgid "The destination changed, so {} was not sent. Attach it again."
+msgstr "Das Ziel hat sich geändert, daher wurde {} nicht gesendet. Hänge die Datei erneut an."

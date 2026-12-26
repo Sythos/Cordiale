@@ -107,6 +107,45 @@ files 0600), and a settings or servers file that no longer parses is kept as
 `.corrupt` instead of being overwritten. The log is capped at 1 MiB with one
 rotated copy (`cordiale.log.1`).
 
+Cordiale saves your input history in `input_history.json`, in the local data
+folder:
+
+- Linux: `~/.local/share/cordiale` (or `$XDG_DATA_HOME/cordiale`)
+- Windows: `%LOCALAPPDATA%\Cordiale`
+- macOS: `~/Library/Application Support/cordiale`
+
+If the copy of an old `~/.cordiale` folder fails, the file is in that folder.
+The file is local JSON, and Cordiale does not encrypt it. It contains the
+server URL, the account name, the network names and the text that you submit.
+
+- The compose box saves input only from joined channels, not from queries or
+  server windows. This includes the plain text of messages that you send to an
+  encrypted channel.
+- The Services console saves the commands that the server accepts. It does not
+  save a command that is equal to the last one.
+- Each list keeps a maximum of 16 entries. Each account, network and channel
+  (or service) has its own list.
+
+A normal close of Cordiale keeps the file. A sign-out removes the channel and
+Services console lists of the current account, and keeps the lists of other
+accounts. "Disconnect", "Switch account", `/quit` and a session that the server
+ends are sign-outs. A sign-out does not remove `input_history.json.corrupt`,
+the copy of a damaged file. If Cordiale cannot read or write the file, the
+entries can stay on disk.
+
+**Do not rely on the filter to remove every secret.** The compose box skips
+only these lines:
+
+- known secret commands, such as `/oper` or `/identify`
+- commands to a service, `/quote` or `/raw` with a known secret word, such as
+  `/msg NickServ identify`
+- `/e2e join`, `/e2e code`, `/join` with a key and `/mode` with `+k`
+- lines that start with one of your aliases
+
+The Services console skips a command that contains a known secret word. For
+example, the history keeps a password that you type as normal text. The exact
+rules are in [`docs/protocol-notes.md`](docs/protocol-notes.md).
+
 Settings > Themes lists Grappa's theme gallery, including the irssi-derived
 `irssi-dark` and `sux`, each shown with its color set. Picking one makes it
 the account's active theme on Grappa (`PUT /me/theme`) and restyles Cordiale:
@@ -275,10 +314,9 @@ Cordiale also covers:
   HEVC, VP9 and AV1 video on the hardware of the computer. The release
   packages get this feature as follows:
   - Windows x64 and ARM64: D3D11VA or DXVA2, with FFmpeg linked statically.
-  - macOS x64 and ARM64: VideoToolbox, with FFmpeg linked statically.
   - Linux: no hardware decoding and no FFmpeg.
 
-  If the hardware build of a Windows or macOS package fails, that package uses
+  If the hardware build of a Windows package fails, that package uses
   software decoding only and does not link FFmpeg. If the hardware cannot
   decode a video or stops during playback, the player uses the Rust decoder.
   A file that can't be decoded shows an error message. A video whose sound

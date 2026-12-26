@@ -112,7 +112,7 @@ pub(crate) async fn run_theme_copy(
 }
 
 /// Body of the `WorkerCommand::AdminRefresh` arm of `run_worker`.
-pub(crate) async fn run_admin_refresh(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
+pub(crate) fn run_admin_refresh(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
     // The live feed needs a full web session, like the
     // rest of /admin; a refused join just leaves it empty.
     let topic = cordiale_core::admin::ADMIN_EVENTS_TOPIC.to_string();
@@ -121,8 +121,8 @@ pub(crate) async fn run_admin_refresh(state: &mut WorkerState, ui: &slint::Weak<
             session.join_topic(topic, false);
         }
     }
-    handle_admin_refresh(state, ui).await;
-    handle_admin_uploads_refresh(state, ui, None).await;
+    handle_admin_refresh(state, ui, false);
+    handle_admin_uploads_refresh(state, false, None);
 }
 
 /// Body of the `WorkerCommand::AdminCredentialBind` arm of `run_worker`.
@@ -232,7 +232,7 @@ pub(crate) async fn run_admin_featured_add(
             },
         )
         .await;
-        push_admin_featured(state, ui, &network_id).await;
+        load_admin_network(state, &network_id, true);
     }
 }
 
@@ -254,7 +254,7 @@ pub(crate) async fn run_admin_featured_set(
         },
     )
     .await;
-    push_admin_featured(state, ui, &network_id).await;
+    load_admin_network(state, &network_id, true);
 }
 
 /// Body of the `WorkerCommand::AdminFeaturedDelete` arm of `run_worker`.
@@ -273,7 +273,7 @@ pub(crate) async fn run_admin_featured_delete(
         },
     )
     .await;
-    push_admin_featured(state, ui, &network_id).await;
+    load_admin_network(state, &network_id, true);
 }
 
 /// Body of the `WorkerCommand::AdminServerAdd` arm of `run_worker`.
@@ -298,7 +298,7 @@ pub(crate) async fn run_admin_server_add(
                 },
             )
             .await;
-            push_admin_servers(state, ui, &network_id).await;
+            load_admin_network(state, &network_id, true);
         }
         _ => {
             let _ = ui.upgrade_in_event_loop(|ui| {
@@ -324,7 +324,7 @@ pub(crate) async fn run_admin_server_delete(
         },
     )
     .await;
-    push_admin_servers(state, ui, &network_id).await;
+    load_admin_network(state, &network_id, true);
 }
 
 /// Body of the `WorkerCommand::AdminSettingsSave` arm of `run_worker`.
@@ -336,7 +336,7 @@ pub(crate) async fn run_admin_settings_save(
     match admin_settings_body(&form, state.panels.admin_settings.as_ref()) {
         Some(settings) => {
             handle_admin_write(state, ui, AdminWrite::UpdateSettings(settings)).await;
-            handle_admin_settings_load(state, ui).await;
+            handle_admin_settings_load(state, true);
         }
         None => {
             let _ = ui.upgrade_in_event_loop(|ui| {
@@ -640,58 +640,78 @@ pub(crate) async fn run_perform_save(state: &mut WorkerState, text: String) {
     }
 }
 
-/// Body of the `WorkerCommand::NotifyAdd` arm of `run_worker`.
+/// Body of the `WorkerCommand::NotifyAdd` arm of `run_worker`. Returns
+/// whether Grappa accepted it, or `None` for an earlier session.
 pub(crate) async fn run_notify_add(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    target: NotifyTarget,
     nick: String,
-) {
-    if let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) {
-        let network_id = state.networks.network_ids.get(network).copied();
-        if client
-            .add_notify_nicks(token, network, vec![nick.clone()])
-            .await
-            .is_ok()
-        {
-            if let Some(network_id) = network_id {
-                let nicks = state.networks.notify_lists.entry(network_id).or_default();
-                if !nicks.contains(&nick) {
-                    nicks.push(nick);
-                }
+) -> Option<bool> {
+    if target.session != state.conn.security_session {
+        return None;
+    }
+    let result = match (&state.conn.client, &state.conn.token) {
+        (Some(client), Some(token)) => Some(
+            client
+                .add_notify_nicks(token, &target.network, vec![nick.clone()])
+                .await,
+        ),
+        _ => None,
+    };
+    if let Some(Err(err)) = &result {
+        persistence::log_line(&format!("watchlist add failed: {err:?}"));
+    }
+    let accepted = matches!(result, Some(Ok(())));
+    if accepted {
+        if let Some(network_id) = state.networks.network_ids.get(&target.network) {
+            let nicks = state.networks.notify_lists.entry(*network_id).or_default();
+            if !nicks.contains(&nick) {
+                nicks.push(nick.clone());
             }
         }
     }
     push_notify_nicks(state, ui);
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        show_notify_result(&ui, &target, true, &nick, accepted);
+    });
+    Some(accepted)
 }
 
-/// Body of the `WorkerCommand::NotifyRemove` arm of `run_worker`.
+/// Body of the `WorkerCommand::NotifyRemove` arm of `run_worker`. Returns
+/// like `run_notify_add`.
 pub(crate) async fn run_notify_remove(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    target: NotifyTarget,
     nick: String,
-) {
-    if let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) {
-        let network_id = state.networks.network_ids.get(network).copied();
-        if client
-            .remove_notify_nick(token, network, &nick)
-            .await
-            .is_ok()
-        {
-            if let Some(nicks) = network_id.and_then(|id| state.networks.notify_lists.get_mut(&id))
-            {
-                nicks.retain(|existing| existing != &nick);
-            }
+) -> Option<bool> {
+    if target.session != state.conn.security_session {
+        return None;
+    }
+    let result = match (&state.conn.client, &state.conn.token) {
+        (Some(client), Some(token)) => Some(
+            client
+                .remove_notify_nick(token, &target.network, &nick)
+                .await,
+        ),
+        _ => None,
+    };
+    if let Some(Err(err)) = &result {
+        persistence::log_line(&format!("watchlist remove failed: {err:?}"));
+    }
+    let accepted = matches!(result, Some(Ok(())));
+    if accepted {
+        let network_id = state.networks.network_ids.get(&target.network);
+        if let Some(nicks) = network_id.and_then(|id| state.networks.notify_lists.get_mut(id)) {
+            nicks.retain(|existing| existing != &nick);
         }
     }
     push_notify_nicks(state, ui);
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        show_notify_result(&ui, &target, false, &nick, accepted);
+    });
+    Some(accepted)
 }
 
 /// Body of the `WorkerCommand::WatchPatternAdd` arm of `run_worker`.

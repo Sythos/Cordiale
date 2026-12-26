@@ -23,8 +23,8 @@
 fn main() {
     // The fourth version component Cordiale reports to Grappa in its
     // User-Agent (issue #102): the GitHub Actions run ID the packaging
-    // workflows export as `BUILD_ID`, the same value NSIS and Info.plist
-    // record. Local and CI check builds have none and report `0`.
+    // workflows export as `BUILD_ID`, the same value the NSIS installer
+    // records. Local and CI check builds have none and report `0`.
     println!("cargo:rerun-if-env-changed=BUILD_ID");
     let build_id = match std::env::var("BUILD_ID") {
         Ok(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => id,

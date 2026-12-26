@@ -161,8 +161,8 @@ fn the_upload_popup_is_encrypted_only_in_an_open_locked_query() {
         for (query, locked) in [(true, true), (false, true), (true, false), (false, false)] {
             ui.set_current_query(query);
             ui.set_current_query_locked(locked);
-            confirm_and_attach(&ui, &tx, path.clone());
             let encrypted = query && locked;
+            attach_to(&ui, &tx, path.clone(), test_target("bob", encrypted));
             assert!(ui.get_upload_confirm_open());
             assert_eq!(ui.get_upload_confirm_e2e(), encrypted);
             assert!(!ui.get_upload_confirm_ready());
@@ -206,7 +206,7 @@ fn a_text_only_channel_refuses_a_file_before_the_copy() {
         ui.set_current_query_peer_nick("#chan".into());
         ui.set_status_kind("".into());
         assert!(refuse_text_only_upload(&ui));
-        confirm_and_attach(&ui, &tx, path.clone());
+        attach_to(&ui, &tx, path.clone(), test_target("#chan", true));
         assert_eq!(ui.get_status_kind(), "e2e-file-text-only");
         assert!(!ui.get_upload_confirm_open());
         assert!(rx.try_recv().is_err());
@@ -216,7 +216,7 @@ fn a_text_only_channel_refuses_a_file_before_the_copy() {
     ui.set_upload_confirm_state("confirmed".into());
     ui.set_current_query_peer_nick("bob".into());
     assert!(!refuse_text_only_upload(&ui));
-    confirm_and_attach(&ui, &tx, path.clone());
+    attach_to(&ui, &tx, path.clone(), test_target("bob", true));
     assert!(matches!(rx.try_recv(), Ok(WorkerCommand::AttachFile(..))));
 }
 
@@ -228,10 +228,10 @@ fn upload_read_error() -> cordiale_core::client::GrappaClientError {
 /// starts at once must carry `lifetime`.
 fn attach_asks_first(ui: &AppWindow, path: &std::path::Path, lifetime: Option<i64>) -> bool {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    confirm_and_attach(ui, &tx, path.to_path_buf());
+    attach_to(ui, &tx, path.to_path_buf(), test_target("#chan", false));
     let asked = ui.get_upload_confirm_open();
     match rx.try_recv() {
-        Ok(WorkerCommand::AttachFile(_, options)) => {
+        Ok(WorkerCommand::AttachFile(_, options, _)) => {
             assert!(!asked);
             assert_eq!(options.expire, lifetime);
         }
@@ -318,11 +318,12 @@ async fn attach_in_locked_window(
         "libera".to_string(),
         cordiale_core::e2e_engine::locked_label(name),
     ));
+    let target = attach_target(state).expect("destination");
     handle_attach_file(
         state,
         &slint::Weak::<AppWindow>::default(),
         reviewed_file::ReviewedFile::unreviewed(path),
-        upload_options(0, false),
+        (upload_options(0, false), target),
         (worker, Arc::default()),
     )
     .await;
@@ -380,16 +381,18 @@ fn only_send_starts_an_upload() {
     let file = reviewed_file::ReviewedFile::unreviewed(path.clone());
     let options = upload_options(3, true);
     // Send hands the pending file and the chosen options to the worker.
-    match upload_command(Some(file.clone()), options, true) {
-        Some(WorkerCommand::AttachFile(sent, sent_options)) => {
+    let target = test_target("#chan", false);
+    match upload_command(Some(file.clone()), Some(target.clone()), options, true) {
+        Some(WorkerCommand::AttachFile(sent, sent_options, sent_target)) => {
+            assert_eq!(*sent_target, target);
             assert_eq!(sent.path(), path);
             assert_eq!(sent_options, options);
         }
         _ => panic!("send must start the upload"),
     }
     // Cancel starts nothing, and nor does Send with no pending file.
-    assert!(upload_command(Some(file), options, false).is_none());
-    assert!(upload_command(None, options, true).is_none());
+    assert!(upload_command(Some(file), Some(target.clone()), options, false).is_none());
+    assert!(upload_command(None, Some(target), options, true).is_none());
 }
 
 #[test]
@@ -17896,7 +17899,7 @@ fn a_locked_window_without_an_engine_sends_nothing() {
     state.windows.current_channel = Some(("libera".to_string(), "\u{1F512}bob".to_string()));
     let ui = slint::Weak::<AppWindow>::default();
     upload_test_runtime().block_on(async {
-        handle_send_message(&mut state, &ui, "secret".to_string()).await;
+        handle_send_message(&mut state, &ui, "secret".to_string(), None).await;
     });
     // No client and no engine: the text went nowhere, and no plain row
     // appeared for it.
@@ -18117,7 +18120,12 @@ fn query_without_a_nick_closes_the_locked_window() {
         state.windows.current_channel = Some(("libera".to_string(), "\u{1F512}bob".to_string()));
         state.e2e.add_locked("libera", "bob");
         let ui = slint::Weak::<AppWindow>::default();
-        network_test_runtime().block_on(handle_send_message(&mut state, &ui, command.to_string()));
+        network_test_runtime().block_on(handle_send_message(
+            &mut state,
+            &ui,
+            command.to_string(),
+            None,
+        ));
         assert!(state.e2e.locked_windows().is_empty(), "command {command}");
         assert!(state.windows.current_channel.is_none(), "command {command}");
     }
@@ -18139,7 +18147,12 @@ fn successful_channel_and_plain_query_sends_follow_the_newest_row() {
         state.windows.chat_follow_bottom = false;
 
         let ui = slint::Weak::<AppWindow>::default();
-        network_test_runtime().block_on(handle_send_message(&mut state, &ui, "hello".to_string()));
+        network_test_runtime().block_on(handle_send_message(
+            &mut state,
+            &ui,
+            "hello".to_string(),
+            None,
+        ));
         assert!(state.windows.chat_follow_bottom, "target {target}");
     }
 }
@@ -21357,7 +21370,13 @@ fn sending_a_message_asks_for_the_focus_in_the_compose_field() {
     let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
     // Enter and the Send button both call this callback.
     for body in ["first]", "second"] {
         let before = ui.get_compose_focus_request();
@@ -21367,7 +21386,7 @@ fn sending_a_message_asks_for_the_focus_in_the_compose_field() {
         assert_eq!(ui.get_compose_text(), "");
         assert!(matches!(
             worker_rx.try_recv(),
-            Ok(WorkerCommand::SendMessage { body: sent }) if sent == body
+            Ok(WorkerCommand::SendMessage { body: sent, .. }) if sent == body
         ));
     }
 }
@@ -21407,19 +21426,126 @@ fn a_message_is_queued_while_the_history_write_is_delayed() {
         writer.clone(),
     )));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
 
     for body in ["first", "second"] {
         ui.invoke_send_chat_message(body.into());
         assert!(matches!(
             worker_rx.try_recv(),
-            Ok(WorkerCommand::SendMessage { body: sent }) if sent == body
+            Ok(WorkerCommand::SendMessage { body: sent, .. }) if sent == body
         ));
     }
     // No save can finish, and the writer still holds the entries.
     assert!(!writer.flush(std::time::Duration::from_millis(20)));
     drop(release);
     assert!(writer.flush(std::time::Duration::from_secs(30)));
+}
+
+/// Sends `line` through the compose box and tells whether a history on disk
+/// keeps it after a restart.
+fn line_survives_a_restart(book: &AliasBook, line: &str) -> bool {
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("input_history.json");
+    let ui = AppWindow::new().unwrap();
+    ui.set_current_window_is_joined(true);
+    ui.set_window_source_network("libera".into());
+    ui.set_window_source_target("#rust".into());
+    ui.set_admin_e2e_session("account".into());
+    let key = input_history_key(&ui).expect("joined channel");
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(persistent_history(&path, "account")));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage, book);
+    ui.invoke_send_chat_message(line.into());
+    history.borrow().flush();
+    let mut restarted = persistent_history(&path, "account");
+    restarted.navigate(&key, true, "").as_deref() == Some(line)
+}
+
+fn alias_list(name: &str) -> Aliases {
+    Arc::new(HashMap::from([(
+        name.to_string(),
+        "msg nickserv identify $1".to_string(),
+    )]))
+}
+
+#[test]
+fn an_alias_command_waits_for_the_current_alias_list() {
+    set_headless_software_platform();
+    let secret = format!("fake-{}", std::process::id());
+    let line = format!("/accesso {secret}");
+
+    // Delayed load: the request did not end yet.
+    let book = AliasBook::default();
+    book.start_session();
+    let load = book.begin_load();
+    assert!(!line_survives_a_restart(&book, &line));
+    assert!(line_survives_a_restart(&book, "plain text"));
+
+    // Failed load: nothing is published.
+    assert!(!line_survives_a_restart(&book, &line));
+
+    // The list arrives. The alias name ignores the letter case.
+    book.publish(load, alias_list("Accesso"));
+    assert!(!line_survives_a_restart(&book, &line));
+    assert!(line_survives_a_restart(&book, "/join #rust"));
+}
+
+#[test]
+fn an_alias_edit_and_an_account_switch_close_the_history_again() {
+    set_headless_software_platform();
+    let line = format!("/accesso fake-{}", std::process::id());
+    let book = AliasBook::default();
+    let account_a = book.begin_load();
+    book.publish(account_a, alias_list("other"));
+    assert!(line_survives_a_restart(&book, &line));
+
+    // An edit is on its way to the worker.
+    book.begin_change();
+    assert!(!line_survives_a_restart(&book, &line));
+    book.publish(book.begin_load(), alias_list("accesso"));
+    book.end_change();
+    assert!(!line_survives_a_restart(&book, &line));
+
+    // Account B signs in. The late list of account A does not apply.
+    book.start_session();
+    book.publish(account_a, alias_list("other"));
+    assert!(!line_survives_a_restart(&book, &line));
+}
+
+#[test]
+fn the_compose_box_sends_the_snapshot_that_it_used() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    let book = AliasBook::default();
+    book.publish(book.begin_load(), alias_list("accesso"));
+    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage, &book);
+
+    ui.invoke_send_chat_message("/alias x whois".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SendMessage { aliases: Some(list), changes_aliases: true, .. })
+            if list == alias_list("accesso")
+    ));
+    // The change is pending: the next line has no snapshot.
+    ui.invoke_send_chat_message("/x bob".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SendMessage {
+            aliases: None,
+            changes_aliases: false,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -21444,7 +21570,13 @@ fn the_picker_describes_commands_and_aliases() {
     let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
     let aliases = HashMap::from([
         ("hop".to_string(), "cycle $*".to_string()),
         ("caf\u{e9}".to_string(), "join #cafe".to_string()),
@@ -21483,7 +21615,13 @@ fn typing_continues_after_a_bracket_and_after_enter() {
     let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-    ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_composer_callbacks(
+        &ui,
+        &worker_tx,
+        &history,
+        &usage,
+        &AliasBook::default(),
+    );
     ui.show().unwrap();
     ui.window().set_size(slint::LogicalSize::new(1200., 800.));
     let settle = || {
@@ -21512,7 +21650,7 @@ fn typing_continues_after_a_bracket_and_after_enter() {
     // Each typed key also queues a draft update: keep only the sent bodies.
     let sent: Vec<String> = std::iter::from_fn(|| worker_rx.try_recv().ok())
         .filter_map(|command| match command {
-            WorkerCommand::SendMessage { body } => Some(body),
+            WorkerCommand::SendMessage { body, .. } => Some(body),
             _ => None,
         })
         .collect();
@@ -21545,7 +21683,13 @@ fn typing_continues_after_each_send_path_in_every_compose_context() {
         let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
         let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
         let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
-        ui_callbacks::register_composer_callbacks(&ui, &worker_tx, &history, &usage);
+        ui_callbacks::register_composer_callbacks(
+            &ui,
+            &worker_tx,
+            &history,
+            &usage,
+            &AliasBook::default(),
+        );
         ui.show().unwrap();
         ui.window().set_size(slint::LogicalSize::new(1200., 800.));
         let settle = || {
@@ -21591,7 +21735,7 @@ fn typing_continues_after_each_send_path_in_every_compose_context() {
         let mut sent: Vec<String> = Vec::new();
         let mut drain = |sent: &mut Vec<String>| {
             while let Ok(command) = worker_rx.try_recv() {
-                if let WorkerCommand::SendMessage { body } = command {
+                if let WorkerCommand::SendMessage { body, .. } = command {
                     sent.push(body);
                 }
             }
@@ -21938,7 +22082,7 @@ fn identity_window_with_edits() -> (
     set_headless_software_platform();
     let ui = AppWindow::new().unwrap();
     let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
-    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx, &AliasBook::default());
     ui.set_settings_network("libera".into());
     ui.set_identity_network("libera".into());
     ui.set_identity_nick("alice".into());
@@ -22153,6 +22297,9 @@ fn window_waiting_for_a_copy() -> (
     let ui = AppWindow::new().unwrap();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let generation = next_preview_generation();
+    let target = test_target("#chan", false);
+    set_attach_target(&ui, Some(target.clone()));
+    set_confirm_target(target);
     ui.set_upload_confirm_open(true);
     ui.set_upload_confirm_loading(true);
     ui.set_upload_confirm_ready(false);
@@ -22252,7 +22399,7 @@ fn replace_and_cancel_stop_the_copy_that_nobody_waits_for() {
     let mut flags = Vec::new();
     for name in ["a.txt", "b.txt", "c.txt"] {
         let path = sized_file(dir.path(), name, 8 * 1024 * 1024);
-        confirm_and_attach(&ui, &tx, path);
+        attach_to(&ui, &tx, path, test_target("#chan", false));
         flags.push(attach_cancel_flag());
     }
     assert!(flags[0].load(Ordering::Relaxed));
@@ -22283,14 +22430,14 @@ fn a_refused_file_gets_no_copy() {
     let dir = tempfile::tempdir().expect("test folder");
     // The type needs no read of the file: no popup opens.
     let path = sized_file(dir.path(), "large.exe", 8 * 1024 * 1024);
-    confirm_and_attach(&ui, &tx, path);
+    attach_to(&ui, &tx, path, test_target("#chan", false));
     assert_eq!(ui.get_status_kind(), "attach-unsupported-type");
     assert!(!ui.get_upload_confirm_open());
     assert!(ATTACH_REQUEST.with(|request| request.borrow().copying.is_none()));
     let large = sized_file(dir.path(), "large.txt", 8 * 1024 * 1024);
     let missing = dir.path().join("missing.txt");
     for (path, kind) in [(large, "attach-too-large"), (missing, "attach-read-failed")] {
-        confirm_and_attach(&ui, &tx, path.clone());
+        attach_to(&ui, &tx, path.clone(), test_target("#chan", false));
         // The popup opens before anything reads the file.
         assert!(ui.get_upload_confirm_open());
         // No event loop runs here: hand over the size directly.
@@ -22312,7 +22459,7 @@ fn a_size_that_arrives_after_cancel_starts_no_copy() {
     ui.set_pref_upload_confirm(true);
     let dir = tempfile::tempdir().expect("test folder");
     let path = sized_file(dir.path(), "a.txt", 8 * 1024 * 1024);
-    confirm_and_attach(&ui, &tx, path.clone());
+    attach_to(&ui, &tx, path.clone(), test_target("#chan", false));
     let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
     finish_upload_confirm(&ui, &tx, false);
     let len = attach_file_len(&path);
@@ -22874,6 +23021,274 @@ fn connect_does_not_send_the_saved_password_of_another_profile() {
     assert_eq!(sent, placeholder_password());
 }
 
+/// Answers the network list with `get_status` and each write with a
+/// credential.
+fn profile_server(get_status: u16) -> (String, Arc<RequestLog>) {
+    recording_server_with(move |line| {
+        if line.starts_with("GET /networks ") {
+            (
+                get_status,
+                r#"[{"slug":"alpha","location":"Turin"},{"slug":"beta"}]"#,
+            )
+        } else {
+            (200, r#"{"location":"Rome"}"#)
+        }
+    })
+}
+
+fn profile_state(base_url: &str, selected: &str) -> WorkerState {
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(base_url));
+    state.conn.token = Some("test-token".to_string());
+    state.conn.identifier = Some("alice".to_string());
+    state.prefs.settings_network = Some(selected.to_string());
+    state
+}
+
+fn source_of(session: &str, network: &str) -> ProfileSource {
+    ProfileSource {
+        session: session.to_string(),
+        network: network.to_string(),
+    }
+}
+
+fn located(location: &str) -> ProfileFields {
+    ProfileFields {
+        location: location.to_string(),
+        ..ProfileFields::default()
+    }
+}
+
+/// A window that shows the loaded profile of `alpha`.
+fn alpha_profile_window() -> (
+    AppWindow,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+) {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui.set_admin_e2e_session("account".into());
+    ui.set_settings_network("alpha".into());
+    apply_profile(&ui, &source_of("account", "alpha"), located("Turin"), true);
+    (ui, worker_rx)
+}
+
+#[test]
+fn selecting_another_network_clears_the_profile_and_blocks_requests() {
+    let (ui, mut worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    ui.invoke_profile_save_requested();
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::ProfileSave(source, fields))
+            if source == alpha && fields == located("Turin")
+    ));
+    ui.invoke_avatar_remove_requested();
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::AvatarRemove(source)) if source == alpha
+    ));
+
+    // The load of `beta` is slow: nothing of `alpha` stays.
+    ui.invoke_settings_network_selected("beta".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SettingsNetworkSelected { .. })
+    ));
+    assert!(ui.get_profile_location().is_empty());
+    assert!(!ui.get_profile_has_avatar());
+    ui.invoke_profile_save_requested();
+    ui.invoke_avatar_pick_requested();
+    ui.invoke_avatar_remove_requested();
+    assert!(worker_rx.try_recv().is_err());
+}
+
+#[test]
+fn a_late_profile_answer_does_not_replace_the_selected_network() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    let beta = source_of("account", "beta");
+    ui.invoke_settings_network_selected("beta".into());
+    apply_profile(&ui, &alpha, located("Turin"), true);
+    assert!(ui.get_profile_network().is_empty());
+    assert!(ui.get_profile_location().is_empty());
+
+    // A rapid switch back to `alpha`: the answer of `beta` is late.
+    ui.invoke_settings_network_selected("alpha".into());
+    apply_profile(&ui, &beta, located("Rome"), true);
+    assert!(ui.get_profile_location().is_empty());
+    apply_profile(&ui, &alpha, located("Turin"), false);
+    apply_profile_avatar(&ui, &beta, true);
+    assert_eq!(ui.get_profile_location().as_str(), "Turin");
+    assert!(!ui.get_profile_has_avatar());
+
+    // An answer of an earlier session changes nothing.
+    ui.set_admin_e2e_session("other".into());
+    apply_profile(&ui, &alpha, located("Milan"), false);
+    assert_eq!(ui.get_profile_location().as_str(), "Turin");
+}
+
+#[test]
+fn a_failed_profile_load_shows_an_error_until_the_next_selection() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    // A failed reload keeps the loaded form.
+    apply_profile_load_failure(&ui, &alpha);
+    assert!(!ui.get_profile_load_failed());
+    ui.invoke_settings_network_selected("beta".into());
+    apply_profile_load_failure(&ui, &alpha);
+    assert!(!ui.get_profile_load_failed());
+    apply_profile_load_failure(&ui, &source_of("account", "beta"));
+    assert!(ui.get_profile_load_failed());
+    ui.invoke_settings_network_selected("beta".into());
+    assert!(!ui.get_profile_load_failed());
+}
+
+#[test]
+fn a_failed_get_gives_no_profile_baseline() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = profile_server(500);
+    let mut state = profile_state(&url, "beta");
+    let beta = source_of(&current_identity_session(&state), "beta");
+    network_test_runtime().block_on(async {
+        load_identity_settings(&mut state, &ui, "beta").await;
+        handle_profile_save(&mut state, &ui, beta, located("Turin")).await;
+    });
+    assert!(state.prefs.profile_baselines.is_empty());
+    let seen = seen.lock().expect("log");
+    assert!(seen.iter().all(|(line, _)| line.starts_with("GET ")));
+}
+
+#[test]
+fn a_profile_save_goes_only_to_its_source_network() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = profile_server(200);
+    let mut state = profile_state(&url, "alpha");
+    let alpha = source_of(&current_identity_session(&state), "alpha");
+    network_test_runtime().block_on(async {
+        load_identity_settings(&mut state, &ui, "alpha").await;
+        // The worker moved to `beta`: the values of `alpha` go nowhere.
+        state.prefs.settings_network = Some("beta".to_string());
+        load_identity_settings(&mut state, &ui, "beta").await;
+        handle_profile_save(&mut state, &ui, alpha.clone(), located("Milan")).await;
+        // An empty field on the loaded network clears it.
+        state.prefs.settings_network = Some("alpha".to_string());
+        handle_profile_save(&mut state, &ui, alpha, located("")).await;
+    });
+    let seen = seen.lock().expect("log");
+    let writes: Vec<_> = seen
+        .iter()
+        .filter(|(line, _)| !line.starts_with("GET "))
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].0.starts_with("PATCH /networks/alpha/profile "));
+    assert_eq!(
+        serde_json::from_str::<Value>(&writes[0].1).expect("json"),
+        serde_json::json!({"location": ""})
+    );
+}
+
+#[test]
+fn an_avatar_request_goes_only_to_its_source_network() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = profile_server(200);
+    let state = profile_state(&url, "beta");
+    let session = current_identity_session(&state);
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("avatar.png");
+    std::fs::write(&path, [0u8; 8]).expect("write");
+    network_test_runtime().block_on(async {
+        // Another network and an earlier session send nothing.
+        for source in [source_of(&session, "alpha"), source_of("earlier", "beta")] {
+            handle_avatar_upload(&state, &ui, source.clone(), path.clone()).await;
+            handle_avatar_remove(&state, &ui, source).await;
+        }
+        let beta = source_of(&session, "beta");
+        handle_avatar_upload(&state, &ui, beta.clone(), path.clone()).await;
+        handle_avatar_remove(&state, &ui, beta).await;
+    });
+    let seen = seen.lock().expect("log");
+    let lines: Vec<&str> = seen.iter().map(|(line, _)| line.as_str()).collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("PUT /networks/beta/avatar "));
+    assert!(lines[1].starts_with("DELETE /networks/beta/avatar "));
+}
+
+/// A destination on `libera` for the window `target`.
+fn test_target(target: &str, encrypted: bool) -> AttachTarget {
+    AttachTarget {
+        session: 1,
+        link: 0,
+        online: true,
+        server: "http://localhost".into(),
+        network: "libera".into(),
+        target: target.into(),
+        window: target.into(),
+        query: !target.starts_with('#'),
+        encrypted,
+    }
+}
+
+/// Attaches `path` while `target` is the current destination.
+fn attach_to(
+    ui: &AppWindow,
+    tx: &tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
+    path: std::path::PathBuf,
+    target: AttachTarget,
+) {
+    set_attach_target(ui, Some(target.clone()));
+    confirm_and_attach(ui, tx, path, Some(target));
+}
+
+#[test]
+fn a_stale_destination_closes_the_confirmation_and_removes_the_file() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    let captured = test_target("bob", true);
+    let reconnect = AttachTarget {
+        link: 1,
+        ..captured.clone()
+    };
+    let other_network = AttachTarget {
+        network: "oftc".into(),
+        ..captured.clone()
+    };
+    // Reconnect, channel, query, network, E2E to plain and logout.
+    for changed in [
+        Some(reconnect),
+        Some(test_target("#chan", false)),
+        Some(test_target("eve", true)),
+        Some(other_network),
+        Some(test_target("bob", false)),
+        None,
+    ] {
+        let path = temp_files::private_subdir()
+            .expect("folder")
+            .join("paste.txt");
+        std::fs::write(&path, b"notes").expect("write");
+        attach_to(&ui, &tx, path.clone(), captured.clone());
+        assert_eq!(ui.get_upload_confirm_destination(), "bob (libera)");
+        assert!(ui.get_upload_confirm_e2e());
+        let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+        let reviewed = reviewed_file::ReviewedFile::capture(path.clone());
+        finish_capture(&ui, path.clone(), generation, reviewed);
+        // The same destination keeps the confirmation open.
+        set_attach_target(&ui, Some(captured.clone()));
+        assert!(ui.get_upload_confirm_open());
+
+        set_attach_target(&ui, changed);
+        assert!(!ui.get_upload_confirm_open());
+        assert_eq!(ui.get_status_kind(), "attach-destination-changed");
+        assert!(PENDING_UPLOAD.with(|pending| pending.borrow().is_none()));
+        assert!(!path.exists());
+        finish_upload_confirm(&ui, &tx, true);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 /// Puts the data of an administrator on every part of Settings > Admin.
 fn fill_admin_view(ui: &AppWindow, session: i32) {
     let text: slint::SharedString = "first-account".into();
@@ -23116,6 +23531,107 @@ fn admin_users_route(request: &str) -> (u16, &'static str) {
 }
 
 #[test]
+fn a_confirmed_upload_keeps_its_destination_and_lifetime() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui.set_pref_upload_confirm(true);
+    // The type comes from the name.
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    let captured = test_target("#chan", false);
+    attach_to(&ui, &tx, path.clone(), captured.clone());
+    let generation = PREVIEW_GENERATION.with(std::cell::Cell::get);
+    let reviewed = reviewed_file::ReviewedFile::capture(path.clone());
+    finish_capture(&ui, path, generation, reviewed);
+    ui.set_upload_confirm_ttl_index(2);
+    finish_upload_confirm(&ui, &tx, true);
+    let Ok(WorkerCommand::AttachFile(_, options, target)) = rx.try_recv() else {
+        panic!("send must start the upload");
+    };
+    assert_eq!(options.expire, Some(43_200));
+    assert_eq!(*target, captured);
+}
+
+#[test]
+fn the_worker_refuses_a_file_for_a_stale_destination() {
+    use cordiale_core::e2e_engine::locked_label;
+    let (url, seen) = recording_server_with(|_| (500, ""));
+    let (mut state, dir) = key_request_state(&url);
+    state.conn.server_protocol_version = Some(e2e_files::ENCRYPTED_UPLOAD_PROTOCOL);
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let window = |network: &str, name: &str| Some((network.to_string(), name.to_string()));
+    // One runtime for all calls: the upload runs in its own task.
+    let runtime = network_test_runtime();
+    let upload = |state: &mut WorkerState, captured: AttachTarget| {
+        let file = reviewed_file::ReviewedFile::unreviewed(path.clone());
+        runtime.block_on(async {
+            handle_attach_file(
+                state,
+                &slint::Weak::<AppWindow>::default(),
+                file,
+                (upload_options(0, false), captured),
+                (&tx, Arc::default()),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+    };
+
+    // A reconnect.
+    let captured = attach_target(&state).expect("destination");
+    reset_query_session_readiness(&mut state);
+    upload(&mut state, captured);
+    // Another channel, another network and a query.
+    for (network, name, query) in [
+        ("libera", "#other", false),
+        ("oftc", "#chan", false),
+        ("libera", "bob", true),
+    ] {
+        state.windows.current_channel = window("libera", "#chan");
+        state.windows.current_query = false;
+        let captured = attach_target(&state).expect("destination");
+        state.windows.current_channel = window(network, name);
+        state.windows.current_query = query;
+        upload(&mut state, captured);
+    }
+    // From the encrypted query to the plain one.
+    state.windows.current_query = true;
+    state.windows.current_query_ready = true;
+    state.windows.current_channel = window("libera", &locked_label("bob"));
+    let captured = attach_target(&state).expect("destination");
+    assert!(captured.encrypted);
+    state.windows.current_channel = window("libera", "bob");
+    upload(&mut state, captured);
+    // A logout.
+    let captured = attach_target(&state).expect("destination");
+    let token = state.conn.token.take();
+    upload(&mut state, captured);
+    assert!(seen.lock().expect("log").is_empty());
+
+    // With no change, the file goes up.
+    state.conn.token = token;
+    state.windows.current_query = false;
+    state.windows.current_channel = window("libera", "#chan");
+    let captured = attach_target(&state).expect("destination");
+    upload(&mut state, captured);
+    runtime.block_on(async {
+        for _ in 0..500 {
+            if !seen.lock().expect("log").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    let log = seen.lock().expect("log");
+    assert_eq!(log.len(), 1);
+    assert!(log[0].0.starts_with("POST /api/uploads "));
+}
+
+#[test]
 fn a_delayed_admin_reply_never_reaches_a_new_session() {
     use slint::Model as _;
     set_headless_software_platform();
@@ -23165,4 +23681,343 @@ fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
     refresh(&bad_url, second);
     assert_eq!(ui.get_admin_users().row_count(), 0);
     assert!(ui.get_admin_refresh_error().contains("users"));
+}
+
+/// A signed-in worker state, with the channel on which the Admin reads
+/// answer.
+fn admin_load_state(
+    base_url: String,
+) -> (
+    WorkerState,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+) {
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(base_url));
+    state.conn.token = Some("test-token".to_string());
+    state.conn.security_session = next_security_session();
+    state.conn.chat_rebuild_tx = Some(worker_tx);
+    (state, worker_rx)
+}
+
+async fn next_admin_load(
+    worker_rx: &mut tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+) -> AdminLoadResult {
+    match worker_rx.recv().await {
+        Some(WorkerCommand::AdminLoaded(result)) => *result,
+        _ => panic!("expected the answer of an Admin read"),
+    }
+}
+
+/// Answers the uploads request with an empty list and refuses all the other
+/// requests.
+fn admin_uploads_route(request: &str) -> (u16, &'static str) {
+    if request.contains("/admin/uploads") {
+        (
+            200,
+            r#"{"uploads":[],"live_bytes_sum":0,"global_cap_bytes":1024}"#,
+        )
+    } else {
+        (503, "{}")
+    }
+}
+
+#[test]
+fn a_slow_admin_read_does_not_hold_the_worker() {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    // The users request gets no reply until the test releases it.
+    let (url, _log) = recording_server_with(move |request| {
+        if request.contains("/admin/users") {
+            let gate = gate.lock().expect("gate");
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(20));
+        }
+        admin_users_route(request)
+    });
+    let ui = slint::Weak::<AppWindow>::default();
+
+    network_test_runtime().block_on(async {
+        let (mut state, mut worker_rx) = admin_load_state(url);
+        handle_admin_refresh(&mut state, &ui, false);
+
+        // A frame of the session is handled while the read waits.
+        handle_frame(
+            &mut state,
+            &ui,
+            cordiale_core::phoenix::PhoenixMessage {
+                join_ref: None,
+                message_ref: None,
+                topic: cordiale_core::admin::ADMIN_EVENTS_TOPIC.to_string(),
+                event: "session_log_event".to_string(),
+                payload: serde_json::json!({}),
+            },
+        )
+        .await;
+        assert_eq!(state.panels.admin_events.len(), 1);
+        assert!(worker_rx.try_recv().is_err(), "the reply is still pending");
+
+        release.send(()).expect("release the reply");
+        let result = next_admin_load(&mut worker_rx).await;
+        finish_admin_load(&mut state, &ui, result);
+    });
+}
+
+#[test]
+fn repeated_admin_refreshes_share_one_task() {
+    let (url, _log) = recording_server_with(admin_uploads_route);
+    network_test_runtime().block_on(async {
+        let (mut state, mut worker_rx) = admin_load_state(url);
+        let start = |state: &mut WorkerState, restart: bool| {
+            start_admin_load(state, AdminLoadKind::Settings, "", restart, |_, _| async {
+                AdminLoadOutput::Settings(Some(serde_json::json!({})))
+            })
+        };
+        assert!(start(&mut state, false));
+        assert!(!start(&mut state, false));
+        // A refresh after a write replaces the running read.
+        assert!(start(&mut state, true));
+
+        let result = next_admin_load(&mut worker_rx).await;
+        finish_admin_load(&mut state, &slint::Weak::default(), result);
+        assert!(state.panels.admin_settings.is_some());
+        assert!(worker_rx.try_recv().is_err(), "only one task answers");
+    });
+}
+
+#[test]
+fn signing_out_cancels_a_running_admin_read() {
+    network_test_runtime().block_on(async {
+        let (mut state, _worker_rx) = admin_load_state("http://127.0.0.1:9".to_string());
+        // The read holds `alive` and never ends.
+        let (alive, cancelled) = tokio::sync::oneshot::channel::<()>();
+        start_admin_load(
+            &mut state,
+            AdminLoadKind::Panel,
+            "",
+            false,
+            |_, _| async move {
+                let _alive = alive;
+                std::future::pending::<AdminLoadOutput>().await
+            },
+        );
+
+        // Sign-out replaces the worker state.
+        drop(state);
+
+        assert!(cancelled.await.is_err());
+    });
+}
+
+#[test]
+fn an_admin_answer_of_an_earlier_sign_in_is_dropped() {
+    let (url, _log) = recording_server_with(admin_uploads_route);
+    let ui = slint::Weak::<AppWindow>::default();
+    network_test_runtime().block_on(async {
+        let (mut state, mut worker_rx) = admin_load_state(url);
+        handle_admin_uploads_refresh(&mut state, false, None);
+        let result = next_admin_load(&mut worker_rx).await;
+
+        state.conn.security_session = next_security_session();
+        finish_admin_load(&mut state, &ui, result);
+
+        assert!(state.panels.admin_uploads.is_none());
+    });
+}
+
+#[test]
+fn a_failed_uploads_read_keeps_the_last_list() {
+    let (good_url, _good_log) = recording_server_with(admin_uploads_route);
+    let (bad_url, _bad_log) = recording_server_with(|_| (503, "{}"));
+    let ui = slint::Weak::<AppWindow>::default();
+    network_test_runtime().block_on(async {
+        let (mut state, mut worker_rx) = admin_load_state(good_url);
+        handle_admin_uploads_refresh(&mut state, false, None);
+        let result = next_admin_load(&mut worker_rx).await;
+        finish_admin_load(&mut state, &ui, result);
+        // An empty list is an answer, not a failure.
+        assert!(state
+            .panels
+            .admin_uploads
+            .as_ref()
+            .is_some_and(|view| view.uploads.is_empty()));
+
+        state.conn.client = Some(GrappaClient::new(bad_url));
+        handle_admin_uploads_refresh(&mut state, false, None);
+        let result = next_admin_load(&mut worker_rx).await;
+        finish_admin_load(&mut state, &ui, result);
+        assert!(state.panels.admin_uploads.is_some());
+    });
+}
+
+/// Networks `a` and `b` watch the same nick. The worker shows `b`.
+fn notify_state(base_url: &str) -> WorkerState {
+    let mut state = WorkerState::new();
+    state.conn.client = Some(GrappaClient::new(base_url));
+    state.conn.token = Some("test-token".to_string());
+    state.conn.security_session = 7;
+    state.networks.network_ids = [("a".to_string(), 1), ("b".to_string(), 2)].into();
+    state.networks.notify_lists =
+        [(1, vec!["bob".to_string()]), (2, vec!["bob".to_string()])].into();
+    state.prefs.settings_network = Some("b".to_string());
+    state
+}
+
+fn notify_target_of_a() -> NotifyTarget {
+    NotifyTarget {
+        session: 7,
+        network: "a".to_string(),
+        generation: 1,
+    }
+}
+
+fn bob_rows() -> Vec<(String, &'static str)> {
+    vec![("bob".to_string(), "online")]
+}
+
+/// A window with the list of network `a` on screen.
+fn notify_window() -> (
+    AppWindow,
+    tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+) {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx);
+    ui.set_settings_network("a".into());
+    show_notify_rows(&ui, 7, "a", true, bob_rows());
+    (ui, worker_rx)
+}
+
+fn notify_command_target(command: WorkerCommand) -> NotifyTarget {
+    match command {
+        WorkerCommand::NotifyAdd { target, .. } | WorkerCommand::NotifyRemove { target, .. } => {
+            target
+        }
+        _ => panic!("expected a watchlist command"),
+    }
+}
+
+#[test]
+fn a_network_change_drops_the_watched_rows_and_ignores_a_late_list() {
+    use slint::Model;
+    let (ui, mut worker_rx) = notify_window();
+    let first = ui.get_settings_notify_generation();
+    ui.invoke_settings_network_selected("b".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::SettingsNetworkSelected { .. })
+    ));
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    assert!(!ui.get_settings_notify_loaded());
+    // While the list of `b` loads, no action leaves the window.
+    ui.invoke_notify_remove_requested("bob".into());
+    ui.invoke_notify_add_requested("bob".into());
+    assert!(worker_rx.try_recv().is_err());
+    // A late list of `a` does not fill the page of `b`.
+    show_notify_rows(&ui, 7, "a", true, bob_rows());
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    // `a` to `b` to `a`: the new rows of `a` have a new generation.
+    ui.invoke_settings_network_selected("a".into());
+    let _ = worker_rx.try_recv();
+    show_notify_rows(&ui, 7, "b", true, bob_rows());
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    show_notify_rows(&ui, 7, "a", true, bob_rows());
+    ui.invoke_notify_remove_requested("bob".into());
+    let target = notify_command_target(worker_rx.try_recv().expect("command"));
+    assert_eq!(target.network, "a");
+    assert_eq!(target.session, 7);
+    assert_ne!(target.generation, first);
+}
+
+#[test]
+fn a_failed_watchlist_change_is_shown_and_keeps_the_draft() {
+    let (ui, mut worker_rx) = notify_window();
+    ui.set_new_notify_nick("carol".into());
+    ui.invoke_notify_add_requested(ui.get_new_notify_nick());
+    let target = notify_command_target(worker_rx.try_recv().expect("command"));
+    assert_eq!(ui.get_new_notify_nick(), "carol");
+    show_notify_result(&ui, &target, true, "carol", false);
+    assert_eq!(ui.get_settings_notify_error(), "add");
+    assert_eq!(ui.get_settings_notify_error_network(), "a");
+    assert_eq!(ui.get_new_notify_nick(), "carol");
+    // A late success of an earlier list keeps the draft of the new one.
+    ui.invoke_settings_network_selected("b".into());
+    show_notify_result(&ui, &target, true, "carol", true);
+    assert_eq!(ui.get_new_notify_nick(), "carol");
+    assert_eq!(ui.get_settings_notify_error(), "");
+}
+
+#[test]
+fn an_empty_watchlist_differs_from_one_that_did_not_arrive() {
+    use slint::Model;
+    let (ui, _worker_rx) = notify_window();
+    show_notify_rows(&ui, 7, "a", false, Vec::new());
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    assert!(!ui.get_settings_notify_loaded());
+    show_notify_rows(&ui, 7, "a", true, Vec::new());
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    assert!(ui.get_settings_notify_loaded());
+}
+
+#[test]
+fn a_logout_drops_the_watched_rows_and_the_draft() {
+    use slint::Model;
+    let (ui, mut worker_rx) = notify_window();
+    ui.set_new_notify_nick("carol".into());
+    reset_notify_session(&ui);
+    assert_eq!(ui.get_settings_notify_nicks().row_count(), 0);
+    assert_eq!(ui.get_new_notify_nick(), "");
+    ui.invoke_notify_remove_requested("bob".into());
+    assert!(worker_rx.try_recv().is_err());
+}
+
+#[test]
+fn a_watchlist_change_goes_to_the_network_of_its_row() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let (url, seen) = recording_server_with(|_| (200, "{}"));
+    let mut state = notify_state(&url);
+    let accepted = network_test_runtime().block_on(run_notify_remove(
+        &mut state,
+        &ui,
+        notify_target_of_a(),
+        "bob".to_string(),
+    ));
+    assert_eq!(accepted, Some(true));
+    assert!(state.networks.notify_lists[&1].is_empty());
+    assert_eq!(state.networks.notify_lists[&2], ["bob"]);
+    assert!(seen.lock().expect("log")[0]
+        .0
+        .starts_with("DELETE /networks/a/notify/bob "));
+    // After a new sign-in, an action of the old session is not sent.
+    state.conn.security_session = 8;
+    let dropped = network_test_runtime().block_on(run_notify_add(
+        &mut state,
+        &ui,
+        notify_target_of_a(),
+        "bob".to_string(),
+    ));
+    assert_eq!(dropped, None);
+    assert_eq!(seen.lock().expect("log").len(), 1);
+}
+
+#[test]
+fn a_refused_watchlist_change_keeps_the_cached_list() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let mut state = notify_state(&one_shot_server(500));
+    let added = network_test_runtime().block_on(run_notify_add(
+        &mut state,
+        &ui,
+        notify_target_of_a(),
+        "carol".to_string(),
+    ));
+    assert_eq!(added, Some(false));
+    let mut state = notify_state(&one_shot_server(500));
+    let removed = network_test_runtime().block_on(run_notify_remove(
+        &mut state,
+        &ui,
+        notify_target_of_a(),
+        "bob".to_string(),
+    ));
+    assert_eq!(removed, Some(false));
+    assert_eq!(state.networks.notify_lists[&1], ["bob"]);
 }

@@ -622,6 +622,9 @@ pub(crate) fn register_navigation_callbacks(
         // A pasted file that waits for the confirmation is not sent after
         // logout: remove it.
         discard_pending_upload();
+        if let Some(ui) = weak_for_disconnect.upgrade() {
+            set_attach_target(&ui, None);
+        }
         // The history and the command usage belong to the signed-in account.
         // The saved history of the account goes away with the sign-out.
         if let Some(ui) = weak_for_disconnect.upgrade() {
@@ -1260,6 +1263,8 @@ pub(crate) fn register_view_callbacks(
     ui.on_menu_command(move |body| {
         let _ = tx_for_menu_command.send(WorkerCommand::SendMessage {
             body: body.to_string(),
+            aliases: None,
+            changes_aliases: false,
         });
     });
 
@@ -1290,10 +1295,12 @@ pub(crate) fn register_attach_callbacks(
         if refuse_text_only_upload(&ui) {
             return;
         }
+        // Taken before the dialog, which can stay open for a long time.
+        let target = current_attach_target();
         let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
-        confirm_and_attach(&ui, &tx_for_attach, path);
+        confirm_and_attach(&ui, &tx_for_attach, path, target);
     });
 
     let tx_for_confirm = worker_tx.clone();
@@ -1325,9 +1332,10 @@ pub(crate) fn register_attach_callbacks(
             let path = path.clone();
             let tx = tx_for_drop.clone();
             let weak = weak_for_drop.clone();
+            let target = current_attach_target();
             slint::Timer::single_shot(std::time::Duration::ZERO, move || {
                 if let Some(ui) = weak.upgrade() {
-                    confirm_and_attach(&ui, &tx, path);
+                    confirm_and_attach(&ui, &tx, path, target);
                 }
             });
             EventResult::PreventDefault
@@ -1341,6 +1349,7 @@ pub(crate) fn register_composer_callbacks(
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
     input_history: &Rc<RefCell<input_history::InputHistory>>,
     command_usage: &Rc<RefCell<command_usage::CommandUsage>>,
+    alias_book: &AliasBook,
 ) {
     // Ctrl+V in the compose box: an image on the clipboard is
     // uploaded like a picked file, and a multi-line text can go up as a .txt
@@ -1352,10 +1361,12 @@ pub(crate) fn register_composer_callbacks(
         let Some(ui) = weak_for_paste.upgrade() else {
             return false;
         };
+        // Taken before the question about a pasted text.
+        let target = current_attach_target();
         let Some(path) = clipboard_upload(&ui) else {
             return false;
         };
-        confirm_and_attach(&ui, &tx_for_paste, path);
+        confirm_and_attach(&ui, &tx_for_paste, path, target);
         true
     });
 
@@ -1405,6 +1416,7 @@ pub(crate) fn register_composer_callbacks(
     let weak_for_send = ui.as_weak();
     let history_for_send = input_history.clone();
     let usage_for_send = command_usage.clone();
+    let aliases_for_send = alias_book.clone();
     ui.on_send_chat_message(move |body| {
         // A message has one line, also in an encrypted query.
         let body = flatten_compose_lines(&body);
@@ -1415,24 +1427,33 @@ pub(crate) fn register_composer_callbacks(
         if let Some(name) = cordiale_core::slash::accepted_command_name(&body) {
             usage_for_send.borrow_mut().record(name);
         }
+        // One snapshot decides the history entry and expands the command.
+        let aliases = aliases_for_send.current();
         if let Some(ui) = weak_for_send.upgrade() {
             ui.set_command_picker_open(false);
             if let Some(key) = input_history_key(&ui) {
-                use slint::Model as _;
                 // An alias expands later and can hide a secret: skip it.
-                let aliases: Vec<String> = ui
-                    .get_settings_aliases()
-                    .iter()
-                    .map(|row| row.command.to_string())
-                    .collect();
-                if !cordiale_core::input_history_store::starts_with_alias(&body, &aliases) {
+                let names: Option<Vec<&String>> =
+                    aliases.as_ref().map(|aliases| aliases.keys().collect());
+                if cordiale_core::input_history_store::aliases_allow_history(
+                    &body,
+                    names.as_deref(),
+                ) {
                     let mut history = history_for_send.borrow_mut();
                     history.bind_account(ui.get_admin_e2e_session().as_str());
                     history.record(&key, &body);
                 }
             }
         }
-        let _ = tx_for_send.send(WorkerCommand::SendMessage { body });
+        let changes_aliases = alias_book::changes_aliases(&body, aliases.as_ref());
+        if changes_aliases {
+            aliases_for_send.begin_change();
+        }
+        let _ = tx_for_send.send(WorkerCommand::SendMessage {
+            body,
+            aliases,
+            changes_aliases,
+        });
         if let Some(ui) = weak_for_send.upgrade() {
             ui.set_compose_text("".into());
             // The Send button takes the focus on a click: put it back in
@@ -2312,6 +2333,7 @@ pub(crate) fn register_admin_settings_callbacks(
 pub(crate) fn register_settings_callbacks(
     ui: &AppWindow,
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    alias_book: &AliasBook,
 ) {
     let tx_for_network_selected = worker_tx.clone();
     let weak_for_network_selected = ui.as_weak();
@@ -2323,6 +2345,13 @@ pub(crate) fn register_settings_callbacks(
         let leaving = weak_for_network_selected.upgrade().and_then(|ui| {
             if ui.get_settings_network() != network {
                 ui.set_settings_network(network.clone());
+                // No row of the earlier network stays clickable.
+                reset_notify_view(&ui);
+            }
+            // The profile of another network goes away before its own
+            // loads. A click on a failed load starts a new attempt.
+            if ui.get_profile_network() != network {
+                clear_profile_form(&ui);
             }
             let shown = ui.get_identity_network().to_string();
             (!shown.is_empty()).then(|| {
@@ -2371,32 +2400,50 @@ pub(crate) fn register_settings_callbacks(
     let weak_for_profile = ui.as_weak();
     ui.on_profile_save_requested(move || {
         if let Some(ui) = weak_for_profile.upgrade() {
+            let Some(source) = shown_profile_source(&ui) else {
+                return;
+            };
             let index = usize::try_from(ui.get_profile_gender_index()).unwrap_or(0);
-            let _ = tx_for_profile.send(WorkerCommand::ProfileSave(ProfileFields {
+            let fields = ProfileFields {
                 age: ui.get_profile_age().trim().to_string(),
                 gender: gender_for_index(index).to_string(),
                 location: ui.get_profile_location().trim().to_string(),
                 languages: ui.get_profile_languages().trim().to_string(),
                 custom: ui.get_profile_custom().trim().to_string(),
-            }));
+            };
+            let _ = tx_for_profile.send(WorkerCommand::ProfileSave(source, fields));
         }
     });
 
     // The native file picker is modal and runs on the UI thread, like the
     // paperclip's; the upload happens in the worker.
     let tx_for_avatar_pick = worker_tx.clone();
+    let weak_for_avatar_pick = ui.as_weak();
     ui.on_avatar_pick_requested(move || {
+        // Read the source before the dialog opens.
+        let Some(source) = weak_for_avatar_pick
+            .upgrade()
+            .and_then(|ui| shown_profile_source(&ui))
+        else {
+            return;
+        };
         let picked = rfd::FileDialog::new()
             .add_filter("image", &["png", "jpg", "jpeg", "gif", "webp", "apng"])
             .pick_file();
         if let Some(path) = picked {
-            let _ = tx_for_avatar_pick.send(WorkerCommand::AvatarUpload(path));
+            let _ = tx_for_avatar_pick.send(WorkerCommand::AvatarUpload(source, path));
         }
     });
 
     let tx_for_avatar_remove = worker_tx.clone();
+    let weak_for_avatar_remove = ui.as_weak();
     ui.on_avatar_remove_requested(move || {
-        let _ = tx_for_avatar_remove.send(WorkerCommand::AvatarRemove);
+        if let Some(source) = weak_for_avatar_remove
+            .upgrade()
+            .and_then(|ui| shown_profile_source(&ui))
+        {
+            let _ = tx_for_avatar_remove.send(WorkerCommand::AvatarRemove(source));
+        }
     });
 
     let tx_for_personal = worker_tx.clone();
@@ -2447,7 +2494,9 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_alias_add = worker_tx.clone();
+    let aliases_for_add = alias_book.clone();
     ui.on_alias_add_requested(move |command, expansion| {
+        aliases_for_add.begin_change();
         let _ = tx_for_alias_add.send(WorkerCommand::AliasAdd {
             command: command.to_string(),
             expansion: expansion.to_string(),
@@ -2455,7 +2504,9 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_alias_remove = worker_tx.clone();
+    let aliases_for_remove = alias_book.clone();
     ui.on_alias_remove_requested(move |command| {
+        aliases_for_remove.begin_change();
         let _ = tx_for_alias_remove.send(WorkerCommand::AliasRemove(command.to_string()));
     });
 
@@ -2465,13 +2516,32 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_notify_add = worker_tx.clone();
+    let weak_for_notify_add = ui.as_weak();
     ui.on_notify_add_requested(move |nick| {
-        let _ = tx_for_notify_add.send(WorkerCommand::NotifyAdd(nick.to_string()));
+        let nick = nick.trim().to_string();
+        let Some(ui) = weak_for_notify_add.upgrade() else {
+            return;
+        };
+        if nick.is_empty() {
+            return;
+        }
+        if let Some(target) = notify_target(&ui) {
+            ui.set_settings_notify_error("".into());
+            let _ = tx_for_notify_add.send(WorkerCommand::NotifyAdd { target, nick });
+        }
     });
 
     let tx_for_notify_remove = worker_tx.clone();
+    let weak_for_notify_remove = ui.as_weak();
     ui.on_notify_remove_requested(move |nick| {
-        let _ = tx_for_notify_remove.send(WorkerCommand::NotifyRemove(nick.to_string()));
+        let Some(ui) = weak_for_notify_remove.upgrade() else {
+            return;
+        };
+        if let Some(target) = notify_target(&ui) {
+            ui.set_settings_notify_error("".into());
+            let nick = nick.to_string();
+            let _ = tx_for_notify_remove.send(WorkerCommand::NotifyRemove { target, nick });
+        }
     });
 
     let tx_for_watch_add = worker_tx.clone();
