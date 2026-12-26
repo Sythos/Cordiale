@@ -432,11 +432,13 @@ enum WorkerCommand {
     ReloadDisplayPrefs {
         session: u64,
     },
-    /// Reply on a chat row: the author's nick and the raw message body.
+    /// Reply on a chat row: the author's nick, the raw message body and the
+    /// window that showed the row.
     ReplyToMessage {
         nick: String,
         body: String,
         id: String,
+        context: SendContext,
     },
     /// The compose text of one window, set from the UI side.
     DraftSynced {
@@ -2890,8 +2892,9 @@ async fn run_worker(
                     Some(WorkerCommand::DraftRecalled { key, text }) => {
                         reply_presence::store_recalled_draft(&mut state, key, text);
                     }
-                    Some(WorkerCommand::ReplyToMessage { nick, body, id }) => {
-                        reply_presence::start_reply(&mut state, &ui, &nick, &body, id.parse().ok());
+                    Some(WorkerCommand::ReplyToMessage { nick, body, id, context }) => {
+                        let id = id.parse().ok();
+                        reply_presence::start_reply(&mut state, &ui, &nick, &body, id, context);
                     }
                     Some(WorkerCommand::ToggleTheme) => {
                         handle_toggle_theme(&mut state, &ui);
