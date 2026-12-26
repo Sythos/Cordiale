@@ -369,6 +369,10 @@ msgid "The encrypted file {} could not be downloaded or opened."
 msgstr "Il file cifrato {} non si è potuto scaricare o aprire."
 
 msgctxt "AppWindow"
+msgid "The encrypted file {} could not be saved."
+msgstr "Il file cifrato {} non si è potuto salvare."
+
+msgctxt "AppWindow"
 msgid "The SAS codes match. This contact is verified."
 msgstr "I codici SAS coincidono. Questo contatto è verificato."
 
