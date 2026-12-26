@@ -5,7 +5,7 @@
 //! Binds an outgoing request to the window that showed when the user pressed
 //! Send. The worker handles commands later, and the open window can change
 //! before that. A request that no longer matches is refused: it is never sent
-//! to another target.
+//! to another target. Reply uses the same binding for its quote.
 
 use super::*;
 

@@ -212,3 +212,104 @@ fn a_typed_draft_names_the_window_that_shows() {
     };
     assert_eq!((draft, text.as_str()), (key("libera", "#a"), "typed"));
 }
+
+/// Handles the next queued command, which must be a reply.
+fn handle_next_reply(state: &mut WorkerState, queue: &mut Queue) {
+    let Ok(WorkerCommand::ReplyToMessage {
+        nick,
+        body,
+        id,
+        context,
+    }) = queue.try_recv()
+    else {
+        panic!("a reply must be queued");
+    };
+    let ui = slint::Weak::<AppWindow>::default();
+    reply_presence::start_reply(state, &ui, &nick, &body, id.parse().ok(), context);
+}
+
+/// The window can change before the worker reads the reply: the quote goes
+/// nowhere and the draft of the other window stays.
+#[test]
+fn a_queued_reply_never_follows_a_window_change() {
+    let locked = locked_bob();
+    let cases = [
+        (
+            "query to channel",
+            ("libera", "bob", true),
+            ("libera", "#b", false),
+        ),
+        ("channel", ("libera", "#a", false), ("libera", "#b", false)),
+        ("network", ("libera", "#a", false), ("azzurra", "#a", false)),
+        (
+            "locked to channel",
+            ("libera", locked.as_str(), true),
+            ("libera", "#a", false),
+        ),
+    ];
+    for (name, source, next) in cases {
+        let mut state = worker("http://127.0.0.1:9", source);
+        let (ui, mut queue) = composer(&state);
+        ui.invoke_reply_to_message_requested("alice".into(), "private words".into(), "1".into());
+
+        open(&mut state, next);
+        let other = key(next.0, next.1);
+        state
+            .transcript
+            .drafts
+            .insert(other.clone(), "other draft".to_string());
+        handle_next_reply(&mut state, &mut queue);
+
+        assert_eq!(state.transcript.drafts.len(), 1, "{name}");
+        assert_eq!(state.transcript.drafts[&other], "other draft", "{name}");
+        assert!(state.transcript.reply_contexts.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_queued_reply_is_dropped_after_a_session_change() {
+    let mut state = worker("http://127.0.0.1:9", ("libera", "#a", false));
+    let (ui, mut queue) = composer(&state);
+    ui.invoke_reply_to_message_requested("alice".into(), "hi".into(), "1".into());
+
+    state.conn.identifier = Some("other".to_string());
+    handle_next_reply(&mut state, &mut queue);
+
+    assert!(state.transcript.drafts.is_empty());
+    assert!(state.transcript.reply_contexts.is_empty());
+}
+
+#[test]
+fn a_reply_for_the_open_window_quotes_into_its_draft() {
+    for source in [("libera", "#a", false), ("libera", "bob", true)] {
+        let mut state = worker("http://127.0.0.1:9", source);
+        let (ui, mut queue) = composer(&state);
+        ui.invoke_reply_to_message_requested("alice".into(), "hi".into(), "1".into());
+        handle_next_reply(&mut state, &mut queue);
+
+        assert!(state.transcript.drafts[&key(source.0, source.1)].contains("<alice> "));
+    }
+}
+
+/// The field can show another window when the quote of the worker arrives.
+#[test]
+fn a_late_quote_stays_out_of_the_field_of_another_window() {
+    let state = worker("http://127.0.0.1:9", ("libera", "bob", true));
+    let (ui, _queue) = composer(&state);
+    let source = SendContext::of_ui(&ui);
+    let (worker_tx, mut synced) = tokio::sync::mpsc::unbounded_channel();
+
+    ui.set_window_source_target("#b".into());
+    ui.set_compose_text("other draft".into());
+    reply_presence::show_reply_quote(&ui, &source, "<alice> hi ", false, Some(&worker_tx));
+    assert_eq!(ui.get_compose_text(), "other draft");
+    assert!(synced.try_recv().is_err());
+
+    ui.set_window_source_target("bob".into());
+    reply_presence::show_reply_quote(&ui, &source, "<alice> hi ", false, Some(&worker_tx));
+    assert!(ui.get_compose_text().contains("<alice> hi"));
+    assert!(matches!(
+        synced.try_recv(),
+        Ok(WorkerCommand::DraftSynced { key: draft, .. }) if draft == key("libera", "bob")
+    ));
+}

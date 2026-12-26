@@ -613,6 +613,9 @@ pub(crate) fn register_navigation_callbacks(
     let history_for_disconnect = input_history.clone();
     let usage_for_disconnect = command_usage.clone();
     ui.on_disconnect_requested(move || {
+        // First, and not through the worker: no upload of this account may
+        // publish a link or send a descriptor after this point.
+        crate::cancel_session_files();
         // Before the screen changes: the worker may be busy and handle the
         // command later, and a late file of this account must not open.
         crate::e2e_files::invalidate_pending_files();
@@ -621,6 +624,8 @@ pub(crate) fn register_navigation_callbacks(
         let _ = tx_for_disconnect.send(WorkerCommand::Disconnect);
         // A preference response of the closing session must not apply.
         begin_prefs_session();
+        // A wallpaper download of the closing session must not apply.
+        cancel_theme_backgrounds();
         // Before the sign-in screen shows: the console lies over every screen.
         if let Some(ui) = weak_for_disconnect.upgrade() {
             reset_service_console(&ui);
@@ -657,6 +662,8 @@ pub(crate) fn register_navigation_callbacks(
             reset_admin_view(&ui);
             // The server graph of this account.
             reset_links_view(&ui);
+            // The themes and the personal wallpaper of this account.
+            reset_theme_view(&ui);
             // The notification lists can name private nicks and channels.
             reset_notification_view(&ui);
             // The channel list and the search belong to this account.
@@ -790,33 +797,37 @@ pub(crate) fn register_member_callbacks(
     ui: &AppWindow,
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
 ) {
-    let tx_for_mode_action = worker_tx.clone();
-    ui.on_member_mode_action_requested(move |verb, nick| {
-        let _ = tx_for_mode_action.send(WorkerCommand::MemberModeAction {
-            verb: verb.to_string(),
+    // Moderation and Ignore take the window of the menu with them.
+    let weak_for_action = ui.as_weak();
+    let tx_for_action = worker_tx.clone();
+    let send_action = move |action: MemberAction, nick: slint::SharedString| {
+        let Some(ui) = weak_for_action.upgrade() else {
+            return;
+        };
+        // The pane still shows the old window: the action is off.
+        if ui.get_window_switches_pending() > 0 {
+            ui.set_status_kind("action-window-changed".into());
+            return;
+        }
+        let _ = tx_for_action.send(WorkerCommand::MemberAction {
+            action,
             nick: nick.to_string(),
+            context: SendContext::of_ui(&ui),
         });
-    });
+    };
 
-    let tx_for_kick = worker_tx.clone();
-    ui.on_member_kick_requested(move |nick| {
-        let _ = tx_for_kick.send(WorkerCommand::MemberKick(nick.to_string()));
+    let send = send_action.clone();
+    ui.on_member_mode_action_requested(move |verb, nick| {
+        send(MemberAction::Mode(verb.to_string()), nick);
     });
-
-    let tx_for_ban = worker_tx.clone();
-    ui.on_member_ban_requested(move |nick| {
-        let _ = tx_for_ban.send(WorkerCommand::MemberBan(nick.to_string()));
-    });
-
-    let tx_for_ban_host = worker_tx.clone();
-    ui.on_member_ban_host_requested(move |nick| {
-        let _ = tx_for_ban_host.send(WorkerCommand::MemberBanHost(nick.to_string()));
-    });
-
-    let tx_for_kickban = worker_tx.clone();
-    ui.on_member_kickban_requested(move |nick| {
-        let _ = tx_for_kickban.send(WorkerCommand::MemberKickBan(nick.to_string()));
-    });
+    let send = send_action.clone();
+    ui.on_member_kick_requested(move |nick| send(MemberAction::Kick, nick));
+    let send = send_action.clone();
+    ui.on_member_ban_requested(move |nick| send(MemberAction::Ban, nick));
+    let send = send_action.clone();
+    ui.on_member_ban_host_requested(move |nick| send(MemberAction::BanHost, nick));
+    let send = send_action.clone();
+    ui.on_member_kickban_requested(move |nick| send(MemberAction::KickBan, nick));
 
     let tx_for_whois = worker_tx.clone();
     ui.on_member_whois_requested(move |nick, network| {
@@ -854,12 +865,8 @@ pub(crate) fn register_member_callbacks(
         });
     });
 
-    let tx_for_ignore = worker_tx.clone();
     ui.on_member_ignore_requested(move |nick, add| {
-        let _ = tx_for_ignore.send(WorkerCommand::MemberIgnore {
-            nick: nick.to_string(),
-            add,
-        });
+        send_action(MemberAction::Ignore(add), nick);
     });
 
     ui.on_nick_ignored(|nick, masks| {
@@ -1628,12 +1635,17 @@ pub(crate) fn register_composer_callbacks(
     });
 
     let tx_for_reply = worker_tx.clone();
+    let weak_for_reply = ui.as_weak();
     ui.on_reply_to_message_requested(move |nick, body, id| {
+        let Some(ui) = weak_for_reply.upgrade() else {
+            return;
+        };
         // The worker owns the draft mirror and the roster the quote needs.
         let _ = tx_for_reply.send(WorkerCommand::ReplyToMessage {
             nick: nick.to_string(),
             body: body.to_string(),
             id: id.to_string(),
+            context: SendContext::of_ui(&ui),
         });
     });
 
@@ -1725,6 +1737,11 @@ fn update_emoji_suggestions(ui: &AppWindow, text: &str) {
     ui.set_emoji_suggestions(slint::ModelRc::new(slint::VecModel::from(items)));
 }
 
+/// The session of the theme rows and of the editor on screen.
+fn shown_theme_session(ui: &AppWindow) -> u64 {
+    u64::try_from(ui.get_theme_session()).unwrap_or(0)
+}
+
 /// Theme toggle, the taskbar badge, color themes and the theme editor.
 pub(crate) fn register_theme_callbacks(
     ui: &AppWindow,
@@ -1743,13 +1760,27 @@ pub(crate) fn register_theme_callbacks(
     });
 
     let tx_for_color_theme = worker_tx.clone();
+    let weak_for_color_theme = ui.as_weak();
     ui.on_color_theme_requested(move |key| {
-        let _ = tx_for_color_theme.send(WorkerCommand::SelectColorTheme(key.to_string()));
+        let Some(ui) = weak_for_color_theme.upgrade() else {
+            return;
+        };
+        let _ = tx_for_color_theme.send(WorkerCommand::SelectColorTheme {
+            session: shown_theme_session(&ui),
+            key: key.to_string(),
+        });
     });
 
     let tx_for_theme_edit = worker_tx.clone();
+    let weak_for_theme_edit = ui.as_weak();
     ui.on_theme_edit_requested(move |key| {
-        let _ = tx_for_theme_edit.send(WorkerCommand::ThemeEdit(key.to_string()));
+        let Some(ui) = weak_for_theme_edit.upgrade() else {
+            return;
+        };
+        let _ = tx_for_theme_edit.send(WorkerCommand::ThemeEdit {
+            session: shown_theme_session(&ui),
+            key: key.to_string(),
+        });
     });
 
     let tx_for_theme_delete = worker_tx.clone();
@@ -1759,27 +1790,40 @@ pub(crate) fn register_theme_callbacks(
         else {
             return;
         };
+        // Taken before the dialog: the session of the row that the user chose.
+        let session = shown_theme_session(&ui);
         let answer = rfd::MessageDialog::new()
             .set_title(ui.get_theme_delete_title().as_str())
             .set_description(ui.invoke_theme_delete_text(name).as_str())
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
         if matches!(answer, rfd::MessageDialogResult::Yes) {
-            let _ = tx_for_theme_delete.send(WorkerCommand::ThemeDelete(theme_id));
+            let _ = tx_for_theme_delete.send(WorkerCommand::ThemeDelete { session, theme_id });
         }
     });
 
     let tx_for_theme_publish = worker_tx.clone();
+    let weak_for_theme_publish = ui.as_weak();
     ui.on_theme_publish_requested(move |key, published| {
-        if let Some(theme_id) = server_theme_id(&key) {
-            let _ = tx_for_theme_publish.send(WorkerCommand::ThemePublish(theme_id, published));
+        let ui = weak_for_theme_publish.upgrade();
+        if let (Some(ui), Some(theme_id)) = (ui, server_theme_id(&key)) {
+            let _ = tx_for_theme_publish.send(WorkerCommand::ThemePublish {
+                session: shown_theme_session(&ui),
+                theme_id,
+                published,
+            });
         }
     });
 
     let tx_for_theme_copy = worker_tx.clone();
+    let weak_for_theme_copy = ui.as_weak();
     ui.on_theme_copy_requested(move |key| {
-        if let Some(theme_id) = server_theme_id(&key) {
-            let _ = tx_for_theme_copy.send(WorkerCommand::ThemeCopy(theme_id));
+        let ui = weak_for_theme_copy.upgrade();
+        if let (Some(ui), Some(theme_id)) = (ui, server_theme_id(&key)) {
+            let _ = tx_for_theme_copy.send(WorkerCommand::ThemeCopy {
+                session: shown_theme_session(&ui),
+                theme_id,
+            });
         }
     });
 
@@ -1827,6 +1871,7 @@ pub(crate) fn register_theme_callbacks(
             Some(payload) if !name.is_empty() && name.chars().count() <= 60 => {
                 let theme_id = i64::from(ui.get_editor_theme_id());
                 let _ = tx_for_editor_save.send(WorkerCommand::ThemeSave {
+                    session: shown_theme_session(&ui),
                     theme_id: (theme_id >= 0).then_some(theme_id),
                     name,
                     payload,
@@ -1852,8 +1897,15 @@ pub(crate) fn register_theme_callbacks(
     });
 
     let tx_for_night_theme = worker_tx.clone();
+    let weak_for_night_theme = ui.as_weak();
     ui.on_night_theme_requested(move |key| {
-        let _ = tx_for_night_theme.send(WorkerCommand::SelectNightTheme(key.to_string()));
+        let Some(ui) = weak_for_night_theme.upgrade() else {
+            return;
+        };
+        let _ = tx_for_night_theme.send(WorkerCommand::SelectNightTheme {
+            session: shown_theme_session(&ui),
+            key: key.to_string(),
+        });
     });
 
     watch_system_scheme(worker_tx.clone());

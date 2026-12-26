@@ -620,6 +620,12 @@ component MemberContextMenu {
     in property <string> reply-body: "";
     in property <string> reply-id: "";
     in property <bool> can-moderate;
+    // True while the pane still shows the window that the user left. The
+    // moderation and Ignore items are off then.
+    in property <bool> switch-pending: false;
+    // A menu never stays open for another window than its own.
+    changed source-network => { nick-menu.close(); }
+    changed source-window => { nick-menu.close(); }
     // Whether the nick has a plain ignore rule: the menu then offers
     // Unignore instead of Ignore.
     in property <bool> is-ignored: false;
@@ -724,42 +730,42 @@ component MemberContextMenu {
             }
             MenuItem {
                 title: "⬆  " + @tr("Op");
-                enabled: can-moderate;
+                enabled: can-moderate && !switch-pending;
                 activated => { mode-action("op", target-nick); }
             }
             MenuItem {
                 title: "⬇  " + @tr("Deop");
-                enabled: can-moderate;
+                enabled: can-moderate && !switch-pending;
                 activated => { mode-action("deop", target-nick); }
             }
             MenuItem {
                 title: "🔊  " + @tr("Voice");
-                enabled: can-moderate;
+                enabled: can-moderate && !switch-pending;
                 activated => { mode-action("voice", target-nick); }
             }
             MenuItem {
                 title: "🔇  " + @tr("Devoice");
-                enabled: can-moderate;
+                enabled: can-moderate && !switch-pending;
                 activated => { mode-action("devoice", target-nick); }
             }
             MenuItem {
                 title: "👢  " + @tr("Kick");
-                enabled: can-moderate;
+                enabled: can-moderate && !switch-pending;
                 activated => { kick(target-nick); }
             }
             MenuItem {
                 title: "🚫  " + @tr("Kickban");
-                enabled: can-moderate;
+                enabled: can-moderate && !switch-pending;
                 activated => { kickban(target-nick); }
             }
             MenuItem {
                 title: "⛔  " + @tr("Ban nick");
-                enabled: can-moderate;
+                enabled: can-moderate && !switch-pending;
                 activated => { ban(target-nick); }
             }
             MenuItem {
                 title: "⛔  " + @tr("Ban host");
-                enabled: can-moderate;
+                enabled: can-moderate && !switch-pending;
                 activated => { ban-host(target-nick); }
             }
             MenuItem {
@@ -781,10 +787,12 @@ component MemberContextMenu {
             }
             if !is-ignored : MenuItem {
                 title: "🙈  " + @tr("Ignore");
+                enabled: !switch-pending;
                 activated => { ignore(target-nick, true); }
             }
             if is-ignored : MenuItem {
                 title: "👁  " + @tr("Unignore");
+                enabled: !switch-pending;
                 activated => { ignore(target-nick, false); }
             }
         }
@@ -2854,6 +2862,9 @@ export component AppWindow inherits Window {
     // deleted and published, any Grappa theme copied, and a new one made
     // from the theme in use.
     in property <bool> theme-editing-available: false;
+    // The session of the theme rows and of the editor; 0 means none. Each
+    // theme action sends it, so an old row never acts on a new server.
+    in property <int> theme-session: 0;
     callback theme-edit-requested(string); // key, "" for a new theme
     callback theme-delete-requested(string, string); // key, name
     callback theme-publish-requested(string, bool);
@@ -4180,6 +4191,8 @@ export component AppWindow inherits Window {
             return @tr("Select a network before entering a command.");
         } else if status-kind == "send-window-changed" {
             return @tr("The window changed, so the message was not sent. The text stays in the draft of its window.");
+        } else if status-kind == "action-window-changed" {
+            return @tr("The window changed, so the action was not done.");
         } else if status-kind == "server-window-commands-only" {
             return @tr("The server window accepts only slash commands.");
         } else if status-kind == "server-history-failed" {
@@ -6442,6 +6455,7 @@ export component AppWindow inherits Window {
                                     reply-id: line.reply-id;
                                     links: chat-links(line.overlay-body, line.channel-network, line.channel-types, line.channel-len);
                                     can-moderate: can-moderate-members;
+                                    switch-pending: window-switches-pending > 0;
                                     is-ignored: nick-ignored(row.menu-nick, window-ignore-masks);
                                     prefix-text: line.nick != "" ? "<" + line.nick-prefix : "";
                                     prefix-color: line.nick-color;
@@ -7456,6 +7470,7 @@ export component AppWindow inherits Window {
                     source-network: window-source-network;
                     source-window: window-source-target;
                     can-moderate: can-moderate-members;
+                    switch-pending: window-switches-pending > 0;
                     is-ignored: nick-ignored(member.name, window-ignore-masks);
                     prefix-text: member.prefix == "" ? "" : "[" + member.prefix + "] ";
                     prefix-color: member.prefix-color;
