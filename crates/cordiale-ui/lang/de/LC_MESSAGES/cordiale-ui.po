@@ -1633,6 +1633,10 @@ msgid "The server refused the watchlist request."
 msgstr "Der Server hat die Anfrage zur Beobachtungsliste abgelehnt."
 
 msgctxt "AppWindow"
+msgid "Waiting for the keyword highlights from the server."
+msgstr "Warten auf die Schlüsselwörter vom Server."
+
+msgctxt "AppWindow"
 msgid "Waiting for the watch list from the server."
 msgstr "Warten auf die Beobachtungsliste vom Server."
 

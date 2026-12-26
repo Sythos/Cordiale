@@ -25660,6 +25660,59 @@ fn a_watchlist_change_goes_to_the_network_of_its_row() {
     assert_eq!(seen.lock().expect("log").len(), 1);
 }
 
+/// Runs `end` on a window that shows the keyword highlights of an account,
+/// then delivers the list of the next account.
+fn end_keyword_session(end: impl FnOnce(&AppWindow)) {
+    use slint::Model as _;
+
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    ui_callbacks::register_settings_callbacks(&ui, &worker_tx, &AliasBook::default());
+    show_watch_patterns(&ui, vec!["alpha".to_string()]);
+    ui.set_new_watch_pattern("draft".into());
+
+    end(&ui);
+
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::Disconnect)
+    ));
+    assert_eq!(ui.get_settings_watch_patterns().row_count(), 0);
+    assert_eq!(ui.get_new_watch_pattern(), "");
+    assert!(!ui.get_settings_watch_loaded());
+    // While the list of the next account is not here, no change leaves.
+    ui.invoke_watch_pattern_add_requested("beta".into());
+    ui.invoke_watch_pattern_remove_requested("alpha".into());
+    assert!(worker_rx.try_recv().is_err());
+
+    show_watch_patterns(&ui, vec!["beta".to_string()]);
+    let rows = ui.get_settings_watch_patterns();
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(rows.row_data(0).expect("row"), "beta");
+    ui.invoke_watch_pattern_remove_requested("beta".into());
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::WatchPatternRemove(pattern)) if pattern == "beta"
+    ));
+}
+
+#[test]
+fn signing_out_drops_the_keyword_highlights() {
+    end_keyword_session(|ui| ui.invoke_disconnect_requested());
+}
+
+#[test]
+fn a_revoked_session_drops_the_keyword_highlights() {
+    end_keyword_session(|ui| show_revoked_session(ui, "reauthentication-required"));
+}
+
 #[test]
 fn a_refused_watchlist_change_keeps_the_cached_list() {
     let ui = slint::Weak::<AppWindow>::default();

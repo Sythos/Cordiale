@@ -674,6 +674,8 @@ pub(crate) fn register_navigation_callbacks(
             reset_theme_view(&ui);
             // The notification lists can name private nicks and channels.
             reset_notification_view(&ui);
+            // The keyword highlights belong to this account.
+            reset_watch_view(&ui);
             // The channel list and the search belong to this account.
             reset_directory_view(&ui);
             // A copy that is still running must not open the popup later.
@@ -2739,13 +2741,31 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_watch_add = worker_tx.clone();
+    let weak_for_watch_add = ui.as_weak();
     ui.on_watch_pattern_add_requested(move |pattern| {
-        let _ = tx_for_watch_add.send(WorkerCommand::WatchPatternAdd(pattern.to_string()));
+        if weak_for_watch_add
+            .upgrade()
+            .is_some_and(|ui| ui.get_settings_watch_loaded())
+        {
+            let _ = tx_for_watch_add.send(WorkerCommand::WatchPatternAdd(pattern.to_string()));
+        }
     });
 
     let tx_for_watch_remove = worker_tx.clone();
+    let weak_for_watch_remove = ui.as_weak();
     ui.on_watch_pattern_remove_requested(move |pattern| {
-        let _ = tx_for_watch_remove.send(WorkerCommand::WatchPatternRemove(pattern.to_string()));
+        if weak_for_watch_remove
+            .upgrade()
+            .is_some_and(|ui| ui.get_settings_watch_loaded())
+        {
+            let _ =
+                tx_for_watch_remove.send(WorkerCommand::WatchPatternRemove(pattern.to_string()));
+        }
+    });
+
+    let tx_for_watch_reload = worker_tx.clone();
+    ui.on_watch_patterns_requested(move || {
+        let _ = tx_for_watch_reload.send(WorkerCommand::WatchPatternsReload);
     });
 }
 

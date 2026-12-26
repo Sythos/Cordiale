@@ -691,6 +691,8 @@ enum WorkerCommand {
     VhostSelect(String),
     WatchPatternAdd(String),
     WatchPatternRemove(String),
+    /// Asks for the keyword patterns again, while no list is loaded.
+    WatchPatternsReload,
     Disconnect,
     GoHome,
     LoadOlderHistory,
@@ -3413,6 +3415,10 @@ async fn run_worker(
                     Some(WorkerCommand::WatchPatternRemove(pattern)) => {
                         run_watch_pattern_remove(&mut state, &ui, pattern);
                     }
+                    Some(WorkerCommand::WatchPatternsReload) => {
+                        show_watchlist_error(&ui, None);
+                        request_watch_patterns(&mut state, &ui);
+                    }
                     Some(WorkerCommand::Disconnect) => {
                         persistence::log_line("disconnect requested");
                         // First: no retry may use the bearer of this account.
@@ -3474,8 +3480,10 @@ async fn run_worker(
                         state.prefs.foreground = foreground;
                         push_home(&state, &ui);
                         reply_presence::push_reply_presence(&state, &ui);
+                        // Also after a list that was still queued for the window.
                         let _ = ui.upgrade_in_event_loop(|ui| {
                             reset_notify_session(&ui);
+                            reset_watch_view(&ui);
                             reset_ignore_view(&ui);
                         });
                         // Like Cicchetto, signing out stops the radio.
@@ -4066,7 +4074,7 @@ async fn finish_connect(
             state.prefs.away_nick_suffix = None;
             // The refs of a new session start again at the first one.
             state.prefs.watchlist = WatchlistRequests::default();
-            show_watchlist_error(ui, None);
+            state.prefs.watch_patterns.clear();
             state.panels.lusers_requested.clear();
             state.panels.links_requested.clear();
             close_directory(state, ui);
@@ -4183,6 +4191,7 @@ async fn finish_connect(
                 reset_identity_view(&ui, &identity_session);
                 reset_dcc_auto_accept_view(&ui, &identity_session);
                 reset_notify_session(&ui);
+                reset_watch_view(&ui);
                 reset_ignore_view(&ui);
                 reset_security_page(&ui);
                 reset_links_view(&ui);
@@ -9628,17 +9637,8 @@ async fn handle_avatar_remove(
 
 /// Pushes the keyword-watchlist patterns to the UI.
 fn push_watch_patterns(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
-    let patterns: Vec<slint::SharedString> = state
-        .prefs
-        .watch_patterns
-        .iter()
-        .cloned()
-        .map(Into::into)
-        .collect();
-    let ui = ui.clone();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.set_settings_watch_patterns(Rc::new(slint::VecModel::from(patterns)).into());
-    });
+    let patterns = state.prefs.watch_patterns.clone();
+    let _ = ui.upgrade_in_event_loop(move |ui| show_watch_patterns(&ui, patterns));
 }
 
 /// Sends a `/links` request on the user topic — see
