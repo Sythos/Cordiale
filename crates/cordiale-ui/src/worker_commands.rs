@@ -110,12 +110,56 @@ pub(crate) fn run_reload_display_prefs(
     }
 }
 
+/// Body of the `WorkerCommand::ThemeDelete` arm of `run_worker`. Only an owned
+/// row of the active list reaches the server.
+pub(crate) async fn run_theme_delete(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+    theme_id: i64,
+) {
+    let row = active_theme_row(state, session, &format!("server:{theme_id}"));
+    if !row.is_some_and(|row| row.mine) {
+        return;
+    }
+    if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
+        let result = client.delete_theme(&token, theme_id).await;
+        report_theme_action(ui, result.err());
+        load_color_themes(state, ui).await;
+    }
+}
+
+/// Body of the `WorkerCommand::ThemePublish` arm of `run_worker`.
+pub(crate) async fn run_theme_publish(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+    theme_id: i64,
+    published: bool,
+) {
+    let row = active_theme_row(state, session, &format!("server:{theme_id}"));
+    if !row.is_some_and(|row| row.mine) {
+        return;
+    }
+    if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
+        let result = client
+            .set_theme_published(&token, theme_id, published)
+            .await;
+        report_theme_action(ui, result.err());
+        load_color_themes(state, ui).await;
+    }
+}
+
 /// Body of the `WorkerCommand::ThemeCopy` arm of `run_worker`.
 pub(crate) async fn run_theme_copy(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    session: u64,
     theme_id: i64,
 ) {
+    if active_theme_row(state, session, &format!("server:{theme_id}")).is_none() {
+        return;
+    }
     if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
         match client.copy_theme(&token, theme_id).await {
             Ok(copy) => {
@@ -606,7 +650,44 @@ pub(crate) async fn sync_window_ignores(state: &mut WorkerState, ui: &slint::Wea
     }
 }
 
-/// Body of the `WorkerCommand::MemberIgnore` arm of `run_worker`: the same
+/// The moderation and Ignore actions of a nick menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MemberAction {
+    /// Op, Deop, Voice or Devoice: the verb of the push.
+    Mode(String),
+    Kick,
+    Ban,
+    BanHost,
+    KickBan,
+    /// True to ignore, false to unignore.
+    Ignore(bool),
+}
+
+/// Body of the `WorkerCommand::MemberAction` arm of `run_worker`. `context`
+/// is the window of the menu. The action is dropped when the worker no longer
+/// has that window open: it never moves to another target.
+pub(crate) async fn run_member_action(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    action: MemberAction,
+    nick: String,
+    context: SendContext,
+) {
+    if !context.matches(state) {
+        set_command_status(ui, "action-window-changed", String::new());
+        return;
+    }
+    match action {
+        MemberAction::Mode(verb) => send_member_mode_action(state, &verb, &nick),
+        MemberAction::Kick => send_member_kick(state, &nick),
+        MemberAction::Ban => send_member_ban(state, &nick),
+        MemberAction::BanHost => start_member_host_ban(state, ui, nick, None),
+        MemberAction::KickBan => start_member_host_ban(state, ui, nick, Some(String::new())),
+        MemberAction::Ignore(add) => run_member_ignore(state, ui, nick, add).await,
+    }
+}
+
+/// The `Ignore` action of `run_member_action`: the same
 /// add and remove requests as `/ignore` and `/unignore`, on the open
 /// window's network. Unignore sends the mask of the stored plain nick rule,
 /// with no text pattern, so no other rule goes away.

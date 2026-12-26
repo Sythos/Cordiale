@@ -254,12 +254,14 @@ async fn prepare_and_upload(
     cancel: Arc<CancelFlag>,
     _queued: tokio::sync::SemaphorePermit<'static>,
 ) {
+    let mut started_notice = None;
     let work = async {
         let Ok(_slot) = UPLOAD_SLOTS.acquire().await else {
             return;
         };
         let notice = (category == UploadCategory::Video)
             .then(|| begin_shrink_notice(&job.ui, &job.shrink_notices, filename.clone()));
+        started_notice = notice.clone();
         let progress_ui = job.ui.clone();
         let progress_notice = notice.clone();
         let progress_name = filename.clone();
@@ -305,7 +307,7 @@ async fn prepare_and_upload(
             Err(kind) => {
                 match &notice {
                     Some(notice) => finish_shrink_notice(&job.ui, notice, Some(status(kind))),
-                    None => set_attach_status(&job.ui, kind, filename.clone()),
+                    None => set_session_attach_status(&job.ui, &cancel, kind, filename.clone()),
                 }
                 return;
             }
@@ -328,12 +330,12 @@ async fn prepare_and_upload(
                 ));
                 let kind =
                     encrypted_upload_error_status(err.status().map(|status| status.as_u16()));
-                set_attach_status(&job.ui, kind, filename);
+                set_session_attach_status(&job.ui, &cancel, kind, filename);
                 return;
             }
         };
         let Some(expires_at) = descriptor_expiry(&uploaded.expires_at) else {
-            set_attach_status(&job.ui, "e2e-file-failed", filename);
+            set_session_attach_status(&job.ui, &cancel, "e2e-file-failed", filename);
             return;
         };
         let descriptor = FileDescriptor::for_sealed(
@@ -349,7 +351,7 @@ async fn prepare_and_upload(
             .is_err()
         {
             persistence::log_line("encrypted attachment answer was not an upload of this server");
-            set_attach_status(&job.ui, "e2e-file-failed", filename);
+            set_session_attach_status(&job.ui, &cancel, "e2e-file-failed", filename);
             return;
         }
         persistence::log_line(&format!(
@@ -360,10 +362,15 @@ async fn prepare_and_upload(
             network: job.network.clone(),
             nick: job.nick.clone(),
             descriptor: Box::new(descriptor),
+            session: cancel.clone(),
         });
     };
     if run_unless_cancelled(&cancel, work).await.is_none() {
         persistence::log_line("encrypted attachment upload cancelled");
+        // The dropped work cannot close its own progress notice.
+        if let Some(notice) = &started_notice {
+            finish_shrink_notice(&job.ui, notice, None);
+        }
     }
 }
 
@@ -374,10 +381,15 @@ async fn prepare_and_upload(
 pub(crate) async fn send_prepared(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
-    network: String,
-    nick: String,
+    (network, nick): (String, String),
     descriptor: FileDescriptor,
+    session: &Arc<CancelFlag>,
 ) {
+    // Before any engine is used: the upload must belong to this session.
+    if session.is_cancelled() || !Arc::ptr_eq(session, &state.conn.shrink_cancel) {
+        persistence::log_line("encrypted attachment of an ended session dropped");
+        return;
+    }
     if descriptor.check_shape().is_err() {
         set_attach_status(ui, "e2e-file-failed", descriptor.name);
         return;
