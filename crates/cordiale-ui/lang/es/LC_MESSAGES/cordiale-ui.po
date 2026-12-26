@@ -1453,6 +1453,22 @@ msgid "Cordiale could not read the confirmation setting. It asks before each upl
 msgstr "Cordiale no pudo leer el ajuste de confirmación. Pregunta antes de cada subida."
 
 msgctxt "AppWindow"
+msgid "Saving…"
+msgstr "Guardando…"
+
+msgctxt "AppWindow"
+msgid "Cordiale could not save the file lifetime. New uploads use the last saved value."
+msgstr "Cordiale no pudo guardar la duración de los archivos. Las nuevas subidas usan el último valor guardado."
+
+msgctxt "AppWindow"
+msgid "Cordiale could not save the confirmation setting. The last saved value applies."
+msgstr "Cordiale no pudo guardar el ajuste de confirmación. Se aplica el último valor guardado."
+
+msgctxt "AppWindow"
+msgid "Cordiale could not save the confirmation setting. It asks before each upload."
+msgstr "Cordiale no pudo guardar el ajuste de confirmación. Pregunta antes de cada subida."
+
+msgctxt "AppWindow"
 msgid "Retry"
 msgstr "Reintentar"
 

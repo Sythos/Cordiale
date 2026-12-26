@@ -47,8 +47,9 @@ pub(crate) async fn run_directory_open(
 }
 
 /// Body of the `WorkerCommand::UploadPrefChanged` arm of `run_worker`.
-pub(crate) async fn run_upload_pref_changed(
-    state: &mut WorkerState,
+pub(crate) fn run_upload_pref_changed(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
     session: u64,
     change: upload_prefs::UploadPrefChange,
 ) {
@@ -56,18 +57,19 @@ pub(crate) async fn run_upload_pref_changed(
     if !prefs_session_matches(session) {
         return;
     }
-    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
-        return;
-    };
-    let saved = match change {
-        upload_prefs::UploadPrefChange::Ttl(ttl) => client.set_upload_ttl(token, ttl).await,
-        upload_prefs::UploadPrefChange::Confirm(confirm) => {
-            client.set_upload_confirm(token, confirm).await
-        }
-    };
-    if let Err(err) = saved {
-        persistence::log_line(&format!("upload preference save failed: {err:?}"));
-    }
+    let server = state.conn.client.clone().zip(state.conn.token.clone());
+    let ui = ui.clone();
+    // A separate task: a slow server must not stop the worker. The control
+    // stays off until the answer, so two saves of one value cannot cross.
+    tokio::spawn(async move {
+        let outcome = match server {
+            Some((client, token)) => upload_prefs::send_save(&client, &token, change).await,
+            None => upload_prefs::SaveOutcome::NotSaved,
+        };
+        let _ = ui.upgrade_in_event_loop(move |ui| {
+            upload_prefs::apply_save(&ui, session, current_prefs_session(), change, outcome);
+        });
+    });
 }
 
 /// Body of the `WorkerCommand::ReloadUploadPrefs` arm of `run_worker`.

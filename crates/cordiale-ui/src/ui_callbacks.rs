@@ -1417,10 +1417,8 @@ pub(crate) fn register_composer_callbacks(
     ui.on_upload_ttl_changed(move || {
         if let Some(ui) = weak_for_upload_ttl.upgrade() {
             let ttl = upload_ttl_for_index(ui.get_pref_upload_ttl_index());
-            let _ = tx_for_upload_ttl.send(WorkerCommand::UploadPrefChanged {
-                session: current_prefs_session(),
-                change: upload_prefs::UploadPrefChange::Ttl(ttl),
-            });
+            let change = upload_prefs::UploadPrefChange::Ttl(ttl);
+            upload_prefs::request_save(&ui, &tx_for_upload_ttl, change);
         }
     });
 
@@ -1429,10 +1427,8 @@ pub(crate) fn register_composer_callbacks(
     ui.on_upload_confirm_pref_changed(move || {
         if let Some(ui) = weak_for_upload_question.upgrade() {
             let confirm = ui.get_pref_upload_confirm();
-            let _ = tx_for_upload_question.send(WorkerCommand::UploadPrefChanged {
-                session: current_prefs_session(),
-                change: upload_prefs::UploadPrefChange::Confirm(confirm),
-            });
+            let change = upload_prefs::UploadPrefChange::Confirm(confirm);
+            upload_prefs::request_save(&ui, &tx_for_upload_question, change);
         }
     });
 
@@ -1440,6 +1436,7 @@ pub(crate) fn register_composer_callbacks(
     let weak_for_upload_retry = ui.as_weak();
     ui.on_upload_prefs_retry_requested(move || {
         if let Some(ui) = weak_for_upload_retry.upgrade() {
+            upload_prefs::retry_saves(&ui, &tx_for_upload_retry);
             let (ttl, confirm) = upload_prefs::start_retry(&ui);
             if ttl || confirm {
                 let _ = tx_for_upload_retry.send(WorkerCommand::ReloadUploadPrefs {

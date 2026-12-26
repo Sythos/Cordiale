@@ -2476,12 +2476,19 @@ export component AppWindow inherits Window {
     in-out property <bool> pref-show-bottom-bar: true;
     // Upload preferences (`/me/settings/upload-*`): the lifetime menu
     // index (see `UPLOAD_TTL_CHOICES`) and the ask-before-upload switch.
-    // Each one is "loading", "confirmed" or "failed", and its value counts
-    // only when confirmed.
+    // `pref-*` is what the control shows. Uploads use only `saved-*`, the
+    // value that the server confirmed. `failed-*` is a value to save again.
+    // The states are in `upload_prefs.rs`.
     in property <string> upload-ttl-state: "loading";
     in property <string> upload-confirm-state: "loading";
     in-out property <int> pref-upload-ttl-index: 0;
     in-out property <bool> pref-upload-confirm: false;
+    in-out property <int> saved-upload-ttl-index: 0;
+    in-out property <bool> saved-upload-confirm: false;
+    in-out property <int> failed-upload-ttl-index: 0;
+    in-out property <bool> failed-upload-confirm: false;
+    // A save of the question had no clear answer: `saved-*` can be old.
+    in-out property <bool> upload-confirm-unknown: false;
     callback upload-ttl-changed();
     callback upload-confirm-pref-changed();
     callback upload-prefs-retry-requested();
@@ -7847,7 +7854,7 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                             wrap: word-wrap;
                         }
-                        if upload-ttl-state == "confirmed" : ComboBox {
+                        if upload-ttl-state != "loading" && upload-ttl-state != "failed" : ComboBox {
                             model: [
                                 @tr("Server default"),
                                 @tr("1 hour"),
@@ -7856,6 +7863,7 @@ export component AppWindow inherits Window {
                                 @tr("3 days")
                             ];
                             current-index <=> pref-upload-ttl-index;
+                            enabled: upload-ttl-state != "saving";
                             horizontal-stretch: 0;
                             min-width: 140px;
                             selected => { upload-ttl-changed(); }
@@ -7871,9 +7879,15 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                         color: palette-muted;
                     }
-                    if upload-confirm-state == "confirmed" : CheckBox {
+                    if upload-ttl-state == "save-failed" : Text {
+                        text: @tr("Cordiale could not save the file lifetime. New uploads use the last saved value.");
+                        wrap: word-wrap;
+                        color: palette-muted;
+                    }
+                    if upload-confirm-state != "loading" && upload-confirm-state != "failed" : CheckBox {
                         text: @tr("Ask before uploading");
                         checked <=> pref-upload-confirm;
+                        enabled: upload-confirm-state != "saving";
                         toggled => { upload-confirm-pref-changed(); }
                     }
                     if upload-confirm-state == "loading" : HorizontalLayout {
@@ -7893,7 +7907,23 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                         color: palette-muted;
                     }
-                    if upload-ttl-state == "failed" || upload-confirm-state == "failed" : HorizontalLayout {
+                    if upload-ttl-state == "saving" || upload-confirm-state == "saving" : Text {
+                        text: @tr("Saving…");
+                        color: palette-muted;
+                    }
+                    if upload-confirm-state == "save-failed" : Text {
+                        text: @tr("Cordiale could not save the confirmation setting. The last saved value applies.");
+                        wrap: word-wrap;
+                        color: palette-muted;
+                    }
+                    if upload-confirm-state == "save-unknown" : Text {
+                        text: @tr("Cordiale could not save the confirmation setting. It asks before each upload.");
+                        wrap: word-wrap;
+                        color: palette-muted;
+                    }
+                    if upload-ttl-state == "failed" || upload-confirm-state == "failed"
+                        || upload-ttl-state == "save-failed" || upload-confirm-state == "save-failed"
+                        || upload-confirm-state == "save-unknown" : HorizontalLayout {
                         alignment: start;
 
                         CompactButton {

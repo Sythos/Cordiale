@@ -308,6 +308,183 @@ fn upload_preferences_never_cross_accounts() {
     assert!(upload_prefs::needs_confirmation(&ui));
 }
 
+/// A window with the confirmed values `confirm` and one hour.
+fn window_with_upload_prefs(confirm: bool) -> AppWindow {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    upload_prefs::reset(&ui);
+    upload_prefs::apply_ttl(&ui, 1, 1, &Ok(Some(3600)));
+    upload_prefs::apply_confirm(&ui, 1, 1, &Ok(confirm));
+    ui
+}
+
+#[test]
+fn an_upload_uses_only_the_saved_preferences() {
+    use crate::upload_prefs::{SaveOutcome, UploadPrefChange};
+
+    let ui = window_with_upload_prefs(true);
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ttl = UploadPrefChange::Ttl(Some(86_400));
+    let off = UploadPrefChange::Confirm(false);
+
+    // The user changes both fields at once: both wait for the server.
+    ui.set_pref_upload_ttl_index(3);
+    upload_prefs::request_save(&ui, &tx, ttl);
+    ui.set_pref_upload_confirm(false);
+    upload_prefs::request_save(&ui, &tx, off);
+    for _ in 0..2 {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::UploadPrefChanged { .. })
+        ));
+    }
+    assert_eq!(ui.get_upload_ttl_state(), "saving");
+    assert!(attach_asks_first(&ui, &path, None));
+    assert_eq!(upload_prefs::saved_ttl_index(&ui), 1);
+
+    // Both are refused: the controls show the saved values again.
+    upload_prefs::apply_save(&ui, 1, 1, ttl, SaveOutcome::NotSaved);
+    upload_prefs::apply_save(&ui, 1, 1, off, SaveOutcome::NotSaved);
+    assert_eq!(ui.get_upload_ttl_state(), "save-failed");
+    assert_eq!(ui.get_upload_confirm_state(), "save-failed");
+    assert_eq!(ui.get_pref_upload_ttl_index(), 1);
+    assert!(ui.get_pref_upload_confirm());
+    assert!(attach_asks_first(&ui, &path, None));
+    assert_eq!(upload_prefs::saved_ttl_index(&ui), 1);
+
+    // Retry sends the two proposed values again.
+    upload_prefs::retry_saves(&ui, &tx);
+    for expected in [ttl, off] {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerCommand::UploadPrefChanged { change, .. }) if change == expected
+        ));
+    }
+    upload_prefs::apply_save(&ui, 1, 1, ttl, SaveOutcome::Saved);
+    upload_prefs::apply_save(&ui, 1, 1, off, SaveOutcome::Saved);
+    assert_eq!(ui.get_upload_confirm_state(), "confirmed");
+    assert!(!attach_asks_first(&ui, &path, Some(86_400)));
+}
+
+#[test]
+fn a_refused_question_change_keeps_the_saved_behaviour() {
+    use crate::upload_prefs::{SaveOutcome, UploadPrefChange};
+
+    let ui = window_with_upload_prefs(false);
+    let on = UploadPrefChange::Confirm(true);
+    upload_prefs::apply_save(&ui, 1, 1, on, SaveOutcome::NotSaved);
+    assert!(!upload_prefs::needs_confirmation(&ui));
+    // Without a clear answer, Cordiale asks.
+    upload_prefs::apply_save(&ui, 1, 1, on, SaveOutcome::Unknown);
+    assert_eq!(ui.get_upload_confirm_state(), "save-unknown");
+    assert!(upload_prefs::needs_confirmation(&ui));
+    // A refused retry does not end the doubt.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    upload_prefs::retry_saves(&ui, &tx);
+    assert_eq!(ui.get_upload_confirm_state(), "saving");
+    upload_prefs::apply_save(&ui, 1, 1, on, SaveOutcome::NotSaved);
+    assert_eq!(ui.get_upload_confirm_state(), "save-unknown");
+    assert!(upload_prefs::needs_confirmation(&ui));
+    // The new read shows that the server has the value.
+    upload_prefs::apply_save(&ui, 1, 1, on, SaveOutcome::Read(on));
+    assert_eq!(ui.get_upload_confirm_state(), "confirmed");
+    assert!(upload_prefs::needs_confirmation(&ui));
+}
+
+#[test]
+fn a_stopped_worker_fails_the_upload_preference_save() {
+    let ui = window_with_upload_prefs(true);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    drop(rx);
+    ui.set_pref_upload_confirm(false);
+    upload_prefs::request_save(&ui, &tx, upload_prefs::UploadPrefChange::Confirm(false));
+    assert_eq!(ui.get_upload_confirm_state(), "save-failed");
+    assert!(ui.get_pref_upload_confirm());
+    assert!(upload_prefs::needs_confirmation(&ui));
+}
+
+#[test]
+fn a_save_answer_of_an_earlier_session_changes_nothing() {
+    use crate::upload_prefs::{SaveOutcome, UploadPrefChange};
+
+    let ui = window_with_upload_prefs(true);
+    let off = UploadPrefChange::Confirm(false);
+    upload_prefs::apply_save(&ui, 1, 2, off, SaveOutcome::Saved);
+    upload_prefs::apply_save(&ui, 1, 2, UploadPrefChange::Ttl(None), SaveOutcome::Saved);
+    assert!(upload_prefs::needs_confirmation(&ui));
+    assert_eq!(upload_prefs::saved_ttl_index(&ui), 1);
+}
+
+#[test]
+fn a_rejected_upload_preference_put_is_not_saved() {
+    use crate::upload_prefs::{SaveOutcome, UploadPrefChange};
+
+    let off = UploadPrefChange::Confirm(false);
+    network_test_runtime().block_on(async {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(422))
+            .mount(&server)
+            .await;
+        let client = GrappaClient::new(server.uri());
+        let token = placeholder_password();
+        let outcome = upload_prefs::send_save(&client, &token, off).await;
+        assert_eq!(outcome, SaveOutcome::NotSaved);
+    });
+}
+
+#[test]
+fn a_timed_out_upload_preference_put_reads_the_value_again() {
+    use crate::upload_prefs::{SaveOutcome, UploadPrefChange};
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let (received, arrived) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut received = Some(received);
+        // The PUT stays open and gets no answer. The GET gets one.
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            if request.starts_with(b"PUT") {
+                if let Some(received) = received.take() {
+                    let _ = received.send(());
+                }
+            } else {
+                let body = r#"{"upload_confirm_enabled":true}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            open.push(stream);
+        }
+    });
+    let client = GrappaClient::new(url);
+    let token = placeholder_password();
+    network_test_runtime().block_on(async {
+        let save = upload_prefs::send_save(&client, &token, UploadPrefChange::Confirm(false));
+        let expire = async {
+            arrived.await.expect("the request arrives");
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(31)).await;
+            tokio::time::resume();
+        };
+        let (outcome, ()) = tokio::join!(save, expire);
+        assert_eq!(outcome, SaveOutcome::Read(UploadPrefChange::Confirm(true)));
+    });
+}
+
 /// Gives `path` to the upload of the locked window of `name` on `libera`.
 async fn attach_in_locked_window(
     state: &mut WorkerState,
