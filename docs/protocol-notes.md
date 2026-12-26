@@ -1974,9 +1974,12 @@ slot e la pulizia. Cambia solo `e2e_pairing_flow.rs`.
 - **Slot e pulizia.** Lo slot di `E2eStateStore` tiene un record senza chiavi (ruolo, id,
   inizio). Si svuota a successo, annullamento, scadenza (300 s), errore e riavvio
   (`take_stale_pairing`: il record trovato all'avvio è sempre vecchio; il rendezvous si chiude).
-- **UI.** Comandi `/e2e pair | join <link> | accept | decline | code <nn> | cancel`. Il link si mostra come testo
-  nella barra di stato e come immagine QR in una finestra (dato: `PairingLink::url`, disegno con
-  `qrcode`). All'avvio della sessione `E2eEngine::provision_for_network` crea l'identità di un
+- **UI.** Comandi `/e2e pair | join <codice> | accept | decline | code <nn> | cancel`. Cordiale non crea link né QR.
+  Con protocollo del server 55 o successivo il nuovo dispositivo controlla l'offerta e usa «Accept» o
+  `/e2e accept`. Sotto la 55 la finestra Avviso del primo dispositivo mostra il codice di abbinamento
+  `<id>.<chiave>`, da scrivere con `/e2e join <codice>`. `/e2e join` accetta anche un link di un altro
+  client che contiene il codice. Il codice di confronto a due cifre è un passo successivo: serve a
+  verificare che i due dispositivi abbiano lo stesso segreto. All'avvio della sessione `E2eEngine::provision_for_network` crea l'identità di un
   primo dispositivo (master, file di stato, bundle pubblicato); un server senza le rotte E2E o una
   rete azzerata restano come prima.
 
@@ -2057,8 +2060,10 @@ Cordiale non lo usa più.
 - **Apertura con offerta.** `POST /e2e/pairings` con `{"curve": "<chiave pubblica, 43 caratteri>"}` apre il
   rendezvous e lo offre agli altri dispositivi dell account. La chiave si crea prima della chiamata
   (`PairingSession::create_with`). Con un server sotto la 55 il corpo resta vuoto: il server ignora `curve`
-  e non offre nulla. In quel caso la barra di stato mostra il codice `<id>.<chiave>` da scrivere con
-  `/e2e join` sul nuovo dispositivo; la finestra lo dice e non mostra né link né QR.
+  e non offre nulla. In quel caso la finestra Avviso mostra il codice di abbinamento `<id>.<chiave>` da scrivere con
+  `/e2e join <codice>` sul nuovo dispositivo; la finestra di abbinamento lo dice e non mostra né link né QR.
+  Con un server dalla 55 il nuovo dispositivo controlla l'offerta e usa «Accept» o `/e2e accept`. In
+  entrambi i casi il codice di confronto a due cifre viene dopo.
 - **Evento.** `e2e_pairing_offered` sul canale utente: `rendezvous_id`, `curve`, `expires_at`. Non porta
   la rete. `GET /e2e/pairings/offer` (`GrappaClient::fetch_pairing_offer`, solo dalla 55) dà la stessa
   offerta a un client che non è sul socket; Cordiale non lo chiama da solo.
