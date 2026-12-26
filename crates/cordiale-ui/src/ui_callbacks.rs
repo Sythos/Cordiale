@@ -2329,6 +2329,8 @@ pub(crate) fn register_settings_callbacks(
         let leaving = weak_for_network_selected.upgrade().and_then(|ui| {
             if ui.get_settings_network() != network {
                 ui.set_settings_network(network.clone());
+                // No row of the earlier network stays clickable.
+                reset_notify_view(&ui);
             }
             let shown = ui.get_identity_network().to_string();
             (!shown.is_empty()).then(|| {
@@ -2471,13 +2473,32 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_notify_add = worker_tx.clone();
+    let weak_for_notify_add = ui.as_weak();
     ui.on_notify_add_requested(move |nick| {
-        let _ = tx_for_notify_add.send(WorkerCommand::NotifyAdd(nick.to_string()));
+        let nick = nick.trim().to_string();
+        let Some(ui) = weak_for_notify_add.upgrade() else {
+            return;
+        };
+        if nick.is_empty() {
+            return;
+        }
+        if let Some(target) = notify_target(&ui) {
+            ui.set_settings_notify_error("".into());
+            let _ = tx_for_notify_add.send(WorkerCommand::NotifyAdd { target, nick });
+        }
     });
 
     let tx_for_notify_remove = worker_tx.clone();
+    let weak_for_notify_remove = ui.as_weak();
     ui.on_notify_remove_requested(move |nick| {
-        let _ = tx_for_notify_remove.send(WorkerCommand::NotifyRemove(nick.to_string()));
+        let Some(ui) = weak_for_notify_remove.upgrade() else {
+            return;
+        };
+        if let Some(target) = notify_target(&ui) {
+            ui.set_settings_notify_error("".into());
+            let nick = nick.to_string();
+            let _ = tx_for_notify_remove.send(WorkerCommand::NotifyRemove { target, nick });
+        }
     });
 
     let tx_for_watch_add = worker_tx.clone();
