@@ -289,6 +289,7 @@ pub(crate) async fn handle_part_channel(
         .transcript
         .reply_contexts
         .remove(&(network.clone(), channel.clone()));
+    unsent::drop_held_replies(&mut state.transcript.unsent, &network, &channel);
     state
         .transcript
         .presence_log
@@ -453,6 +454,7 @@ pub(crate) fn dismiss_kicked_window_locally(
         .retain(|(known_network, known_channel), _| {
             window_state_key(known_network, known_channel) != key
         });
+    unsent::drop_held_replies(&mut state.transcript.unsent, network, channel);
     state
         .transcript
         .presence_log
