@@ -19617,6 +19617,73 @@ fn input_history_does_not_save_secret_commands() {
 }
 
 #[test]
+fn input_history_keeps_raw_commands_in_memory_only() {
+    let (_dir, path) = history_store_path("raw");
+    let key = history_key("libera", "#rust");
+    let raw = [
+        "/raw JOIN #room fake-key",
+        "  /QUOTE   MODE #room +k fake-key",
+        "/quote PRIVMSG NickServ :IDENTIFY fake-password",
+    ];
+    let mut history = persistent_history(&path, "account");
+    history.record(&key, "//raw is text");
+    for line in raw {
+        history.record(&key, line);
+    }
+    history.flush();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("fake-key"));
+    assert!(!text.contains("fake-password"));
+    // The session still recalls the raw commands.
+    let mut current = String::new();
+    for line in raw.iter().rev() {
+        current = history.navigate(&key, true, &current).unwrap();
+        assert_eq!(current, *line);
+    }
+
+    // The end of the session drops them.
+    history.clear();
+    history.bind_account("account");
+    assert_eq!(
+        history.navigate(&key, true, "").as_deref(),
+        Some("//raw is text")
+    );
+    assert_eq!(history.navigate(&key, true, "//raw is text"), None);
+    drop(history);
+
+    let mut history = persistent_history(&path, "account");
+    assert_eq!(
+        history.navigate(&key, true, "").as_deref(),
+        Some("//raw is text")
+    );
+    assert_eq!(history.navigate(&key, true, "//raw is text"), None);
+}
+
+#[test]
+fn input_history_removes_old_raw_commands_from_the_file_at_start() {
+    let (_dir, path) = history_store_path("old-raw");
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path.clone());
+    let list = |account: &str, entries: &[&str]| cordiale_core::input_history_store::StoredList {
+        account: account.to_string(),
+        network: "libera".to_string(),
+        channel: "#rust".to_string(),
+        entries: entries.iter().map(|entry| entry.to_string()).collect(),
+    };
+    store
+        .save(&[
+            list("account-a", &["one", "/raw JOIN #room fake-key"]),
+            list("account-b", &["theirs"]),
+        ])
+        .unwrap();
+    let writer = input_history::open_writer(store);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("fake-key"));
+    assert_eq!(
+        writer.load().unwrap(),
+        [list("account-a", &["one"]), list("account-b", &["theirs"])]
+    );
+}
+
+#[test]
 fn sign_out_removes_the_saved_history_of_the_account_only() {
     let (_dir, path) = history_store_path("sign-out");
     let key = history_key("libera", "#rust");
