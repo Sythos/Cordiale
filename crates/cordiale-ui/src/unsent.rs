@@ -112,12 +112,48 @@ pub(crate) fn accept(
         return;
     };
     state.transcript.drafts.insert(key.clone(), text);
-    if let Some(reply) = reply {
+    if let Some(mut reply) = reply {
+        // The held text can name a nick that the author does not have now.
+        let rewrite = reply.sync_quote();
         state.transcript.reply_contexts.insert(key.clone(), reply);
-        // Members can leave while the reply is set aside.
+        // A new roster can arrive without a presence event.
         reply_presence::refresh_roster(state, key);
+        if let Some(rewrite) = rewrite {
+            reply_presence::apply_draft_rewrite(state, ui, key, rewrite);
+        }
     }
     reply_presence::push_reply_presence(state, ui);
+}
+
+/// The replies of the held lines of a window. They follow the presence events
+/// of the channel, but their text changes only in [`accept`].
+pub(crate) fn held_replies<'a>(
+    held: &'a mut HashMap<(String, String), VecDeque<Unsent>>,
+    key: &(String, String),
+) -> impl Iterator<Item = &'a mut reply_presence::ReplyContext> + 'a {
+    held.get_mut(key)
+        .into_iter()
+        .flatten()
+        .filter_map(|line| line.reply.as_mut())
+}
+
+/// Ends the replies of the held lines of a channel. The text stays held.
+pub(crate) fn drop_held_replies(
+    held: &mut HashMap<(String, String), VecDeque<Unsent>>,
+    network: &str,
+    channel: &str,
+) {
+    let key = window_state_key(network, channel);
+    for (_, lines) in held
+        .iter_mut()
+        .filter(|((known_network, known_channel), _)| {
+            window_state_key(known_network, known_channel) == key
+        })
+    {
+        for line in lines {
+            line.reply = None;
+        }
+    }
 }
 
 /// The user gives up the oldest held line of the open window.

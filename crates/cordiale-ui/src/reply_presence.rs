@@ -330,6 +330,18 @@ impl ReplyContext {
     pub(crate) fn set_quote(&mut self, quote: String) {
         self.quote = quote;
     }
+
+    /// Puts the current nick into the quote head. Returns the rewrite (old
+    /// quote, new quote) when the quote named an earlier nick.
+    pub(crate) fn sync_quote(&mut self) -> Option<(String, String)> {
+        let (named, rest) = self.quote.strip_prefix('<')?.split_once("> ")?;
+        if named == self.nick {
+            return None;
+        }
+        let after = quote_head(&self.nick) + rest;
+        let before = std::mem::replace(&mut self.quote, after.clone());
+        Some((before, after))
+    }
 }
 
 /// Whether the current channel's pending reply targets someone who left.
@@ -457,8 +469,8 @@ pub(crate) fn start_reply(
 }
 
 /// Feeds one join/part/quit/kick/nick_change frame to the presence log and
-/// to the pending reply of `key`. Returns the rewrite (old quote, new quote)
-/// to apply to the draft when the quoted member changed nick.
+/// to the pending and held replies of `key`. Returns the rewrite (old quote,
+/// new quote) to apply to the draft when the quoted member changed nick.
 pub(crate) fn track_frame(
     state: &mut WorkerState,
     key: &(String, String),
@@ -480,6 +492,7 @@ pub(crate) fn track_frame(
         log.note_message(id);
     }
     let context = state.transcript.reply_contexts.get_mut(key);
+    let held = unsent::held_replies(&mut state.transcript.unsent, key);
     match kind {
         "join" => {
             log.note_join(actor?, casemapping);
@@ -488,7 +501,9 @@ pub(crate) fn track_frame(
         "part" | "quit" => {
             let nick = actor?;
             log.note_departure(nick);
-            context?.on_departure(nick, casemapping);
+            for reply in context.into_iter().chain(held) {
+                reply.on_departure(nick, casemapping);
+            }
             None
         }
         "kick" => {
@@ -497,7 +512,9 @@ pub(crate) fn track_frame(
                 .and_then(|meta| meta.get("target"))
                 .and_then(Value::as_str)?;
             log.note_departure(nick);
-            context?.on_departure(nick, casemapping);
+            for reply in context.into_iter().chain(held) {
+                reply.on_departure(nick, casemapping);
+            }
             None
         }
         "nick_change" => {
@@ -507,6 +524,9 @@ pub(crate) fn track_frame(
                 .and_then(|meta| meta.get("new_nick"))
                 .and_then(Value::as_str)?;
             log.note_rename(old, new, casemapping);
+            for reply in held {
+                reply.on_rename(old, new, casemapping);
+            }
             let context = context?;
             let previous = context.on_rename(old, new, casemapping)?;
             let before = context.quote().to_string();
@@ -518,7 +538,7 @@ pub(crate) fn track_frame(
     }
 }
 
-/// Re-checks the pending reply of `key` against a refreshed roster.
+/// Re-checks the pending and held replies of `key` against a refreshed roster.
 pub(crate) fn refresh_roster(state: &mut WorkerState, key: &(String, String)) {
     let casemapping = network_casemapping(state, &key.0);
     let roster = state
@@ -527,8 +547,10 @@ pub(crate) fn refresh_roster(state: &mut WorkerState, key: &(String, String)) {
         .get(key)
         .cloned()
         .unwrap_or_default();
-    if let Some(context) = state.transcript.reply_contexts.get_mut(key) {
-        context.on_roster(&roster, casemapping);
+    let context = state.transcript.reply_contexts.get_mut(key);
+    let held = unsent::held_replies(&mut state.transcript.unsent, key);
+    for reply in context.into_iter().chain(held) {
+        reply.on_roster(&roster, casemapping);
     }
 }
 
