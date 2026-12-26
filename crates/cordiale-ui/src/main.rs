@@ -423,6 +423,10 @@ enum WorkerCommand {
         ttl: bool,
         confirm: bool,
     },
+    /// Reads again the display preferences after a failed read.
+    ReloadDisplayPrefs {
+        session: u64,
+    },
     /// Reply on a chat row: the author's nick and the raw message body.
     ReplyToMessage {
         nick: String,
@@ -2799,6 +2803,9 @@ async fn run_worker(
                     }) => {
                         run_reload_upload_prefs(&state, &ui, session, ttl, confirm);
                     }
+                    Some(WorkerCommand::ReloadDisplayPrefs { session }) => {
+                        run_reload_display_prefs(&state, &ui, session);
+                    }
                     Some(WorkerCommand::SendMessage {
                         body,
                         context,
@@ -4159,16 +4166,7 @@ async fn finish_connect(
                     language_choices,
                 )
                 .await;
-                match prefs_client.fetch_display_prefs(&prefs_token).await {
-                    Ok(prefs) => {
-                        let _ = ui_for_prefs.upgrade_in_event_loop(move |ui| {
-                            apply_session_display_prefs(&ui, prefs_session, &prefs);
-                        });
-                    }
-                    Err(err) => {
-                        persistence::log_line(&format!("display prefs fetch failed: {err:?}"));
-                    }
-                }
+                load_display_prefs(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session).await;
                 load_picker_aliases(
                     &prefs_client,
                     &prefs_token,
@@ -11007,19 +11005,43 @@ fn local_timestamp(payload: &Value) -> String {
 /// loading state until a response applies.
 pub(crate) fn reset_display_prefs(ui: &AppWindow) {
     ui.set_display_prefs_loaded(false);
+    ui.set_display_prefs_failed(false);
     show_display_prefs(ui, &DisplayPrefs::default());
 }
 
 fn apply_display_prefs(ui: &AppWindow, prefs: &DisplayPrefs) {
     show_display_prefs(ui, prefs);
     ui.set_display_prefs_loaded(true);
+    ui.set_display_prefs_failed(false);
 }
 
-/// Applies a response only while the session that asked for it is current.
-fn apply_session_display_prefs(ui: &AppWindow, session: u64, prefs: &DisplayPrefs) {
-    if prefs_session_matches(session) {
-        apply_display_prefs(ui, prefs);
+/// Applies an answer only while the session that asked for it is current.
+/// No preferences means that the read failed: Settings then offers a retry.
+fn apply_session_display_prefs(ui: &AppWindow, session: u64, prefs: Option<&DisplayPrefs>) {
+    if !prefs_session_matches(session) {
+        return;
     }
+    match prefs {
+        Some(prefs) => apply_display_prefs(ui, prefs),
+        None => ui.set_display_prefs_failed(true),
+    }
+}
+
+/// Reads the display preferences of the account and shows the answer.
+async fn load_display_prefs(
+    client: &GrappaClient,
+    token: &str,
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+) {
+    let answer = client.fetch_display_prefs(token).await;
+    if let Err(err) = &answer {
+        persistence::log_line(&format!("display prefs fetch failed: {err:?}"));
+    }
+    let prefs = answer.ok();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        apply_session_display_prefs(&ui, session, prefs.as_ref());
+    });
 }
 
 /// Shows the display preferences on screen and in the renderer. An absent

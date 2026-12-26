@@ -2456,6 +2456,8 @@ export component AppWindow inherits Window {
     in property <float> palette-background-opacity: 1;
     in property <[ThemeChoiceRow]> theme-choices: [];
     in property <bool> display-prefs-loaded: false;
+    // True after a failed read, until a retry or a new session.
+    in property <bool> display-prefs-failed: false;
     in-out property <bool> pref-colored-nicklist: true;
     // `display_prefs.date_format` (protocol v29), by `DateFormat::ALL`
     // index. `pref-date-format-set` is false while the server hasn't sent
@@ -3245,6 +3247,7 @@ export component AppWindow inherits Window {
     callback admin-settings-save();
     callback theme-toggle-requested();
     callback display-prefs-changed(int);
+    callback display-prefs-retry-requested();
     // Grappa's push notifications (`/me/settings/notification-prefs`),
     // read when Settings > Notifications opens.
     in property <bool> notify-prefs-loaded: false;
@@ -8072,7 +8075,7 @@ export component AppWindow inherits Window {
 
             if settings-section == "display" : SectionCard {
                 icon: "🖥";
-                title: display-prefs-loaded ? @tr("Display preferences") : @tr("Loading…");
+                title: display-prefs-loaded || display-prefs-failed ? @tr("Display preferences") : @tr("Loading…");
 
                 HorizontalLayout {
                     spacing: 8px;
@@ -8099,6 +8102,20 @@ export component AppWindow inherits Window {
                             font-size-percent = 100;
                             font-size-changed(100);
                         }
+                    }
+                }
+
+                if display-prefs-failed : Text {
+                    text: @tr("Cordiale could not read the display preferences.");
+                    wrap: word-wrap;
+                    color: palette-muted;
+                }
+                if display-prefs-failed : HorizontalLayout {
+                    alignment: start;
+
+                    CompactButton {
+                        text: @tr("Retry");
+                        clicked => { display-prefs-retry-requested(); }
                     }
                 }
 

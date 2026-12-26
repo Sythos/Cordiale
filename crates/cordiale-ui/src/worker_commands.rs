@@ -93,6 +93,21 @@ pub(crate) fn run_reload_upload_prefs(
     }
 }
 
+/// Body of the `WorkerCommand::ReloadDisplayPrefs` arm of `run_worker`.
+pub(crate) fn run_reload_display_prefs(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+) {
+    if !prefs_session_matches(session) {
+        return;
+    }
+    if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
+        let (client, token, ui) = (client.clone(), token.clone(), ui.clone());
+        tokio::spawn(async move { load_display_prefs(&client, &token, &ui, session).await });
+    }
+}
+
 /// Body of the `WorkerCommand::ThemeCopy` arm of `run_worker`.
 pub(crate) async fn run_theme_copy(
     state: &mut WorkerState,

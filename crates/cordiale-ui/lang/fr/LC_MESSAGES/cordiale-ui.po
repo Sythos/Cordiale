@@ -209,6 +209,10 @@ msgid "Display preferences"
 msgstr "Préférences d'affichage"
 
 msgctxt "AppWindow"
+msgid "Cordiale could not read the display preferences."
+msgstr "Cordiale n'a pas pu lire les préférences d'affichage."
+
+msgctxt "AppWindow"
 msgid "Loading…"
 msgstr "Chargement…"
 

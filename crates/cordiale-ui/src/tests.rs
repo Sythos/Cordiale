@@ -23995,7 +23995,7 @@ fn display_preferences_never_cross_accounts() {
     let a = begin_prefs_session();
     reset_display_prefs(&ui);
     assert!(!ui.get_display_prefs_loaded());
-    apply_session_display_prefs(&ui, a, &changed_display_prefs());
+    apply_session_display_prefs(&ui, a, Some(&changed_display_prefs()));
     assert!(ui.get_display_prefs_loaded());
     assert_eq!(shown_display_prefs(&ui), changed_display_prefs());
 
@@ -24005,9 +24005,11 @@ fn display_preferences_never_cross_accounts() {
     assert!(!ui.get_display_prefs_loaded());
     assert_eq!(shown_display_prefs(&ui), default_shown_display_prefs());
 
-    // A late response of A changes nothing.
-    apply_session_display_prefs(&ui, a, &changed_display_prefs());
+    // A late response or failure of A changes nothing.
+    apply_session_display_prefs(&ui, a, Some(&changed_display_prefs()));
+    apply_session_display_prefs(&ui, a, None);
     assert!(!ui.get_display_prefs_loaded());
+    assert!(!ui.get_display_prefs_failed());
     assert_eq!(shown_display_prefs(&ui), default_shown_display_prefs());
 
     // A partial response of B: the absent fields have their defaults.
@@ -24015,7 +24017,7 @@ fn display_preferences_never_cross_accounts() {
         colored_nicklist: Some(false),
         ..DisplayPrefs::default()
     };
-    apply_session_display_prefs(&ui, b, &partial);
+    apply_session_display_prefs(&ui, b, Some(&partial));
     let expected = DisplayPrefs {
         colored_nicklist: Some(false),
         ..default_shown_display_prefs()
@@ -24024,11 +24026,43 @@ fn display_preferences_never_cross_accounts() {
     assert_eq!(shown_display_prefs(&ui), expected);
 
     // The response of A arrives after the response of B.
-    apply_session_display_prefs(&ui, a, &changed_display_prefs());
+    apply_session_display_prefs(&ui, a, Some(&changed_display_prefs()));
     assert_eq!(shown_display_prefs(&ui), expected);
 
     // No reset and no response saves a value.
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_failed_display_preference_read_can_be_retried() {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ui_callbacks::register_notification_callbacks(&ui, &tx);
+    let session = begin_prefs_session();
+    reset_display_prefs(&ui);
+
+    apply_session_display_prefs(&ui, session, None);
+    assert!(ui.get_display_prefs_failed());
+    assert!(!ui.get_display_prefs_loaded());
+    assert_eq!(shown_display_prefs(&ui), default_shown_display_prefs());
+
+    // One failure starts one retry, and the card loads again.
+    ui.invoke_display_prefs_retry_requested();
+    ui.invoke_display_prefs_retry_requested();
+    assert!(!ui.get_display_prefs_failed());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(WorkerCommand::ReloadDisplayPrefs { session: sent }) if sent == session
+    ));
+    assert!(rx.try_recv().is_err());
+
+    apply_session_display_prefs(&ui, session, Some(&changed_display_prefs()));
+    assert!(ui.get_display_prefs_loaded());
+    assert_eq!(shown_display_prefs(&ui), changed_display_prefs());
 }
 
 #[test]
@@ -24042,7 +24076,7 @@ fn sign_out_resets_the_display_preferences() {
     let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
     let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
     ui_callbacks::register_navigation_callbacks(&ui, &tx, &history, &usage);
-    apply_session_display_prefs(&ui, begin_prefs_session(), &changed_display_prefs());
+    apply_session_display_prefs(&ui, begin_prefs_session(), Some(&changed_display_prefs()));
 
     ui.invoke_disconnect_requested();
 

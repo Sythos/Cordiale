@@ -1872,6 +1872,19 @@ pub(crate) fn register_notification_callbacks(
         }
     });
 
+    let tx_for_prefs_retry = worker_tx.clone();
+    let weak_for_prefs_retry = ui.as_weak();
+    ui.on_display_prefs_retry_requested(move || {
+        if let Some(ui) = weak_for_prefs_retry.upgrade() {
+            // Back to loading, so one failed read starts one retry.
+            if ui.get_display_prefs_failed() {
+                ui.set_display_prefs_failed(false);
+                let session = current_prefs_session();
+                let _ = tx_for_prefs_retry.send(WorkerCommand::ReloadDisplayPrefs { session });
+            }
+        }
+    });
+
     let tx_for_notify_load = worker_tx.clone();
     ui.on_notification_prefs_requested(move || {
         let _ = tx_for_notify_load.send(WorkerCommand::LoadNotificationPrefs);
