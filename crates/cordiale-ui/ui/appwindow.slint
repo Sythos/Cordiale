@@ -2287,8 +2287,17 @@ export component AppWindow inherits Window {
     in-out property <bool> pref-show-peer-profiles: false;
     callback personal-prefs-save-requested();
     // Per-network DCC auto-accept for peers with an open private window.
+    // It has a meaning only in the two confirmed states.
     in-out property <bool> pref-dcc-auto-accept: false;
+    // 0 loading, 1 confirmed off, 2 confirmed on, 3 read failed.
+    in-out property <int> dcc-auto-accept-state: 0;
+    // The last value that the server confirmed: -1 none, 0 off, 1 on.
+    in-out property <int> dcc-auto-accept-last: -1;
+    in-out property <bool> dcc-auto-accept-save-failed: false;
+    // The account session of the value. Empty means no session.
+    in-out property <string> dcc-auto-accept-session: "";
     callback dcc-auto-accept-toggled(bool);
+    callback dcc-auto-accept-reload();
     // Upload limits from `server_settings_changed`, hidden until announced.
     in property <bool> server-upload-limits-known: false;
     in property <UploadLimitsRow> server-upload-limits;
@@ -3245,6 +3254,7 @@ export component AppWindow inherits Window {
     // Grappa's push notifications (`/me/settings/notification-prefs`),
     // read when Settings > Notifications opens.
     in property <bool> notify-prefs-loaded: false;
+    in property <bool> notify-prefs-failed: false;
     in-out property <bool> notify-channel-mentions: true;
     in-out property <bool> notify-channel-all: false;
     in-out property <bool> notify-private-all: true;
@@ -7903,11 +7913,38 @@ export component AppWindow inherits Window {
                         enabled: settings-network != "" && identity-network == settings-network;
                         edited => { identity-realname-edited = true; }
                     }
-                    CheckBox {
+                    if dcc-auto-accept-state == 1 || dcc-auto-accept-state == 2 : CheckBox {
                         text: @tr("Accept DCC files from open private conversations automatically");
                         checked <=> pref-dcc-auto-accept;
                         enabled: settings-network != "";
                         toggled => { dcc-auto-accept-toggled(self.checked); }
+                    }
+                    if settings-network != "" && dcc-auto-accept-state == 0 : Text {
+                        text: @tr("DCC auto-accept: waiting for the server…");
+                        wrap: word-wrap;
+                    }
+                    if settings-network != "" && dcc-auto-accept-state == 3 : Text {
+                        text: dcc-auto-accept-last == 1
+                            ? @tr("Cannot read the DCC auto-accept setting. Last confirmed value: on.")
+                            : (dcc-auto-accept-last == 0
+                                ? @tr("Cannot read the DCC auto-accept setting. Last confirmed value: off.")
+                                : @tr("Cannot read the DCC auto-accept setting. The value is unknown."));
+                        wrap: word-wrap;
+                    }
+                    if settings-network != "" && dcc-auto-accept-save-failed : Text {
+                        text: @tr("Cannot save the DCC auto-accept setting. The box shows the last confirmed value.");
+                        wrap: word-wrap;
+                    }
+                    if settings-network != "" && (dcc-auto-accept-state == 3 || dcc-auto-accept-save-failed) : CompactButton {
+                        text: @tr("Retry");
+                        a11y-label: @tr("Retry");
+                        clicked => {
+                            if (dcc-auto-accept-save-failed) {
+                                dcc-auto-accept-toggled(!pref-dcc-auto-accept);
+                            } else {
+                                dcc-auto-accept-reload();
+                            }
+                        }
                     }
                     CompactButton {
                         text: "💾  " + @tr("Save");
@@ -8561,8 +8598,17 @@ export component AppWindow inherits Window {
                     text: @tr("Push notifications Grappa sends to your devices (such as Cicchetto on a phone) while none of them is in use.");
                     wrap: word-wrap;
                 }
-                if !notify-prefs-loaded : Text {
+                if !notify-prefs-loaded && !notify-prefs-failed : Text {
                     text: @tr("Loading…");
+                }
+                if !notify-prefs-loaded && notify-prefs-failed : Text {
+                    text: @tr("Could not load the notification settings.");
+                    wrap: word-wrap;
+                }
+                if !notify-prefs-loaded && notify-prefs-failed : CompactButton {
+                    text: @tr("Retry");
+                    a11y-label: @tr("Retry");
+                    clicked => { notification-prefs-requested(); }
                 }
                 if notify-prefs-loaded : VerticalLayout {
                     spacing: 6px;

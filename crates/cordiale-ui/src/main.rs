@@ -39,6 +39,7 @@ mod channels;
 mod command_replies;
 mod command_usage;
 mod dates;
+mod dcc_auto_accept;
 mod dcc_result;
 mod debug_info;
 mod e2e_files;
@@ -150,6 +151,7 @@ use admin_loads::*;
 use attach_target::*;
 use channels::*;
 use command_replies::*;
+use dcc_auto_accept::*;
 use e2e_runtime::*;
 use frames::*;
 use history::*;
@@ -603,7 +605,13 @@ enum WorkerCommand {
         /// doesn't offer the setting (older than protocol v32).
         away_nick_suffix: Option<String>,
     },
-    DccAutoAcceptToggle(bool),
+    DccAutoAcceptToggle {
+        /// The account session and network that the checkbox showed.
+        session: String,
+        network: String,
+        enabled: bool,
+    },
+    DccAutoAcceptReload,
     NotifyAdd {
         target: NotifyTarget,
         nick: String,
@@ -1620,6 +1628,8 @@ struct SettingsState {
     /// The profile fields as Grappa last reported them, for each session
     /// and network; a save sends only what differs from these.
     profile_baselines: HashMap<ProfileSource, ProfileFields>,
+    /// The DCC auto-accept values that the server confirmed.
+    dcc_auto_accept: DccAutoAccept,
     /// Upload limits from the latest `server_settings_changed`, shown read
     /// only in Settings (Cordiale doesn't upload files yet).
     upload_limits: Option<UploadLimits>,
@@ -1629,6 +1639,9 @@ struct SettingsState {
     /// Last push-notification map read from Grappa; edits overlay the
     /// toggles Cordiale shows and send the whole map back.
     notification_prefs: Option<serde_json::Map<String, Value>>,
+    /// Preference session of the signed-in account, set at sign-in. A
+    /// notification reply applies only while this session is current.
+    prefs_session: u64,
     /// Last announced web-client bundle `(hash, version)`, only to log a
     /// change once; it names Cicchetto's build, not this app.
     web_bundle: Option<(String, Option<String>)>,
@@ -1912,14 +1925,32 @@ struct WorkerState {
     e2e: E2eRuntime,
 }
 
+/// Maximum number of replies the Services console shows and remembers.
+const SERVICE_CONSOLE_LINE_LIMIT: usize = 500;
+
 /// One open Services console. `since_id` is captured before the help
 /// request, so old or delayed scrollback does not appear as a new reply.
+///
+/// `lines` holds at most `SERVICE_CONSOLE_LINE_LIMIT` replies with their
+/// message IDs, and it is the only deduplication state. When a reply leaves
+/// this window, `since_id` rises to its ID. The console then rejects each
+/// reply at or below that ID, also a late reply that it never showed.
 struct ServiceConsoleState {
     network: String,
     service: String,
     since_id: Option<i64>,
-    seen_ids: std::collections::HashSet<i64>,
-    lines: Vec<String>,
+    lines: VecDeque<(i64, String)>,
+}
+
+impl ServiceConsoleState {
+    fn new(network: String, service: String, since_id: Option<i64>) -> Self {
+        Self {
+            network,
+            service,
+            since_id,
+            lines: VecDeque::new(),
+        }
+    }
 }
 
 /// Number of commands the Services console remembers.
@@ -2168,7 +2199,9 @@ impl WorkerState {
                 upload_limits: None,
                 server_auto_away_default: None,
                 notification_prefs: None,
+                prefs_session: 0,
                 web_bundle: None,
+                dcc_auto_accept: DccAutoAccept::default(),
                 watch_patterns: Vec::new(),
                 watchlist: WatchlistRequests::default(),
                 theme: settings.theme,
@@ -3199,8 +3232,12 @@ async fn run_worker(
                         )
                         .await;
                     }
-                    Some(WorkerCommand::DccAutoAcceptToggle(enabled)) => {
-                        run_dcc_auto_accept_toggle(&mut state, enabled).await;
+                    Some(WorkerCommand::DccAutoAcceptToggle { session, network, enabled }) => {
+                        run_dcc_auto_accept_toggle(&mut state, &ui, session, network, enabled)
+                            .await;
+                    }
+                    Some(WorkerCommand::DccAutoAcceptReload) => {
+                        load_dcc_auto_accept(&mut state, &ui).await;
                     }
                     Some(WorkerCommand::IgnoreAdd { mask, text_pattern }) => {
                         run_ignore_add(&mut state, &ui, mask, text_pattern).await;
@@ -4001,16 +4038,22 @@ async fn finish_connect(
                 ));
             }
 
+            // Each preference reply of an earlier session is stale from here.
+            let prefs_session = begin_prefs_session();
+            state.prefs.prefs_session = prefs_session;
             // A new session starts with an empty identity page.
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                reset_dcc_auto_accept_view(&ui, &identity_session);
                 reset_notify_session(&ui);
                 reset_security_page(&ui);
                 clear_perform_form(&ui);
                 ui.set_security_session(security_session);
                 // No Admin data of an earlier account stays.
                 reset_admin_view(&ui);
+                // The same applies to the notification preferences.
+                reset_notification_view(&ui);
                 ui.set_admin_session(security_session);
                 ui.set_identity_network("".into());
                 ui.set_identity_nick("".into());
@@ -4030,7 +4073,6 @@ async fn finish_connect(
             let prefs_client = GrappaClient::new(server_url.clone());
             let prefs_token = token.clone();
             let ui_for_prefs = ui.clone();
-            let prefs_session = begin_prefs_session();
             // The values of an earlier account must not stay. The two upload
             // reads run apart, so they do not wait for the other preferences.
             let _ = ui.upgrade_in_event_loop(|ui| upload_prefs::reset(&ui));
@@ -7085,29 +7127,90 @@ impl NotificationToggles {
     }
 }
 
-fn push_notification_toggles(ui: &slint::Weak<AppWindow>, toggles: NotificationToggles) {
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.set_notify_channel_mentions(toggles.channel_mentions);
-        ui.set_notify_channel_all(toggles.channel_messages_all);
-        ui.set_notify_private_all(toggles.private_messages_all);
-        ui.set_notify_presence_online(toggles.presence_online);
-        ui.set_notify_presence_offline(toggles.presence_offline);
-        ui.set_notify_prefs_loaded(true);
+/// Applies a notification preference reply only while the session that asked
+/// for it is still signed in.
+fn apply_notification_reply(ui: &AppWindow, session: u64, apply: impl FnOnce(&AppWindow)) {
+    if prefs_session_matches(session) {
+        apply(ui);
+    }
+}
+
+fn push_notification_reply(
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+    apply: impl FnOnce(&AppWindow) + Send + 'static,
+) {
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_notification_reply(&ui, session, apply));
+}
+
+/// Shows the switches of a confirmed map and opens the panel.
+fn apply_notification_toggles(ui: &AppWindow, toggles: NotificationToggles) {
+    ui.set_notify_channel_mentions(toggles.channel_mentions);
+    ui.set_notify_channel_all(toggles.channel_messages_all);
+    ui.set_notify_private_all(toggles.private_messages_all);
+    ui.set_notify_presence_online(toggles.presence_online);
+    ui.set_notify_presence_offline(toggles.presence_offline);
+    ui.set_notify_prefs_failed(false);
+    ui.set_notify_prefs_loaded(true);
+}
+
+fn push_notification_toggles(
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+    toggles: NotificationToggles,
+) {
+    push_notification_reply(ui, session, move |ui| {
+        apply_notification_toggles(ui, toggles)
     });
+}
+
+/// Removes all notification preference data of an account from the window.
+fn reset_notification_view(ui: &AppWindow) {
+    ui.set_notify_prefs_loaded(false);
+    ui.set_notify_prefs_failed(false);
+    // Grappa's defaults, as before the first load.
+    let defaults = NotificationToggles::from_prefs(&serde_json::Map::new());
+    ui.set_notify_channel_mentions(defaults.channel_mentions);
+    ui.set_notify_channel_all(defaults.channel_messages_all);
+    ui.set_notify_private_all(defaults.private_messages_all);
+    ui.set_notify_presence_online(defaults.presence_online);
+    ui.set_notify_presence_offline(defaults.presence_offline);
+    ui.set_notify_only_channels(slint::ModelRc::default());
+    ui.set_notify_only_privates(slint::ModelRc::default());
+    ui.set_notify_muted(slint::ModelRc::default());
+    ui.set_notify_sound_index(0);
+    ui.set_notify_new_channel("".into());
+    ui.set_notify_new_private("".into());
+    ui.set_current_mute_active(false);
+    ui.set_current_mute_key("".into());
+    ui.set_current_mute_since("".into());
+    ui.set_current_mute_until("".into());
 }
 
 async fn handle_load_notification_prefs(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
     let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
         return;
     };
+    let session = state.prefs.prefs_session;
+    // With no map yet, a new try shows "loading" again, not the last error.
+    if state.prefs.notification_prefs.is_none() {
+        push_notification_reply(ui, session, |ui| ui.set_notify_prefs_failed(false));
+    }
     match client.fetch_notification_prefs(&token).await {
         Ok(prefs) => {
-            push_notification_toggles(ui, NotificationToggles::from_prefs(&prefs));
-            push_notification_lists(ui, &prefs);
+            // The lists first: the toggles open the panel.
+            push_notification_lists(ui, session, &prefs);
+            push_notification_toggles(ui, session, NotificationToggles::from_prefs(&prefs));
             state.prefs.notification_prefs = Some(prefs);
             sync_mute_bar(state, ui);
         }
-        Err(err) => persistence::log_line(&format!("notification prefs load failed: {err:?}")),
+        Err(err) => {
+            persistence::log_line(&format!("notification prefs load failed: {err:?}"));
+            // A failed refresh keeps the last values of this session.
+            if state.prefs.notification_prefs.is_none() {
+                push_notification_reply(ui, session, |ui| ui.set_notify_prefs_failed(true));
+            }
+        }
     }
 }
 
@@ -7137,8 +7240,9 @@ async fn handle_save_notification_prefs(
             } else {
                 "notify-prefs-failed"
             };
-            push_notification_toggles(ui, NotificationToggles::from_prefs(&stored));
-            let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_kind(kind.into()));
+            let session = state.prefs.prefs_session;
+            push_notification_toggles(ui, session, NotificationToggles::from_prefs(&stored));
+            push_notification_reply(ui, session, move |ui| ui.set_status_kind(kind.into()));
         }
     }
 }
@@ -7763,7 +7867,16 @@ fn muted_rows(prefs: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
     rows
 }
 
-fn push_notification_lists(ui: &slint::Weak<AppWindow>, prefs: &serde_json::Map<String, Value>) {
+fn push_notification_lists(
+    ui: &slint::Weak<AppWindow>,
+    session: u64,
+    prefs: &serde_json::Map<String, Value>,
+) {
+    let prefs = prefs.clone();
+    push_notification_reply(ui, session, move |ui| apply_notification_lists(ui, &prefs));
+}
+
+fn apply_notification_lists(ui: &AppWindow, prefs: &serde_json::Map<String, Value>) {
     let list = |field: &str| -> Vec<String> {
         prefs
             .get(field)
@@ -7790,23 +7903,21 @@ fn push_notification_lists(ui: &slint::Weak<AppWindow>, prefs: &serde_json::Map<
         })
         .and_then(|index| i32::try_from(index).ok())
         .unwrap_or(0);
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        let strings = |items: Vec<String>| -> slint::ModelRc<slint::SharedString> {
-            let items: Vec<slint::SharedString> = items.into_iter().map(Into::into).collect();
-            Rc::new(slint::VecModel::from(items)).into()
-        };
-        ui.set_notify_only_channels(strings(channels));
-        ui.set_notify_only_privates(strings(privates));
-        let muted: Vec<MutedRow> = muted
-            .into_iter()
-            .map(|(label, key)| MutedRow {
-                label: label.into(),
-                key: key.into(),
-            })
-            .collect();
-        ui.set_notify_muted(Rc::new(slint::VecModel::from(muted)).into());
-        ui.set_notify_sound_index(sound);
-    });
+    let strings = |items: Vec<String>| -> slint::ModelRc<slint::SharedString> {
+        let items: Vec<slint::SharedString> = items.into_iter().map(Into::into).collect();
+        Rc::new(slint::VecModel::from(items)).into()
+    };
+    ui.set_notify_only_channels(strings(channels));
+    ui.set_notify_only_privates(strings(privates));
+    let muted: Vec<MutedRow> = muted
+        .into_iter()
+        .map(|(label, key)| MutedRow {
+            label: label.into(),
+            key: key.into(),
+        })
+        .collect();
+    ui.set_notify_muted(Rc::new(slint::VecModel::from(muted)).into());
+    ui.set_notify_sound_index(sound);
 }
 
 /// The mute of the open conversation, as the bar above the compose box
@@ -7968,6 +8079,7 @@ async fn handle_notification_edit(
     ui: &slint::Weak<AppWindow>,
     edit: NotificationEdit,
 ) -> bool {
+    let session = state.prefs.prefs_session;
     if state.prefs.notification_prefs.is_none() {
         handle_load_notification_prefs(state, ui).await;
     }
@@ -7976,17 +8088,17 @@ async fn handle_notification_edit(
         state.conn.token.clone(),
         state.prefs.notification_prefs.clone(),
     ) else {
-        report_notification_prefs_failed(ui);
+        report_notification_prefs_failed(ui, session);
         return false;
     };
     let mut prefs = stored.clone();
     if !apply_notification_edit(&mut prefs, &edit) {
-        report_notification_prefs_failed(ui);
+        report_notification_prefs_failed(ui, session);
         return false;
     }
     match client.set_notification_prefs(&token, &prefs).await {
         Ok(()) => {
-            push_notification_lists(ui, &prefs);
+            push_notification_lists(ui, session, &prefs);
             state.prefs.notification_prefs = Some(prefs);
             if let NotificationEdit::Mute(key, _) = &edit {
                 state
@@ -8000,15 +8112,17 @@ async fn handle_notification_edit(
         }
         Err(err) => {
             persistence::log_line(&format!("notification prefs save failed: {err:?}"));
-            push_notification_lists(ui, &stored);
-            report_notification_prefs_failed(ui);
+            push_notification_lists(ui, session, &stored);
+            report_notification_prefs_failed(ui, session);
             false
         }
     }
 }
 
-fn report_notification_prefs_failed(ui: &slint::Weak<AppWindow>) {
-    let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("notify-prefs-failed".into()));
+fn report_notification_prefs_failed(ui: &slint::Weak<AppWindow>, session: u64) {
+    push_notification_reply(ui, session, |ui| {
+        ui.set_status_kind("notify-prefs-failed".into());
+    });
 }
 
 /// Rows fetched per older-history page.
@@ -8300,18 +8414,11 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
             .publish(alias_load, Arc::new(aliases.clone()));
     }
     let vhost = client.fetch_vhost_settings(token).await;
-    let dcc_auto_accept = match &state.prefs.settings_network {
-        Some(network) => client
-            .fetch_dcc_auto_accept(token, network)
-            .await
-            .unwrap_or(false),
-        None => false,
-    };
-
     let alias_rows = aliases.map(alias_rows);
 
     let (vhost_rows, vhost_state, vhost_error) = vhost_panel(vhost);
 
+    let ui_for_dcc = ui.clone();
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_settings_ignores(ignore_rows_model(ignores));
@@ -8325,8 +8432,8 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         ui.set_settings_vhost_options(Rc::new(slint::VecModel::from(vhost_rows)).into());
         ui.set_settings_vhost_state(vhost_state);
         ui.set_settings_vhost_error(vhost_error.into());
-        ui.set_pref_dcc_auto_accept(dcc_auto_accept);
     });
+    load_dcc_auto_accept(state, &ui_for_dcc).await;
 }
 
 /// The ignore list as Slint rows, keeping every pair (two rules may share
@@ -10579,10 +10686,6 @@ fn capture_service_console_notice(
     else {
         return;
     };
-    if console.seen_ids.contains(&id) {
-        return;
-    }
-
     let console = state.service_console.as_mut().expect("checked above");
     let Some(output) = record_service_console_line(console, id, body) else {
         return;
@@ -10601,14 +10704,23 @@ fn record_service_console_line(
     id: i64,
     body: String,
 ) -> Option<String> {
-    if !console.seen_ids.insert(id) {
+    if console.since_id.is_some_and(|since_id| id <= since_id)
+        || console.lines.iter().any(|(known_id, _)| *known_id == id)
+    {
         return None;
     }
-    console.lines.push(body);
-    if console.lines.len() > 500 {
-        console.lines.remove(0);
+    console.lines.push_back((id, body));
+    while console.lines.len() > SERVICE_CONSOLE_LINE_LIMIT {
+        if let Some((old_id, _)) = console.lines.pop_front() {
+            console.since_id = console.since_id.max(Some(old_id));
+        }
     }
-    Some(console.lines.join("\n"))
+    let bodies: Vec<&str> = console
+        .lines
+        .iter()
+        .map(|(_, body)| body.as_str())
+        .collect();
+    Some(bodies.join("\n"))
 }
 
 /// Clear the console draft only when success confirms the text still matches

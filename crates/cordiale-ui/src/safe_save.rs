@@ -4,15 +4,96 @@
 //! target. The rename over the target happens only after the whole content is
 //! on the device, so a failure keeps the earlier file and leaves no partial
 //! file. The temporary file is tracked, so that the exit removes it when the
-//! save does not end in time.
+//! save does not end in time. Saves to the same path run one after the other,
+//! in the order of their requests.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Mutex, MutexGuard};
 
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::temp_files::Scratch;
+
+/// The queues of the saves of this process.
+pub(crate) static SAVES: SaveQueue = SaveQueue::new();
+
+/// One queue for each target path. Two paths are equal only when they are
+/// written in the same way.
+pub(crate) struct SaveQueue(Mutex<Waiting>);
+
+struct Waiting {
+    next_id: u64,
+    /// For each target, the last request and the signal of its end.
+    last: BTreeMap<PathBuf, (u64, Receiver<()>)>,
+}
+
+/// The place of one save in the queue of its target. The drop ends the turn.
+pub(crate) struct Turn<'a> {
+    queue: &'a SaveQueue,
+    target: PathBuf,
+    id: u64,
+    before: Option<Receiver<()>>,
+    /// Its drop wakes the next save.
+    _ended: Sender<()>,
+}
+
+impl SaveQueue {
+    const fn new() -> Self {
+        Self(Mutex::new(Waiting {
+            next_id: 0,
+            last: BTreeMap::new(),
+        }))
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes the next place for `target`. It does not block, so call it in the
+    /// order of the requests.
+    pub(crate) fn join(&self, target: &Path) -> Turn<'_> {
+        let (ended, end) = std::sync::mpsc::channel();
+        let mut waiting = self.waiting();
+        waiting.next_id += 1;
+        let id = waiting.next_id;
+        let before = waiting
+            .last
+            .insert(target.to_path_buf(), (id, end))
+            .map(|(_, end)| end);
+        Turn {
+            queue: self,
+            target: target.to_path_buf(),
+            id,
+            before,
+            _ended: ended,
+        }
+    }
+}
+
+impl Turn<'_> {
+    /// Blocks until the earlier saves to the same target end.
+    pub(crate) fn wait(&mut self) {
+        if let Some(before) = self.before.take() {
+            // The error of the dropped sender is the signal.
+            let _ = before.recv();
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.queue.waiting();
+        if waiting.last.get(&self.target).map(|(id, _)| *id) == Some(self.id) {
+            waiting.last.remove(&self.target);
+        }
+    }
+}
 
 /// Renames the complete temporary file over the target in one step. A failure
 /// removes the temporary file.

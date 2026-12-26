@@ -397,13 +397,7 @@ fn only_send_starts_an_upload() {
 
 #[test]
 fn services_console_captures_only_fresh_notices_from_its_service() {
-    let console = ServiceConsoleState {
-        network: "libera".into(),
-        service: "NickServ".into(),
-        since_id: Some(40),
-        seen_ids: std::collections::HashSet::new(),
-        lines: Vec::new(),
-    };
+    let console = ServiceConsoleState::new("libera".into(), "NickServ".into(), Some(40));
     let casemapping = cordiale_core::isupport::CaseMapping::Rfc1459;
     let reply = serde_json::json!({
         "id": 41,
@@ -468,13 +462,7 @@ fn services_console_captures_only_fresh_notices_from_its_service() {
 
 #[test]
 fn services_console_does_not_append_the_same_message_twice() {
-    let mut console = ServiceConsoleState {
-        network: "libera".into(),
-        service: "ChanServ".into(),
-        since_id: None,
-        seen_ids: std::collections::HashSet::new(),
-        lines: Vec::new(),
-    };
+    let mut console = ServiceConsoleState::new("libera".into(), "ChanServ".into(), None);
     assert_eq!(
         record_service_console_line(&mut console, 71, "First line".into()),
         Some("First line".into())
@@ -483,7 +471,56 @@ fn services_console_does_not_append_the_same_message_twice() {
         record_service_console_line(&mut console, 71, "Duplicate line".into()),
         None
     );
-    assert_eq!(console.lines, vec!["First line".to_string()]);
+    assert_eq!(
+        console.lines,
+        VecDeque::from([(71, "First line".to_string())])
+    );
+}
+
+#[test]
+fn services_console_bounds_its_deduplication_state() {
+    let mut console = ServiceConsoleState::new("libera".into(), "ChanServ".into(), None);
+    let total = 5_000;
+    for id in 1..=total {
+        assert!(record_service_console_line(&mut console, id, format!("line {id}")).is_some());
+        assert!(console.lines.len() <= SERVICE_CONSOLE_LINE_LIMIT);
+    }
+    let oldest_kept = total - SERVICE_CONSOLE_LINE_LIMIT as i64 + 1;
+    assert_eq!(console.lines.len(), SERVICE_CONSOLE_LINE_LIMIT);
+    assert_eq!(console.since_id, Some(oldest_kept - 1));
+
+    // Duplicates in the window and replays of removed IDs add nothing.
+    for id in [total, oldest_kept, oldest_kept - 1, 1] {
+        assert_eq!(
+            record_service_console_line(&mut console, id, "again".into()),
+            None,
+            "{id}"
+        );
+    }
+    assert_eq!(console.lines.len(), SERVICE_CONSOLE_LINE_LIMIT);
+
+    // A new console starts with no deduplication state.
+    let mut console = ServiceConsoleState::new("libera".into(), "ChanServ".into(), None);
+    assert_eq!(
+        record_service_console_line(&mut console, 1, "First line".into()),
+        Some("First line".into())
+    );
+}
+
+#[test]
+fn services_console_accepts_out_of_order_replies_above_the_removed_ids() {
+    let mut console = ServiceConsoleState::new("libera".into(), "ChanServ".into(), None);
+    let limit = SERVICE_CONSOLE_LINE_LIMIT as i64;
+    // Even IDs only, so that unseen IDs exist below and above the limit.
+    for index in 1..=limit + 1 {
+        assert!(record_service_console_line(&mut console, index * 2, "line".into()).is_some());
+    }
+    assert_eq!(console.since_id, Some(2));
+    assert_eq!(
+        record_service_console_line(&mut console, 1, "too old".into()),
+        None
+    );
+    assert!(record_service_console_line(&mut console, 7, "late".into()).is_some());
 }
 
 #[test]
@@ -10792,6 +10829,137 @@ fn sound_edit_fails_and_keeps_the_stored_value_when_the_save_fails() {
     );
 }
 
+/// The stored map of an account with private data in each list.
+fn private_notification_prefs() -> serde_json::Map<String, Value> {
+    serde_json::json!({
+        "channel_mentions": false,
+        "channel_messages_all": true,
+        "private_messages_all": false,
+        "presence_online": true,
+        "presence_offline": true,
+        "channel_messages_only": ["#secret"],
+        "private_messages_only": ["alice"],
+        "muted_targets": {"libera bob": {"until": null}},
+        "notification_sound": "chime"
+    })
+    .as_object()
+    .cloned()
+    .expect("object")
+}
+
+/// Puts a loaded reply of `session` on the window, as the worker does.
+fn deliver_notification_prefs(
+    ui: &AppWindow,
+    session: u64,
+    prefs: &serde_json::Map<String, Value>,
+) {
+    apply_notification_reply(ui, session, |ui| {
+        apply_notification_lists(ui, prefs);
+        apply_notification_toggles(ui, NotificationToggles::from_prefs(prefs));
+    });
+}
+
+fn assert_notification_view_is_empty(ui: &AppWindow) {
+    use slint::Model as _;
+    assert!(!ui.get_notify_prefs_loaded());
+    assert!(!ui.get_notify_prefs_failed());
+    assert!(ui.get_notify_channel_mentions());
+    assert!(!ui.get_notify_channel_all());
+    assert!(ui.get_notify_private_all());
+    assert!(!ui.get_notify_presence_online());
+    assert!(!ui.get_notify_presence_offline());
+    assert_eq!(ui.get_notify_only_channels().row_count(), 0);
+    assert_eq!(ui.get_notify_only_privates().row_count(), 0);
+    assert_eq!(ui.get_notify_muted().row_count(), 0);
+    assert_eq!(ui.get_notify_sound_index(), 0);
+    assert_eq!(ui.get_notify_new_channel(), "");
+    assert_eq!(ui.get_notify_new_private(), "");
+    assert!(!ui.get_current_mute_active());
+    assert_eq!(ui.get_current_mute_key(), "");
+}
+
+#[test]
+fn notification_prefs_of_one_account_never_reach_the_next() {
+    use slint::Model as _;
+
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    let prefs = private_notification_prefs();
+    let account_a = begin_prefs_session();
+    deliver_notification_prefs(&ui, account_a, &prefs);
+    ui.set_notify_new_channel("#draft".into());
+    ui.set_notify_new_private("draft".into());
+    ui.set_current_mute_key("libera bob".into());
+    ui.set_current_mute_active(true);
+    assert!(ui.get_notify_prefs_loaded());
+    assert_eq!(ui.get_notify_only_channels().row_count(), 1);
+    assert_eq!(ui.get_notify_only_privates().row_count(), 1);
+    assert_eq!(ui.get_notify_muted().row_count(), 1);
+
+    ui.invoke_disconnect_requested();
+    assert_notification_view_is_empty(&ui);
+    // A late reply of A, before B signs in.
+    deliver_notification_prefs(&ui, account_a, &prefs);
+    assert_notification_view_is_empty(&ui);
+
+    let account_b = begin_prefs_session();
+    // A late reply of A, after B signs in.
+    deliver_notification_prefs(&ui, account_a, &prefs);
+    assert_notification_view_is_empty(&ui);
+
+    // The load of B fails: an error, and no data.
+    apply_notification_reply(&ui, account_b, |ui| ui.set_notify_prefs_failed(true));
+    assert!(ui.get_notify_prefs_failed());
+    assert!(!ui.get_notify_prefs_loaded());
+    assert_eq!(ui.get_notify_only_privates().row_count(), 0);
+
+    // The retry returns a map with empty lists.
+    deliver_notification_prefs(&ui, account_b, &serde_json::Map::new());
+    assert!(ui.get_notify_prefs_loaded());
+    assert!(!ui.get_notify_prefs_failed());
+    assert_eq!(ui.get_notify_only_channels().row_count(), 0);
+    assert_eq!(ui.get_notify_only_privates().row_count(), 0);
+    assert_eq!(ui.get_notify_muted().row_count(), 0);
+}
+
+#[test]
+fn a_failed_notification_load_keeps_the_values_of_its_session() {
+    let ui = slint::Weak::<AppWindow>::default();
+    let runtime = network_test_runtime();
+
+    // A refresh of the same account fails: the last good map stays.
+    let mut state = sound_edit_state(&one_shot_server(500));
+    // No "muted at" record of this device: the test writes no settings.
+    state.prefs.mute_since.clear();
+    runtime.block_on(handle_load_notification_prefs(&mut state, &ui));
+    assert_eq!(
+        state.prefs.notification_prefs.as_ref().unwrap()["notification_sound"],
+        "none"
+    );
+
+    // A first load fails: there is no map. A retry then gets one.
+    state.prefs.notification_prefs = None;
+    state.conn.client = Some(GrappaClient::new(one_shot_server(500)));
+    runtime.block_on(handle_load_notification_prefs(&mut state, &ui));
+    assert!(state.prefs.notification_prefs.is_none());
+    state.conn.client = Some(GrappaClient::new(one_shot_server_with_body(
+        200,
+        r#"{"notification_prefs":{"private_messages_only":["carol"]}}"#,
+    )));
+    runtime.block_on(handle_load_notification_prefs(&mut state, &ui));
+    assert_eq!(
+        state.prefs.notification_prefs.as_ref().unwrap()["private_messages_only"],
+        serde_json::json!(["carol"])
+    );
+}
+
 #[test]
 fn sound_edit_fails_when_the_prefs_cannot_be_loaded() {
     let ui = slint::Weak::<AppWindow>::default();
@@ -19617,6 +19785,73 @@ fn input_history_does_not_save_secret_commands() {
 }
 
 #[test]
+fn input_history_keeps_raw_commands_in_memory_only() {
+    let (_dir, path) = history_store_path("raw");
+    let key = history_key("libera", "#rust");
+    let raw = [
+        "/raw JOIN #room fake-key",
+        "  /QUOTE   MODE #room +k fake-key",
+        "/quote PRIVMSG NickServ :IDENTIFY fake-password",
+    ];
+    let mut history = persistent_history(&path, "account");
+    history.record(&key, "//raw is text");
+    for line in raw {
+        history.record(&key, line);
+    }
+    history.flush();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("fake-key"));
+    assert!(!text.contains("fake-password"));
+    // The session still recalls the raw commands.
+    let mut current = String::new();
+    for line in raw.iter().rev() {
+        current = history.navigate(&key, true, &current).unwrap();
+        assert_eq!(current, *line);
+    }
+
+    // The end of the session drops them.
+    history.clear();
+    history.bind_account("account");
+    assert_eq!(
+        history.navigate(&key, true, "").as_deref(),
+        Some("//raw is text")
+    );
+    assert_eq!(history.navigate(&key, true, "//raw is text"), None);
+    drop(history);
+
+    let mut history = persistent_history(&path, "account");
+    assert_eq!(
+        history.navigate(&key, true, "").as_deref(),
+        Some("//raw is text")
+    );
+    assert_eq!(history.navigate(&key, true, "//raw is text"), None);
+}
+
+#[test]
+fn input_history_removes_old_raw_commands_from_the_file_at_start() {
+    let (_dir, path) = history_store_path("old-raw");
+    let store = cordiale_core::input_history_store::InputHistoryStore::at(path.clone());
+    let list = |account: &str, entries: &[&str]| cordiale_core::input_history_store::StoredList {
+        account: account.to_string(),
+        network: "libera".to_string(),
+        channel: "#rust".to_string(),
+        entries: entries.iter().map(|entry| entry.to_string()).collect(),
+    };
+    store
+        .save(&[
+            list("account-a", &["one", "/raw JOIN #room fake-key"]),
+            list("account-b", &["theirs"]),
+        ])
+        .unwrap();
+    let writer = input_history::open_writer(store);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("fake-key"));
+    assert_eq!(
+        writer.load().unwrap(),
+        [list("account-a", &["one"]), list("account-b", &["theirs"])]
+    );
+}
+
+#[test]
 fn sign_out_removes_the_saved_history_of_the_account_only() {
     let (_dir, path) = history_store_path("sign-out");
     let key = history_key("libera", "#rust");
@@ -23909,6 +24144,61 @@ fn a_failed_admin_refresh_keeps_data_only_in_the_same_session() {
     refresh(&bad_url, second);
     assert_eq!(ui.get_admin_users().row_count(), 0);
     assert!(ui.get_admin_refresh_error().contains("users"));
+}
+
+#[test]
+fn a_late_dcc_auto_accept_result_changes_nothing() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let mut values = DccAutoAccept::default();
+    reset_dcc_auto_accept_view(&ui, "first");
+    ui.set_settings_network("oftc".into());
+    let on = values.read("first", "libera", Some(true));
+
+    // Network A answers while the page shows network B.
+    apply_dcc_reply(&ui, "first", "libera", on);
+    assert_eq!(ui.get_dcc_auto_accept_state(), 0);
+    assert!(!ui.get_pref_dcc_auto_accept());
+
+    // An earlier account answers for a network with the same name.
+    ui.set_settings_network("libera".into());
+    reset_dcc_auto_accept_view(&ui, "second");
+    apply_dcc_reply(&ui, "first", "libera", on);
+    assert_eq!(ui.get_dcc_auto_accept_state(), 0);
+
+    apply_dcc_reply(&ui, "second", "libera", on);
+    assert_eq!(ui.get_dcc_auto_accept_state(), 2);
+    assert!(ui.get_pref_dcc_auto_accept());
+}
+
+#[test]
+fn a_dcc_auto_accept_request_carries_its_session_and_network() {
+    let (ui, mut worker_rx, _tx) = identity_window_with_edits();
+    reset_dcc_auto_accept_view(&ui, "account");
+    let mut values = DccAutoAccept::default();
+    apply_dcc_view(&ui, values.read("account", "libera", Some(true)));
+
+    ui.invoke_dcc_auto_accept_toggled(false);
+    // No unconfirmed value stays on screen.
+    assert_eq!(ui.get_dcc_auto_accept_state(), 0);
+    match worker_rx.try_recv() {
+        Ok(WorkerCommand::DccAutoAcceptToggle {
+            session,
+            network,
+            enabled,
+        }) => {
+            assert_eq!(session, "account");
+            assert_eq!(network, "libera");
+            assert!(!enabled);
+        }
+        _ => panic!("expected DccAutoAcceptToggle"),
+    }
+
+    // Another network drops the value of the earlier one at once.
+    apply_dcc_view(&ui, values.read("account", "libera", Some(true)));
+    ui.invoke_settings_network_selected("oftc".into());
+    assert_eq!(ui.get_dcc_auto_accept_state(), 0);
+    assert!(!ui.get_pref_dcc_auto_accept());
 }
 
 /// A signed-in worker state, with the channel on which the Admin reads
