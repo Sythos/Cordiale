@@ -1214,7 +1214,13 @@ azzera a login e logout. Una risposta senza un valore valido è un errore
 - conferma ignota: Cordiale chiede sempre prima di caricare;
 - TTL ignoto: Cordiale non invia `expire` e il server usa il suo default.
 
-Settings mostra «Retry» per le letture fallite.
+Gli upload usano solo l'ultimo valore confermato dal server. Mentre un
+salvataggio è in corso Cordiale chiede sempre conferma e il TTL resta quello
+confermato. Se il server rifiuta, o il salvataggio non parte, valgono i valori
+confermati. Senza una risposta chiara (timeout, errore di rete o 5xx) Cordiale
+rilegge il valore; se anche la lettura fallisce, chiede conferma.
+
+Settings mostra «Retry» per le letture e i salvataggi falliti.
 
 ---
 
