@@ -8971,7 +8971,7 @@ fn plain_query_e2e_actions_are_available_in_the_right_pane() {
     }
 }
 
-fn set_headless_software_platform() {
+pub(crate) fn set_headless_software_platform() {
     std::thread_local! {
         static SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -23367,6 +23367,24 @@ fn a_late_profile_answer_does_not_replace_the_selected_network() {
 }
 
 #[test]
+fn a_late_profile_save_answer_keeps_the_avatar_of_a_newer_upload() {
+    let (ui, _worker_rx) = alpha_profile_window();
+    let alpha = source_of("account", "alpha");
+    apply_profile_avatar(&ui, &alpha, false);
+    // The upload ends before the older answer of the save arrives.
+    apply_profile_avatar(&ui, &alpha, true);
+    apply_saved_profile(&ui, &alpha, located("Rome"), false);
+    assert!(ui.get_profile_has_avatar());
+    assert_eq!(ui.get_profile_location().as_str(), "Rome");
+
+    // An empty form takes the flag of the answer.
+    ui.invoke_settings_network_selected("beta".into());
+    ui.invoke_settings_network_selected("alpha".into());
+    apply_saved_profile(&ui, &alpha, located("Rome"), true);
+    assert!(ui.get_profile_has_avatar());
+}
+
+#[test]
 fn a_failed_profile_load_shows_an_error_until_the_next_selection() {
     let (ui, _worker_rx) = alpha_profile_window();
     let alpha = source_of("account", "alpha");
@@ -23430,7 +23448,7 @@ fn a_profile_save_goes_only_to_its_source_network() {
 fn an_avatar_request_goes_only_to_its_source_network() {
     let ui = slint::Weak::<AppWindow>::default();
     let (url, seen) = profile_server(200);
-    let state = profile_state(&url, "beta");
+    let mut state = profile_state(&url, "beta");
     let session = current_identity_session(&state);
     let dir = tempfile::tempdir().expect("test folder");
     let path = dir.path().join("avatar.png");
@@ -23438,11 +23456,15 @@ fn an_avatar_request_goes_only_to_its_source_network() {
     network_test_runtime().block_on(async {
         // Another network and an earlier session send nothing.
         for source in [source_of(&session, "alpha"), source_of("earlier", "beta")] {
-            handle_avatar_upload(&state, &ui, source.clone(), path.clone()).await;
+            let upload = start_avatar_upload(&mut state, &ui, source.clone(), path.clone());
+            assert!(upload.is_none());
             handle_avatar_remove(&state, &ui, source).await;
         }
         let beta = source_of(&session, "beta");
-        handle_avatar_upload(&state, &ui, beta.clone(), path.clone()).await;
+        start_avatar_upload(&mut state, &ui, beta.clone(), path.clone())
+            .expect("upload")
+            .await
+            .expect("task");
         handle_avatar_remove(&state, &ui, beta).await;
     });
     let seen = seen.lock().expect("log");
