@@ -105,6 +105,47 @@ mod render_script {
     }
 
     #[test]
+    fn renders_every_template_without_a_leftover_placeholder() {
+        let dir = scratch_dir("all");
+        let output = dir.join("notes.md");
+
+        for entry in fs::read_dir(workspace_root().join("docs/release-notes"))
+            .expect("the release notes directory exists")
+        {
+            let template = entry.expect("directory entry").path();
+            assert!(
+                render(&template, &output, None),
+                "{} does not render",
+                template.display()
+            );
+            let notes = fs::read_to_string(&output).expect("rendered notes");
+            assert!(
+                !notes.contains("${"),
+                "{} keeps a placeholder",
+                template.display()
+            );
+        }
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn rejects_an_unknown_placeholder() {
+        let dir = scratch_dir("unknown");
+        let output = dir.join("notes.md");
+        let template = dir.join("template.md");
+
+        fs::write(
+            &template,
+            "Package version: `${PACKAGE_VERSION}`. Run `${RUN_ID}`.\n",
+        )
+        .expect("template");
+        assert!(!render(&template, &output, None));
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
     fn rejects_a_fixed_version_and_a_different_archive_version() {
         let dir = scratch_dir("reject");
         let output = dir.join("notes.md");

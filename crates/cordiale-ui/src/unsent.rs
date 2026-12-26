@@ -27,6 +27,7 @@ pub(crate) async fn send_composed(
     ui: &slint::Weak<AppWindow>,
     worker: &mpsc::UnboundedSender<WorkerCommand>,
     body: String,
+    aliases: Option<Aliases>,
 ) {
     let pending = state.windows.current_channel.clone().map(|key| {
         state.transcript.drafts.remove(&key);
@@ -36,7 +37,7 @@ pub(crate) async fn send_composed(
         };
         (key, unsent)
     });
-    let outcome = handle_send_message(state, ui, body).await;
+    let outcome = handle_send_message(state, ui, body, aliases).await;
     if let (SendOutcome::Failed, Some((key, unsent))) = (outcome, pending) {
         state
             .transcript

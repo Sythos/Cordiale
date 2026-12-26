@@ -26,7 +26,10 @@ slint::include_modules!();
 
 mod account_language;
 mod admin_handlers;
+mod admin_loads;
 mod admin_uploads;
+mod alias_book;
+mod attach_target;
 mod audio_output;
 mod avif_image;
 mod ceremony;
@@ -72,6 +75,7 @@ mod reconnect_join;
 mod reply;
 mod reply_presence;
 mod reviewed_file;
+mod safe_save;
 mod side_whois;
 mod slash;
 mod startup;
@@ -90,6 +94,7 @@ mod webauthn_windows;
 mod window_state;
 mod worker_commands;
 
+use alias_book::{AliasBook, Aliases};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -141,6 +146,8 @@ use cordiale_core::wire_event::ClientEventKind;
 
 use account_language::*;
 use admin_handlers::*;
+use admin_loads::*;
+use attach_target::*;
 use channels::*;
 use command_replies::*;
 use e2e_runtime::*;
@@ -362,6 +369,11 @@ enum WorkerCommand {
     ToggleNetwork(String),
     SendMessage {
         body: String,
+        /// The alias snapshot that the compose box used for this line.
+        /// `None` when it had none.
+        aliases: Option<Aliases>,
+        /// The line runs `/alias` or `/unalias`.
+        changes_aliases: bool,
     },
     /// A command of the Actions menu. It leaves the draft alone.
     MenuCommand(String),
@@ -380,7 +392,11 @@ enum WorkerCommand {
     /// Stops mirroring notices into the Services console.
     ServiceConsoleClose,
     /// A picked file and what was chosen for it.
-    AttachFile(reviewed_file::ReviewedFile, UploadOptions),
+    AttachFile(
+        reviewed_file::ReviewedFile,
+        UploadOptions,
+        Box<AttachTarget>,
+    ),
     /// A file of a locked window that is sealed and uploaded: its descriptor
     /// goes to the peer through the engine.
     E2eFileReady {
@@ -550,6 +566,8 @@ enum WorkerCommand {
         password: String,
     },
     AdminSettingsLoad,
+    /// The answer of an Admin read that ran in its own task.
+    AdminLoaded(Box<AdminLoadResult>),
     AdminSettingsSave(AdminSettingsForm),
     AdminNetworkDelete(String),
     AdminNetworkSave {
@@ -567,11 +585,11 @@ enum WorkerCommand {
     },
     /// The edits of the form, with the network that the form shows.
     IdentitySave(IdentityEdits),
-    /// The edited CTCP USERINFO profile of the Settings network.
-    ProfileSave(ProfileFields),
-    /// An image picked as the Settings network's own avatar.
-    AvatarUpload(std::path::PathBuf),
-    AvatarRemove,
+    /// The edited CTCP USERINFO profile, with the source of the form.
+    ProfileSave(ProfileSource, ProfileFields),
+    /// An image picked as the own avatar of the source network.
+    AvatarUpload(ProfileSource, std::path::PathBuf),
+    AvatarRemove(ProfileSource),
     /// An ignore rule of the Settings network: mask and optional text
     /// pattern, whose pair is the rule's identity (protocol v31).
     IgnoreAdd {
@@ -596,14 +614,20 @@ enum WorkerCommand {
         away_nick_suffix: Option<String>,
     },
     DccAutoAcceptToggle(bool),
+    NotifyAdd {
+        target: NotifyTarget,
+        nick: String,
+    },
+    NotifyRemove {
+        target: NotifyTarget,
+        nick: String,
+    },
     AliasAdd {
         command: String,
         expansion: String,
     },
     AliasRemove(String),
     VhostSelect(String),
-    NotifyAdd(String),
-    NotifyRemove(String),
     WatchPatternAdd(String),
     WatchPatternRemove(String),
     Disconnect,
@@ -805,6 +829,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let worker_self = worker_tx.clone();
     let worker_shrink_notices = Arc::clone(&shrink_notices);
+    let alias_book = AliasBook::default();
+    let worker_aliases = alias_book.clone();
     thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("failed to start network runtime");
         runtime.block_on(async move {
@@ -824,7 +850,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
-            run_worker(worker_rx, worker_self, ui_weak, worker_shrink_notices).await;
+            run_worker(
+                worker_rx,
+                worker_self,
+                ui_weak,
+                worker_shrink_notices,
+                worker_aliases,
+            )
+            .await;
         });
     });
 
@@ -909,14 +942,14 @@ fn main() -> Result<(), slint::PlatformError> {
         );
     }
 
-    register_composer_callbacks(&ui, &worker_tx, &input_history, &command_usage);
+    register_composer_callbacks(&ui, &worker_tx, &input_history, &command_usage, &alias_book);
     register_theme_callbacks(&ui, &worker_tx);
     register_notification_callbacks(&ui, &worker_tx);
     register_admin_user_callbacks(&ui, &worker_tx);
     register_admin_network_callbacks(&ui, &worker_tx);
     register_admin_access_callbacks(&ui, &worker_tx);
     register_admin_settings_callbacks(&ui, &worker_tx);
-    register_settings_callbacks(&ui, &worker_tx);
+    register_settings_callbacks(&ui, &worker_tx, &alias_book);
 
     // The main window stays hidden: `startup::finish` shows it after the
     // sign-in. It restores the window size, position, state and column
@@ -1446,6 +1479,8 @@ struct PanelState {
     /// The network id whose scrollback count the server last answered; only
     /// that network may be deleted.
     admin_network_count_for: Option<String>,
+    /// The Admin reads that run now.
+    admin_loads: AdminLoads,
     /// `/kb` requests waiting for their `resolve_userhost` reply, by ref.
     pending_kickbans: HashMap<String, PendingKickBan>,
     /// Refs of the lookups that timed out or lost the connection: a late
@@ -1562,9 +1597,8 @@ struct SettingsState {
     /// spelling): Grappa stores no "muted at", only the end of the mute.
     /// Kept in `settings.json`.
     mute_since: std::collections::BTreeMap<String, i64>,
-    /// The account's command aliases, read on the first slash command and
-    /// dropped whenever they change so the next one reads them again.
-    aliases: Option<HashMap<String, String>>,
+    /// The account's command aliases, shared with the compose box.
+    aliases: AliasBook,
     /// The account's default ban form (`ban_mask_form`), as the server last
     /// reported or accepted it; `None` until read, or when the read failed
     /// (the next `/kb` reads it again, and `host` applies if that fails).
@@ -1588,9 +1622,9 @@ struct SettingsState {
     /// The ignore rules of each network the user opened a window on, as
     /// Grappa last reported them; the nick context menu reads it.
     window_ignores: HashMap<String, Vec<IgnoreEntry>>,
-    /// The profile fields as Grappa last reported them for
-    /// `settings_network`; a save sends only what differs from this.
-    profile_baseline: ProfileFields,
+    /// The profile fields as Grappa last reported them, for each session
+    /// and network; a save sends only what differs from these.
+    profile_baselines: HashMap<ProfileSource, ProfileFields>,
     /// Upload limits from the latest `server_settings_changed`, shown read
     /// only in Settings (Cordiale doesn't upload files yet).
     upload_limits: Option<UploadLimits>,
@@ -1667,6 +1701,9 @@ struct NetworkState {
     /// Presence watchlist nicks per network ID, replaced whole by every
     /// `notify_list` snapshot (sent after join and after each change).
     notify_lists: HashMap<i64, Vec<String>>,
+    /// Set by the first `notify_list` snapshot of the session: before it,
+    /// an empty watchlist is unknown, not empty.
+    notify_lists_received: bool,
     /// Watched-nick presence per network ID, keyed by ASCII-folded nick.
     /// A nick missing here reads as `unknown`.
     presence_by_network: HashMap<i64, HashMap<String, Presence>>,
@@ -1764,6 +1801,10 @@ struct SessionState {
     session: Option<SessionHandle>,
     /// The session lost its socket and has not joined again yet.
     socket_down: bool,
+    /// Counts the losses of the socket, for the destination of an attachment.
+    link_epoch: u64,
+    /// The destination of an attachment that the UI thread knows.
+    published_attach_target: Option<AttachTarget>,
     /// The user-topic commands that wait for a reply.
     command_requests: CommandRequests,
     joined_topics: std::collections::HashSet<String>,
@@ -1772,7 +1813,8 @@ struct SessionState {
     /// `rename_inference_applies`.
     server_protocol_version: Option<u32>,
     /// How the open chat pane's update asks the worker for a rebuild
-    /// (`WorkerCommand::RebuildChat`); `None` until the worker runs.
+    /// (`WorkerCommand::RebuildChat`), and how an Admin read sends back its
+    /// answer (`WorkerCommand::AdminLoaded`); `None` until the worker runs.
     chat_rebuild_tx: Option<mpsc::UnboundedSender<WorkerCommand>>,
     /// Own-nick listener topics become usable only after a successful
     /// Phoenix join reply. Keys are canonical topic strings.
@@ -2079,6 +2121,8 @@ impl WorkerState {
                 login_identifier: None,
                 session: None,
                 socket_down: false,
+                link_epoch: 0,
+                published_attach_target: None,
                 command_requests: CommandRequests::default(),
                 joined_topics: std::collections::HashSet::new(),
                 server_protocol_version: None,
@@ -2119,7 +2163,7 @@ impl WorkerState {
                 presence_pins: settings.presence_pins,
                 presence_unsynced: settings.presence_unsynced,
                 mute_since: settings.mute_since,
-                aliases: None,
+                aliases: AliasBook::default(),
                 ban_type: None,
                 auto_away_debounce: None,
                 quit_part_reason: None,
@@ -2127,7 +2171,7 @@ impl WorkerState {
                 away_nick_suffix: None,
                 settings_network: None,
                 window_ignores: HashMap::new(),
-                profile_baseline: ProfileFields::default(),
+                profile_baselines: HashMap::new(),
                 upload_limits: None,
                 server_auto_away_default: None,
                 notification_prefs: None,
@@ -2145,6 +2189,7 @@ impl WorkerState {
                 admin_settings: None,
                 admin_uploads: None,
                 admin_network_count_for: None,
+                admin_loads: AdminLoads::default(),
                 pending_kickbans: HashMap::new(),
                 expired_kickbans: HashSet::new(),
                 dropped_kickbans: Vec::new(),
@@ -2195,6 +2240,7 @@ impl WorkerState {
                 supported_user_modes_by_network: HashMap::new(),
                 umode_view_network: None,
                 notify_lists: HashMap::new(),
+                notify_lists_received: false,
                 presence_by_network: HashMap::new(),
                 peer_away: HashMap::new(),
             },
@@ -2232,8 +2278,10 @@ async fn run_worker(
     worker_self: mpsc::UnboundedSender<WorkerCommand>,
     ui: slint::Weak<AppWindow>,
     shrink_notices: Arc<Mutex<ShrinkNoticeTracker>>,
+    alias_book: AliasBook,
 ) {
     let mut state = WorkerState::new();
+    state.prefs.aliases = alias_book;
     state.conn.chat_rebuild_tx = Some(worker_self.clone());
     let radio_events = worker_self.clone();
     let radio = player::RadioPlayer::spawn(move |generation, event| {
@@ -2272,6 +2320,7 @@ async fn run_worker(
         };
         // Any event can change the active query or its WHOIS details.
         sync_side_whois(&mut state, &ui);
+        publish_attach_target(&mut state, &ui);
         // Last, so a command outcome is the newest status of the event.
         report_command_notices(&mut state, &ui);
         let command_due = state.conn.command_requests.next_deadline();
@@ -2337,6 +2386,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2349,6 +2399,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2368,6 +2419,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2392,6 +2444,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2437,6 +2490,7 @@ async fn run_worker(
                             let _ = ui_for_network.upgrade_in_event_loop(move |ui| {
                                 ui.set_settings_network(network.into());
                             });
+                            push_notify_nicks(&state, &ui);
                             load_identity_settings(&mut state, &ui, &loaded_network).await;
                             handle_settings_network_refresh(&mut state, &ui).await;
                         }
@@ -2663,12 +2717,12 @@ async fn run_worker(
                         *expanded = !*expanded;
                         refresh_network_groups(&state, &ui);
                     }
-                    Some(WorkerCommand::AttachFile(file, options)) => {
+                    Some(WorkerCommand::AttachFile(file, options, target)) => {
                         handle_attach_file(
                             &mut state,
                             &ui,
                             file,
-                            options,
+                            (options, *target),
                             (&worker_self, Arc::clone(&shrink_notices)),
                         )
                         .await;
@@ -2691,12 +2745,19 @@ async fn run_worker(
                     }) => {
                         run_reload_upload_prefs(&state, &ui, session, ttl, confirm);
                     }
-                    Some(WorkerCommand::SendMessage { body }) => {
-                        unsent::send_composed(&mut state, &ui, &worker_self, body).await;
+                    Some(WorkerCommand::SendMessage {
+                        body,
+                        aliases,
+                        changes_aliases,
+                    }) => {
+                        unsent::send_composed(&mut state, &ui, &worker_self, body, aliases).await;
+                        if changes_aliases {
+                            finish_alias_change(&mut state).await;
+                        }
                         reply_presence::push_reply_presence(&state, &ui);
                     }
                     Some(WorkerCommand::MenuCommand(body)) => {
-                        handle_send_message(&mut state, &ui, body).await;
+                        handle_send_message(&mut state, &ui, body, None).await;
                     }
                     Some(WorkerCommand::RestoreUnsent(key)) => {
                         unsent::restore(&mut state, &ui, key);
@@ -2823,47 +2884,50 @@ async fn run_worker(
                     Some(WorkerCommand::SaveAccountLanguage(language)) => {
                         handle_save_account_language(&state, &ui, language).await;
                     }
+                    Some(WorkerCommand::AdminLoaded(result)) => {
+                        finish_admin_load(&mut state, &ui, *result);
+                    }
                     Some(WorkerCommand::AdminRefresh) => {
-                        run_admin_refresh(&mut state, &ui).await;
+                        run_admin_refresh(&mut state, &ui);
                     }
                     Some(WorkerCommand::AdminE2eIdentity(network, session)) => {
                         show_e2e_identity(&mut state, &ui, network, session);
                     }
                     Some(WorkerCommand::AdminUploadsRefresh) => {
-                        handle_admin_uploads_refresh(&mut state, &ui, None).await;
+                        handle_admin_uploads_refresh(&mut state, false, None);
                     }
                     Some(WorkerCommand::AdminUploadDelete(upload_id)) => {
-                        handle_admin_upload_delete(&mut state, &ui, upload_id).await;
+                        handle_admin_upload_delete(&mut state, upload_id).await;
                     }
                     Some(WorkerCommand::AdminDisconnectSession(session_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::DisconnectSession(session_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::DisconnectSession(session_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminReconnectSession(session_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::ReconnectSession(session_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::ReconnectSession(session_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminTerminateSession(session_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::TerminateSession(session_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::TerminateSession(session_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminUserToggleAdmin(user_id, is_admin)) => {
                         handle_admin_write(
-                            &state,
+                            &mut state,
                             &ui,
                             AdminWrite::SetUserIsAdmin { user_id, is_admin },
                         )
                         .await;
                     }
                     Some(WorkerCommand::AdminUserDelete(user_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::DeleteUser(user_id)).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::DeleteUser(user_id)).await;
                     }
                     Some(WorkerCommand::AdminVisitorDelete(visitor_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::DeleteVisitor(visitor_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::DeleteVisitor(visitor_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminNetworkResetCircuit(network_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::ResetCircuit(network_id))
+                        handle_admin_write(&mut state, &ui, AdminWrite::ResetCircuit(network_id))
                             .await;
                     }
                     Some(WorkerCommand::AdminUserCreate {
@@ -2871,15 +2935,15 @@ async fn run_worker(
                         password,
                         is_admin,
                     }) => {
-                        handle_admin_write(&state, &ui, AdminWrite::CreateUser { name, password, is_admin })
+                        handle_admin_write(&mut state, &ui, AdminWrite::CreateUser { name, password, is_admin })
                             .await;
                     }
                     Some(WorkerCommand::AdminUserSetPassword { user_id, password }) => {
-                        handle_admin_write(&state, &ui, AdminWrite::SetPassword { user_id, password })
+                        handle_admin_write(&mut state, &ui, AdminWrite::SetPassword { user_id, password })
                             .await;
                     }
                     Some(WorkerCommand::AdminNetworkCreate(slug)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::CreateNetwork(slug)).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::CreateNetwork(slug)).await;
                     }
                     Some(WorkerCommand::AdminCredentialBind {
                         user_id,
@@ -2906,7 +2970,7 @@ async fn run_worker(
                         run_admin_credential_unbind(&mut state, &ui, user_id, network_id).await;
                     }
                     Some(WorkerCommand::AdminVhostAdd { address, in_pool }) => {
-                        handle_admin_write(&state, &ui, AdminWrite::AddVhost { address, in_pool })
+                        handle_admin_write(&mut state, &ui, AdminWrite::AddVhost { address, in_pool })
                             .await;
                     }
                     Some(WorkerCommand::AdminVhostSet {
@@ -2917,7 +2981,7 @@ async fn run_worker(
                         run_admin_vhost_set(&mut state, &ui, vhost_id, field, value).await;
                     }
                     Some(WorkerCommand::AdminVhostDelete(vhost_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::DeleteVhost(vhost_id)).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::DeleteVhost(vhost_id)).await;
                     }
                     Some(WorkerCommand::AdminGrantAdd {
                         vhost_id,
@@ -2937,11 +3001,10 @@ async fn run_worker(
                         handle_admin_subject_search(&state, &ui, &query).await;
                     }
                     Some(WorkerCommand::AdminGrantRevoke(grant_id)) => {
-                        handle_admin_write(&state, &ui, AdminWrite::RevokeGrant(grant_id)).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::RevokeGrant(grant_id)).await;
                     }
                     Some(WorkerCommand::AdminServersLoad(network_id)) => {
-                        push_admin_servers(&state, &ui, &network_id).await;
-                        push_admin_featured(&state, &ui, &network_id).await;
+                        load_admin_network(&mut state, &network_id, false);
                     }
                     Some(WorkerCommand::AdminServerEdit {
                         network_id,
@@ -2954,7 +3017,7 @@ async fn run_worker(
                     {
                         Some(changes) => {
                             handle_admin_write(
-                                &state,
+                                &mut state,
                                 &ui,
                                 AdminWrite::EditServer {
                                     network_id: network_id.clone(),
@@ -2963,7 +3026,7 @@ async fn run_worker(
                                 },
                             )
                             .await;
-                            push_admin_servers(&state, &ui, &network_id).await;
+                            load_admin_network(&mut state, &network_id, true);
                         }
                         None => {
                             let _ = ui.upgrade_in_event_loop(|ui| {
@@ -3006,7 +3069,7 @@ async fn run_worker(
                         run_admin_featured_delete(&mut state, &ui, network_id, featured_id).await;
                     }
                     Some(WorkerCommand::AdminNetworkCount(network_id)) => {
-                        handle_admin_network_count(&mut state, &ui, network_id).await;
+                        handle_admin_network_count(&mut state, network_id);
                     }
                     Some(WorkerCommand::AdminCredentialEdit {
                         user_id,
@@ -3031,7 +3094,7 @@ async fn run_worker(
                     ) {
                         Ok(changes) => {
                             handle_admin_write(
-                                &state,
+                                &mut state,
                                 &ui,
                                 AdminWrite::EditCredential {
                                     user_id,
@@ -3070,7 +3133,7 @@ async fn run_worker(
                         run_admin_server_delete(&mut state, &ui, network_id, server_id).await;
                     }
                     Some(WorkerCommand::AdminSettingsLoad) => {
-                        handle_admin_settings_load(&mut state, &ui).await;
+                        handle_admin_settings_load(&mut state, false);
                     }
                     Some(WorkerCommand::AdminSettingsSave(form)) => {
                         run_admin_settings_save(&mut state, &ui, form).await;
@@ -3078,7 +3141,7 @@ async fn run_worker(
                     Some(WorkerCommand::AdminNetworkDelete(network_id)) => {
                         if admin_network_delete_armed(&state, &network_id) {
                             state.panels.admin_network_count_for = None;
-                            handle_admin_write(&state, &ui, AdminWrite::DeleteNetwork(network_id))
+                            handle_admin_write(&mut state, &ui, AdminWrite::DeleteNetwork(network_id))
                                 .await;
                         } else {
                             persistence::log_line("admin network delete refused: no count");
@@ -3103,7 +3166,7 @@ async fn run_worker(
                         .await;
                     }
                     Some(WorkerCommand::AdminReaperRun) => {
-                        handle_admin_write(&state, &ui, AdminWrite::RunReaper).await;
+                        handle_admin_write(&mut state, &ui, AdminWrite::RunReaper).await;
                     }
                     Some(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
                         if let Some((from, draft)) = leaving {
@@ -3116,22 +3179,23 @@ async fn run_worker(
                                 current_nick.as_deref(),
                             );
                         }
-                        load_identity_settings(&mut state, &ui, &network).await;
-                        state.prefs.settings_network = Some(network);
-                        handle_settings_network_refresh(&mut state, &ui).await;
+                        state.prefs.settings_network = Some(network.clone());
+                        // The watchlist is cached: show it before the reads.
                         push_notify_nicks(&state, &ui);
+                        load_identity_settings(&mut state, &ui, &network).await;
+                        handle_settings_network_refresh(&mut state, &ui).await;
                     }
                     Some(WorkerCommand::IdentitySave(edits)) => {
                         handle_identity_save(&state, &ui, edits).await;
                     }
-                    Some(WorkerCommand::ProfileSave(edited)) => {
-                        handle_profile_save(&mut state, &ui, edited).await;
+                    Some(WorkerCommand::ProfileSave(source, edited)) => {
+                        handle_profile_save(&mut state, &ui, source, edited).await;
                     }
-                    Some(WorkerCommand::AvatarUpload(path)) => {
-                        handle_avatar_upload(&state, &ui, path).await;
+                    Some(WorkerCommand::AvatarUpload(source, path)) => {
+                        handle_avatar_upload(&state, &ui, source, path).await;
                     }
-                    Some(WorkerCommand::AvatarRemove) => {
-                        handle_avatar_remove(&state, &ui).await;
+                    Some(WorkerCommand::AvatarRemove(source)) => {
+                        handle_avatar_remove(&state, &ui, source).await;
                     }
                     Some(WorkerCommand::BanTypeSave(ban_type)) => {
                         run_ban_type_save(&mut state, &ui, ban_type).await;
@@ -3170,11 +3234,11 @@ async fn run_worker(
                     }
                     Some(WorkerCommand::AliasAdd { command, expansion }) => {
                         handle_alias_upsert(&mut state, &ui, Some((command, expansion))).await;
-                        state.prefs.aliases = None;
+                        finish_alias_change(&mut state).await;
                     }
                     Some(WorkerCommand::AliasRemove(command)) => {
                         handle_alias_remove(&mut state, &ui, command).await;
-                        state.prefs.aliases = None;
+                        finish_alias_change(&mut state).await;
                     }
                     Some(WorkerCommand::VhostSelect(address)) => {
                         handle_vhost_select(&mut state, &ui, address).await;
@@ -3182,11 +3246,11 @@ async fn run_worker(
                     // The server answers each change with a full `notify_list`
                     // snapshot; the local edit only avoids a stale row until
                     // it arrives.
-                    Some(WorkerCommand::NotifyAdd(nick)) => {
-                        run_notify_add(&mut state, &ui, nick).await;
+                    Some(WorkerCommand::NotifyAdd { target, nick }) => {
+                        run_notify_add(&mut state, &ui, target, nick).await;
                     }
-                    Some(WorkerCommand::NotifyRemove(nick)) => {
-                        run_notify_remove(&mut state, &ui, nick).await;
+                    Some(WorkerCommand::NotifyRemove { target, nick }) => {
+                        run_notify_remove(&mut state, &ui, target, nick).await;
                     }
                     Some(WorkerCommand::WatchPatternAdd(pattern)) => {
                         run_watch_pattern_add(&mut state, &ui, pattern);
@@ -3246,12 +3310,16 @@ async fn run_worker(
                         // account.
                         let system_dark = state.prefs.system_dark;
                         let foreground = state.prefs.foreground;
+                        let alias_book = state.prefs.aliases.clone();
+                        alias_book.start_session();
                         state = WorkerState::new();
+                        state.prefs.aliases = alias_book;
                         state.conn.chat_rebuild_tx = Some(worker_self.clone());
                         state.prefs.system_dark = system_dark;
                         state.prefs.foreground = foreground;
                         push_home(&state, &ui);
                         reply_presence::push_reply_presence(&state, &ui);
+                        let _ = ui.upgrade_in_event_loop(|ui| reset_notify_session(&ui));
                         // Like Cicchetto, signing out stops the radio.
                         radio.stop();
                         radio_state.stop();
@@ -3838,6 +3906,11 @@ async fn finish_connect(
             state.networks.network_ids = network_ids_from_boot(&outcome);
             state.networks.network_connection_states = connection_states;
             state.networks.connecting_networks.clear();
+            // The Admin data and its reads belong to the earlier sign-in.
+            state.panels.admin_loads = AdminLoads::default();
+            state.panels.admin_settings = None;
+            state.panels.admin_uploads = None;
+            state.panels.admin_network_count_for = None;
             state.panels.recover_panel = None;
             state.panels.reply_view = None;
             state.panels.whois_card = None;
@@ -3855,6 +3928,7 @@ async fn finish_connect(
             state.panels.dcc_offers.clear();
             state.panels.archive = None;
             state.networks.notify_lists.clear();
+            state.networks.notify_lists_received = false;
             state.networks.presence_by_network.clear();
             state.networks.peer_away.clear();
             state.panels.mentions_bundles.clear();
@@ -3875,7 +3949,7 @@ async fn finish_connect(
             state.transcript.catch_up_attempts.clear();
             state.prefs.notification_prefs = None;
             // The aliases belong to the account.
-            state.prefs.aliases = None;
+            state.prefs.aliases.start_session();
             state.windows.current_query = false;
             state.windows.current_query_ready = false;
             state.windows.current_channel = None;
@@ -3953,6 +4027,7 @@ async fn finish_connect(
             let identity_session = current_identity_session(state);
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 reset_identity_view(&ui, &identity_session);
+                reset_notify_session(&ui);
                 reset_security_page(&ui);
                 ui.set_security_session(security_session);
                 // No Admin data of an earlier account stays.
@@ -3988,6 +4063,9 @@ async fn finish_connect(
                 true,
                 true,
             ));
+            let alias_book = state.prefs.aliases.clone();
+            // Taken now, so a late load cannot reach a newer session.
+            let alias_load = alias_book.begin_load();
             tokio::spawn(async move {
                 load_account_language(
                     &prefs_client,
@@ -4004,8 +4082,14 @@ async fn finish_connect(
                         }
                     });
                 }
-                load_picker_aliases(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session)
-                    .await;
+                load_picker_aliases(
+                    &prefs_client,
+                    &prefs_token,
+                    &ui_for_prefs,
+                    prefs_session,
+                    (&alias_book, alias_load),
+                )
+                .await;
                 load_personal_prefs(&prefs_client, &prefs_token, &ui_for_prefs, prefs_session)
                     .await;
             });
@@ -5179,6 +5263,7 @@ async fn handle_send_message(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     body: String,
+    snapshot: Option<Aliases>,
 ) -> unsent::SendOutcome {
     use unsent::SendOutcome::{Done, Failed};
     // A locked window sends text through the E2E engine only, never as plain
@@ -5192,7 +5277,10 @@ async fn handle_send_message(
         return Failed;
     }
     let body = if body.trim_start().starts_with('/') {
-        let aliases = user_aliases(state).await;
+        let aliases = match snapshot {
+            Some(aliases) => aliases,
+            None => user_aliases(state).await,
+        };
         let target = alias_target(state);
         match cordiale_core::slash::expand_aliases(&body, &aliases, target.as_deref()) {
             Ok(line) => line,
@@ -5413,7 +5501,7 @@ async fn handle_attach_file(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     file: reviewed_file::ReviewedFile,
-    options: UploadOptions,
+    (options, captured): (UploadOptions, AttachTarget),
     (worker_self, shrink_notices): (
         &mpsc::UnboundedSender<WorkerCommand>,
         Arc<Mutex<ShrinkNoticeTracker>>,
@@ -5431,14 +5519,20 @@ async fn handle_attach_file(
             ui.set_status_kind(kind.into());
         });
     };
+    // The file goes only where the user attached it, and in the same way.
+    if attach_target(state).as_ref() != Some(&captured) {
+        temp_files::discard_generated(file.path());
+        set_status("attach-destination-changed", filename);
+        return;
+    }
     // A locked window never uses the plain upload: its files are sealed on
     // this device and go up as ciphertext only. Nothing here falls back to
     // the plain path.
-    if let Some(locked) = open_locked_window(state) {
+    if captured.encrypted {
         e2e_files::handle_attach_locked(
             state,
             ui,
-            locked,
+            (captured.network, captured.target),
             file,
             options,
             worker_self,
@@ -5449,17 +5543,13 @@ async fn handle_attach_file(
     // A generated file is removed when the last reader drops this owner,
     // also on a failure below. A file the user picked is never removed.
     let owned = temp_files::Owned::new(file.path().to_path_buf());
-    // The window open when the upload starts is where the link goes, even
-    // if another one is opened while the file is on its way.
-    let Some((network, channel)) = state.windows.current_channel.clone() else {
-        set_status("attach-no-window", filename);
-        return;
-    };
-    let channel = if state.windows.current_query {
-        query_send_target(state, &network, &channel)
-    } else {
-        channel
-    };
+    // The captured destination is where the link goes, even if another
+    // window is opened while the file is on its way.
+    let AttachTarget {
+        network,
+        target: channel,
+        ..
+    } = captured;
     if channel == SERVER_WINDOW_NAME {
         let _ = ui.upgrade_in_event_loop(|ui| {
             ui.set_status_kind("server-window-commands-only".into());
@@ -6388,11 +6478,32 @@ fn confirm_and_attach(
     ui: &AppWindow,
     tx: &mpsc::UnboundedSender<WorkerCommand>,
     path: std::path::PathBuf,
+    target: Option<AttachTarget>,
 ) {
     if refuse_text_only_upload(ui) {
         temp_files::discard_generated(&path);
         return;
     }
+    // `target` is from before the file dialog: the window can change there.
+    let target = match target {
+        None => Err("attach-no-window"),
+        Some(target) if target.target == SERVER_WINDOW_NAME => Err("server-window-commands-only"),
+        Some(target) if Some(&target) != current_attach_target().as_ref() => {
+            Err("attach-destination-changed")
+        }
+        Some(target) => Ok(target),
+    };
+    let target = match target {
+        Ok(target) => target,
+        Err(kind) => {
+            if let Some(name) = path.file_name() {
+                ui.set_status_attach_name(name.to_string_lossy().as_ref().into());
+            }
+            ui.set_status_kind(kind.into());
+            temp_files::discard_generated(&path);
+            return;
+        }
+    };
     if upload_prefs::needs_confirmation(ui) {
         let name = path
             .file_name()
@@ -6434,8 +6545,9 @@ fn confirm_and_attach(
         ui.set_upload_confirm_size("…".into());
         ui.set_upload_confirm_ttl_index(upload_prefs::saved_ttl_index(ui));
         ui.set_upload_confirm_shrink(ui.get_pref_shrink_videos());
-        // The locked flag keeps its value after the user leaves a query.
-        ui.set_upload_confirm_e2e(ui.get_current_query() && ui.get_current_query_locked());
+        ui.set_upload_confirm_e2e(target.encrypted);
+        ui.set_upload_confirm_destination(target.label().into());
+        set_confirm_target(target);
         ui.set_upload_confirm_open(true);
         // Look at the file on a background thread, before any copy of it. This
         // creates no private file, so the exit does not wait for it.
@@ -6462,7 +6574,7 @@ fn confirm_and_attach(
         ui.get_pref_shrink_videos(),
     );
     let file = reviewed_file::ReviewedFile::unreviewed(path);
-    let _ = tx.send(WorkerCommand::AttachFile(file, options));
+    let _ = tx.send(WorkerCommand::AttachFile(file, options, Box::new(target)));
 }
 
 /// Takes the size of the file for the open confirmation (read on a background
@@ -6624,6 +6736,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
     ui.set_upload_confirm_ready(false);
     ui.set_upload_confirm_preview(slint::Image::default());
     let file = PENDING_UPLOAD.with(|pending| pending.borrow_mut().take());
+    let target = take_confirm_target();
     if let Some(file) = &file {
         if send && !file.is_unchanged() {
             // The file is not the one in the preview: nothing goes up, and
@@ -6644,7 +6757,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
             temp_files::discard_generated(file.path());
         }
     }
-    if let Some(command) = upload_command(file, options, send) {
+    if let Some(command) = upload_command(file, target, options, send) {
         let _ = tx.send(command);
     }
 }
@@ -6667,11 +6780,14 @@ fn upload_options(ttl_index: i32, shrink: bool) -> UploadOptions {
 /// starts an upload. Cancel, or no pending file, starts nothing.
 fn upload_command(
     file: Option<reviewed_file::ReviewedFile>,
+    target: Option<AttachTarget>,
     options: UploadOptions,
     send: bool,
 ) -> Option<WorkerCommand> {
-    match file {
-        Some(file) if send => Some(WorkerCommand::AttachFile(file, options)),
+    match (file, target) {
+        (Some(file), Some(target)) if send => {
+            Some(WorkerCommand::AttachFile(file, options, Box::new(target)))
+        }
         _ => None,
     }
 }
@@ -6779,17 +6895,34 @@ struct StatusmsgTarget {
     level: String,
 }
 
-/// The account's aliases, fetched once and cached until they change.
-async fn user_aliases(state: &mut WorkerState) -> HashMap<String, String> {
-    if state.prefs.aliases.is_none() {
-        if let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) {
-            match client.fetch_aliases(&token).await {
-                Ok(aliases) => state.prefs.aliases = Some(aliases),
-                Err(err) => persistence::log_line(&format!("aliases fetch failed: {err:?}")),
-            }
+/// The account's aliases: the shared snapshot, or a new read when there is
+/// none.
+async fn user_aliases(state: &mut WorkerState) -> Aliases {
+    if let Some(aliases) = state.prefs.aliases.current() {
+        return aliases;
+    }
+    let (Some(client), Some(token)) = (state.conn.client.clone(), state.conn.token.clone()) else {
+        return Aliases::default();
+    };
+    let load = state.prefs.aliases.begin_load();
+    match client.fetch_aliases(&token).await {
+        Ok(aliases) => {
+            let aliases = Arc::new(aliases);
+            state.prefs.aliases.publish(load, aliases.clone());
+            aliases
+        }
+        Err(err) => {
+            persistence::log_line(&format!("aliases fetch failed: {err:?}"));
+            Aliases::default()
         }
     }
-    state.prefs.aliases.clone().unwrap_or_default()
+}
+
+/// Ends one change that the compose box or Settings announced, and reads the
+/// list again when the change left none.
+async fn finish_alias_change(state: &mut WorkerState) {
+    state.prefs.aliases.end_change();
+    user_aliases(state).await;
 }
 
 /// Reads the account's default ban form into the worker state and the
@@ -8200,7 +8333,14 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         None => String::new(),
     };
     // A failed read leaves the visible alias list untouched.
+    let alias_load = state.prefs.aliases.begin_load();
     let aliases = client.fetch_aliases(token).await.ok();
+    if let Some(aliases) = &aliases {
+        state
+            .prefs
+            .aliases
+            .publish(alias_load, Arc::new(aliases.clone()));
+    }
     let vhost = client.fetch_vhost_settings(token).await;
     let dcc_auto_accept = match &state.prefs.settings_network {
         Some(network) => client
@@ -8353,9 +8493,11 @@ async fn load_picker_aliases(
     token: &str,
     ui: &slint::Weak<AppWindow>,
     session: u64,
+    (book, load): (&AliasBook, alias_book::AliasLoad),
 ) {
     match client.fetch_aliases(token).await {
         Ok(aliases) => {
+            book.publish(load, Arc::new(aliases.clone()));
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 if prefs_session_matches(session) {
                     let rows = Rc::new(slint::VecModel::from(alias_rows(aliases)));
@@ -8696,6 +8838,8 @@ async fn run_alias_change(
         change,
     )
     .await;
+    // A failed write can still change the list on the server.
+    state.prefs.aliases.invalidate();
     match outcome {
         Ok(()) => handle_settings_network_refresh(state, ui).await,
         Err(err) => set_command_status(ui, err.status_kind(), String::new()),
@@ -8786,15 +8930,102 @@ async fn handle_vhost_select(
     });
 }
 
+/// Where a watchlist action comes from: the account session, network and
+/// list generation of the rows the user saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotifyTarget {
+    session: i32,
+    network: String,
+    generation: i32,
+}
+
+/// The target of an action on the watchlist on screen. `None` while the
+/// list does not belong to the selected network.
+pub(crate) fn notify_target(ui: &AppWindow) -> Option<NotifyTarget> {
+    let network = ui.get_settings_notify_network();
+    if network.is_empty() || network != ui.get_settings_network() {
+        return None;
+    }
+    Some(NotifyTarget {
+        session: ui.get_settings_notify_session(),
+        network: network.into(),
+        generation: ui.get_settings_notify_generation(),
+    })
+}
+
+/// Drops the watchlist rows and starts a new list generation.
+pub(crate) fn reset_notify_view(ui: &AppWindow) {
+    ui.set_settings_notify_generation(ui.get_settings_notify_generation().wrapping_add(1));
+    ui.set_settings_notify_network("".into());
+    ui.set_settings_notify_loaded(false);
+    ui.set_settings_notify_nicks(slint::ModelRc::default());
+}
+
+/// Like `reset_notify_view`, and drops the draft and error of the account.
+pub(crate) fn reset_notify_session(ui: &AppWindow) {
+    reset_notify_view(ui);
+    ui.set_new_notify_nick("".into());
+    ui.set_settings_notify_error("".into());
+}
+
+/// Shows the watchlist of `network`, unless the user selected another one.
+pub(crate) fn show_notify_rows(
+    ui: &AppWindow,
+    session: i32,
+    network: &str,
+    loaded: bool,
+    rows: Vec<(String, &'static str)>,
+) {
+    if ui.get_settings_network() != network {
+        return;
+    }
+    let rows: Vec<NotifyRow> = rows
+        .into_iter()
+        .map(|(nick, presence)| NotifyRow {
+            nick: nick.into(),
+            presence: presence.into(),
+        })
+        .collect();
+    ui.set_settings_notify_session(session);
+    ui.set_settings_notify_network(network.into());
+    ui.set_settings_notify_loaded(loaded);
+    ui.set_settings_notify_nicks(Rc::new(slint::VecModel::from(rows)).into());
+}
+
+/// Shows the outcome of a watchlist add (`add`) or remove. A failure names
+/// its network and keeps the draft. A success clears the draft only on the
+/// list that sent it.
+pub(crate) fn show_notify_result(
+    ui: &AppWindow,
+    target: &NotifyTarget,
+    add: bool,
+    nick: &str,
+    accepted: bool,
+) {
+    if !accepted {
+        ui.set_settings_notify_error(if add { "add" } else { "remove" }.into());
+        ui.set_settings_notify_error_nick(nick.into());
+        ui.set_settings_notify_error_network(target.network.as_str().into());
+        return;
+    }
+    ui.set_settings_notify_error("".into());
+    if add
+        && ui.get_settings_notify_generation() == target.generation
+        && ui.get_new_notify_nick().trim() == nick
+    {
+        ui.set_new_notify_nick("".into());
+    }
+}
+
 /// Pushes the presence watchlist of the network selected in Settings, each
 /// nick with its last known presence.
 fn push_notify_nicks(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
-    let network_id = state
-        .prefs
-        .settings_network
-        .as_ref()
-        .and_then(|network| state.networks.network_ids.get(network))
-        .copied();
+    let Some(network) = state.prefs.settings_network.clone() else {
+        return;
+    };
+    let network_id = state.networks.network_ids.get(&network).copied();
+    let session = state.conn.security_session;
+    let loaded = network_id.is_some() && state.networks.notify_lists_received;
     let presence = network_id.and_then(|id| state.networks.presence_by_network.get(&id));
     let rows: Vec<(String, &'static str)> = network_id
         .and_then(|id| state.networks.notify_lists.get(&id))
@@ -8810,14 +9041,7 @@ fn push_notify_nicks(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
         .collect();
     let ui = ui.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        let rows: Vec<NotifyRow> = rows
-            .into_iter()
-            .map(|(nick, presence)| NotifyRow {
-                nick: nick.into(),
-                presence: presence.into(),
-            })
-            .collect();
-        ui.set_settings_notify_nicks(Rc::new(slint::VecModel::from(rows)).into());
+        show_notify_rows(&ui, session, &network, loaded, rows);
     });
 }
 
@@ -8893,6 +9117,80 @@ pub(crate) fn show_identity_draft(ui: &AppWindow, network: &str, draft: Identity
     ui.set_identity_realname_edited(draft.realname_edited);
 }
 
+/// The account session and network that a profile view comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProfileSource {
+    session: String,
+    network: String,
+}
+
+/// The source of the profile form, only while the form shows the selected
+/// network.
+pub(crate) fn shown_profile_source(ui: &AppWindow) -> Option<ProfileSource> {
+    let network = ui.get_profile_network();
+    (!network.is_empty() && network == ui.get_settings_network()).then(|| ProfileSource {
+        session: ui.get_profile_session().to_string(),
+        network: network.to_string(),
+    })
+}
+
+/// Empties the profile form. Nothing can be saved from an empty source.
+pub(crate) fn clear_profile_form(ui: &AppWindow) {
+    ui.set_profile_network("".into());
+    ui.set_profile_session("".into());
+    ui.set_profile_load_failed(false);
+    ui.set_profile_age("".into());
+    ui.set_profile_gender_index(0);
+    ui.set_profile_location("".into());
+    ui.set_profile_languages("".into());
+    ui.set_profile_custom("".into());
+    ui.set_profile_has_avatar(false);
+}
+
+/// True when `source` is still the selected network of the current session.
+fn profile_source_selected(ui: &AppWindow, source: &ProfileSource) -> bool {
+    ui.get_settings_network() == source.network.as_str()
+        && identity_reply_applies(&source.session, ui.get_admin_e2e_session().as_str())
+}
+
+/// Puts `fields` in the profile editor, and whether the network has an
+/// avatar next to the picker. A late answer for another source changes
+/// nothing.
+pub(crate) fn apply_profile(
+    ui: &AppWindow,
+    source: &ProfileSource,
+    fields: ProfileFields,
+    avatar: bool,
+) {
+    if !profile_source_selected(ui, source) {
+        return;
+    }
+    ui.set_profile_gender_index(i32::try_from(fields.gender_index()).unwrap_or(0));
+    ui.set_profile_age(fields.age.into());
+    ui.set_profile_location(fields.location.into());
+    ui.set_profile_languages(fields.languages.into());
+    ui.set_profile_custom(fields.custom.into());
+    ui.set_profile_has_avatar(avatar);
+    ui.set_profile_load_failed(false);
+    ui.set_profile_session(source.session.as_str().into());
+    ui.set_profile_network(source.network.as_str().into());
+}
+
+/// Shows that the load for `source` failed. A form that already shows this
+/// network stays.
+pub(crate) fn apply_profile_load_failure(ui: &AppWindow, source: &ProfileSource) {
+    if profile_source_selected(ui, source) && shown_profile_source(ui).is_none() {
+        ui.set_profile_load_failed(true);
+    }
+}
+
+/// Updates the avatar flag only while the form shows `source`.
+pub(crate) fn apply_profile_avatar(ui: &AppWindow, source: &ProfileSource, avatar: bool) {
+    if shown_profile_source(ui).as_ref() == Some(source) {
+        ui.set_profile_has_avatar(avatar);
+    }
+}
+
 /// Shows the identity form of `network`: the draft of that network first,
 /// then the nick from the `network` row, and the profile editor. Grappa
 /// does not report ident and realname, so only the draft holds them. A
@@ -8912,9 +9210,15 @@ async fn load_identity_settings(
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
+    let source = ProfileSource {
+        session,
+        network: network.to_string(),
+    };
     let Ok(networks) = client.fetch_networks(token).await else {
+        let _ = ui.upgrade_in_event_loop(move |ui| apply_profile_load_failure(&ui, &source));
         return;
     };
+    let listed = network_row(&networks, network).is_some();
     let (nick, fields, avatar) = identity_view(&networks, network);
     let loaded_network = network.to_string();
     let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -8924,8 +9228,16 @@ async fn load_identity_settings(
             apply_loaded_nick(&ui, nick);
         }
     });
-    show_profile(ui, &fields, avatar);
-    state.prefs.profile_baseline = fields;
+    // A network that the list does not hold has no profile to save.
+    if !listed {
+        let _ = ui.upgrade_in_event_loop(move |ui| apply_profile_load_failure(&ui, &source));
+        return;
+    }
+    state
+        .prefs
+        .profile_baselines
+        .insert(source.clone(), fields.clone());
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_profile(&ui, &source, fields, avatar));
 }
 
 /// The nick, profile fields and avatar flag of `network` in the active
@@ -8942,20 +9254,6 @@ fn identity_view(networks: &[Value], network: &str) -> (String, ProfileFields, b
     }
 }
 
-/// Puts `fields` in the profile editor, and whether the network has an
-/// avatar next to the picker.
-fn show_profile(ui: &slint::Weak<AppWindow>, fields: &ProfileFields, avatar: bool) {
-    let fields = fields.clone();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.set_profile_gender_index(i32::try_from(fields.gender_index()).unwrap_or(0));
-        ui.set_profile_age(fields.age.into());
-        ui.set_profile_location(fields.location.into());
-        ui.set_profile_languages(fields.languages.into());
-        ui.set_profile_custom(fields.custom.into());
-        ui.set_profile_has_avatar(avatar);
-    });
-}
-
 /// Status-bar key for a refused profile save: Grappa answers 422 for a
 /// value that breaks its limits.
 fn profile_error_status(status: Option<u16>) -> &'static str {
@@ -8965,41 +9263,54 @@ fn profile_error_status(status: Option<u16>) -> &'static str {
     }
 }
 
-/// Saves the edited profile fields of the Settings network, sending only
-/// the ones that differ from what Grappa last reported, then shows what it
+/// True when a request from `source` belongs to the current session and to
+/// the selected network.
+fn profile_request_applies(state: &WorkerState, source: &ProfileSource) -> bool {
+    identity_reply_applies(&source.session, &current_identity_session(state))
+        && state.prefs.settings_network.as_deref() == Some(source.network.as_str())
+}
+
+/// Saves the edited profile fields of the source network, sending only the
+/// ones that differ from what Grappa last reported, then shows what it
 /// returns.
 async fn handle_profile_save(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    source: ProfileSource,
     edited: ProfileFields,
 ) {
-    let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) else {
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
     let set_status = |kind: &'static str| {
         let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_kind(kind.into()));
     };
+    let baseline = state.prefs.profile_baselines.get(&source);
+    let (true, Some(baseline)) = (profile_request_applies(state, &source), baseline) else {
+        set_status("profile-failed");
+        return;
+    };
     if !edited.is_valid() {
         set_status("profile-invalid");
         return;
     }
-    let request = state.prefs.profile_baseline.changes_to(&edited);
+    let request = baseline.changes_to(&edited);
     if request.is_empty() {
         set_status("profile-saved");
         return;
     }
     match client
-        .update_network_profile(token, network, &request)
+        .update_network_profile(token, &source.network, &request)
         .await
     {
         Ok(credential) => {
             let saved = ProfileFields::from_credential(&credential);
-            show_profile(ui, &saved, has_avatar(&credential));
-            state.prefs.profile_baseline = saved;
+            let avatar = has_avatar(&credential);
+            state
+                .prefs
+                .profile_baselines
+                .insert(source.clone(), saved.clone());
+            let _ = ui.upgrade_in_event_loop(move |ui| apply_profile(&ui, &source, saved, avatar));
             set_status("profile-saved");
         }
         Err(err) => {
@@ -9011,12 +9322,13 @@ async fn handle_profile_save(
     }
 }
 
-/// Uploads a picked image as the Settings network's own avatar. The checks
-/// and their messages are the paperclip's: the avatar rides the same image
-/// allowlist and cap.
+/// Uploads a picked image as the own avatar of the source network. The
+/// checks and their messages are the paperclip's: the avatar rides the same
+/// image allowlist and cap.
 async fn handle_avatar_upload(
     state: &WorkerState,
     ui: &slint::Weak<AppWindow>,
+    source: ProfileSource,
     path: std::path::PathBuf,
 ) {
     let filename = path
@@ -9029,13 +9341,13 @@ async fn handle_avatar_upload(
             ui.set_status_kind(kind.into());
         });
     };
-    let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) else {
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
+    if !profile_request_applies(state, &source) {
+        set_status("profile-failed", filename);
+        return;
+    }
     let Some((mime, UploadCategory::Image)) = mime_for_filename(&filename) else {
         set_status("attach-unsupported-type", filename);
         return;
@@ -9059,12 +9371,12 @@ async fn handle_avatar_upload(
     }
     set_status("attach-uploading", filename.clone());
     match client
-        .upload_network_avatar(token, network, &filename, mime, bytes)
+        .upload_network_avatar(token, &source.network, &filename, mime, bytes)
         .await
     {
         Ok(credential) => {
             let avatar = has_avatar(&credential);
-            let _ = ui.upgrade_in_event_loop(move |ui| ui.set_profile_has_avatar(avatar));
+            let _ = ui.upgrade_in_event_loop(move |ui| apply_profile_avatar(&ui, &source, avatar));
             set_status("avatar-saved", filename);
         }
         Err(err) => {
@@ -9077,20 +9389,24 @@ async fn handle_avatar_upload(
     }
 }
 
-/// Removes the Settings network's own avatar.
-async fn handle_avatar_remove(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
-    let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) else {
+/// Removes the own avatar of the source network.
+async fn handle_avatar_remove(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    source: ProfileSource,
+) {
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
-    match client.delete_network_avatar(token, network).await {
+    if !profile_request_applies(state, &source) {
+        let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("avatar-remove-failed".into()));
+        return;
+    }
+    match client.delete_network_avatar(token, &source.network).await {
         Ok(credential) => {
             let avatar = has_avatar(&credential);
             let _ = ui.upgrade_in_event_loop(move |ui| {
-                ui.set_profile_has_avatar(avatar);
+                apply_profile_avatar(&ui, &source, avatar);
                 ui.set_status_kind("avatar-removed".into());
             });
         }
