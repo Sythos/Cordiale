@@ -2097,6 +2097,9 @@ export component AppWindow inherits Window {
     // handles the click.
     in property <string> window-source-network: "";
     in property <string> window-source-target: "";
+    // Window requests that the worker has not shown yet. Send is off while
+    // the pane can be older than the worker's window.
+    in-out property <int> window-switches-pending: 0;
     in property <bool> current-server-window: false;
     // RPL_TOPIC-equivalent for the selected channel, shown above the chat
     // list; empty when the server hasn't sent one (falls back to the
@@ -4126,6 +4129,8 @@ export component AppWindow inherits Window {
             return @tr("{} only works in a channel window.", status-command-hint);
         } else if status-kind == "no-active-network" {
             return @tr("Select a network before entering a command.");
+        } else if status-kind == "send-window-changed" {
+            return @tr("The window changed, so the message was not sent. The text stays in the draft of its window.");
         } else if status-kind == "server-window-commands-only" {
             return @tr("The server window accepts only slash commands.");
         } else if status-kind == "server-history-failed" {
@@ -7271,7 +7276,8 @@ export component AppWindow inherits Window {
                         accessible-label: @tr("Send");
                         width: parent.width;
                         height: parent.height;
-                        enabled: current-query ? current-query-ready : has-selected-channel;
+                        enabled: window-switches-pending == 0
+                            && (current-query ? current-query-ready : has-selected-channel);
                         clicked => { send-chat-message(compose-text); }
                     }
 
