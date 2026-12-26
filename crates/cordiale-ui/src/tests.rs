@@ -2,6 +2,8 @@ use super::*;
 
 use cordiale_core::slash::SlashCommand;
 
+mod send_binding;
+
 #[test]
 fn a_late_video_preview_is_dropped() {
     let path = std::path::Path::new("clip.mp4");

@@ -171,6 +171,7 @@ pub(crate) async fn handle_select_channel(
         ui.set_members_average_nick(members_average_probe(&member_rows).into());
         ui.set_channel_members(Rc::new(slint::VecModel::from(member_rows)).into());
     });
+    acknowledge_window_switch(state, ui);
     mark_active_window_read(state, ui);
     // With a recent page on its way, the divider waits for the merge.
     if fetch_recent {
