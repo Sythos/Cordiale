@@ -46,6 +46,7 @@ mod e2e_files;
 mod e2e_runtime;
 mod e2e_view;
 mod emoji_picker;
+mod expired_refs;
 mod frames;
 mod history;
 mod history_requests;
@@ -158,6 +159,7 @@ use channels::*;
 use command_replies::*;
 use dcc_auto_accept::*;
 use e2e_runtime::*;
+use expired_refs::ExpiredRefs;
 use frames::*;
 use history::*;
 use history_requests::*;
@@ -1533,7 +1535,7 @@ struct PanelState {
     pending_kickbans: HashMap<String, PendingKickBan>,
     /// Refs of the lookups that timed out or lost the connection: a late
     /// reply to one of them is ignored.
-    expired_kickbans: HashSet<String>,
+    expired_kickbans: ExpiredRefs,
     /// Nicks of the lookups that a disconnect dropped, reported again after
     /// the reconnect.
     dropped_kickbans: Vec<String>,
@@ -2289,7 +2291,7 @@ impl WorkerState {
                 admin_network_count_for: None,
                 admin_loads: AdminLoads::default(),
                 pending_kickbans: HashMap::new(),
-                expired_kickbans: HashSet::new(),
+                expired_kickbans: ExpiredRefs::default(),
                 dropped_kickbans: Vec::new(),
                 recover_panel: None,
                 reply_view: None,

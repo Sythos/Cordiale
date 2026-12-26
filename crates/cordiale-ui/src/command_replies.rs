@@ -6,12 +6,12 @@
 //! deadline, goes out once, and gets one outcome in the status bar. A late
 //! reply is ignored.
 
-use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cordiale_core::session::CommandFailure;
 
+use super::expired_refs::{ExpiredRefs, PENDING_REF_LIMIT};
 use super::*;
 
 /// How long a command waits for its reply. The value is above the longest
@@ -123,7 +123,7 @@ pub(crate) enum CommandReply {
 struct Book {
     pending: HashMap<String, PendingCommand>,
     /// Refs that expired or lost the connection: their replies are dropped.
-    expired: HashSet<String>,
+    expired: ExpiredRefs,
     notices: Vec<CommandNotice>,
     /// Commands that a dropped connection lost, reported again after the
     /// reconnect.
@@ -146,7 +146,19 @@ impl CommandRequests {
     }
 
     pub(crate) fn track(&self, message_ref: String, network: &str, verb: &str, now: Instant) {
-        self.book().pending.insert(
+        let mut book = self.book();
+        if book.pending.len() >= PENDING_REF_LIMIT {
+            let oldest = book
+                .pending
+                .iter()
+                .min_by_key(|(_, pending)| pending.deadline)
+                .map(|(message_ref, _)| message_ref.clone());
+            if let Some(oldest) = oldest {
+                let notice = end_one(&mut book, oldest, CommandOutcome::NoReply, now);
+                book.notices.extend(notice);
+            }
+        }
+        book.pending.insert(
             message_ref,
             PendingCommand {
                 verb: verb.to_string(),
@@ -180,10 +192,9 @@ impl CommandRequests {
             if now < pending.deadline {
                 CommandReply::Live(pending)
             } else {
-                book.expired.insert(message_ref.to_string());
                 CommandReply::TimedOut(pending)
             }
-        } else if book.expired.contains(message_ref) {
+        } else if book.expired.take(message_ref, now) {
             CommandReply::Late
         } else {
             CommandReply::Unrelated
@@ -202,7 +213,7 @@ impl CommandRequests {
     /// Ends the commands whose deadline is not after `now`.
     pub(crate) fn expire(&self, now: Instant) {
         let mut book = self.book();
-        let ended = end_pending(&mut book, CommandOutcome::NoReply, |pending| {
+        let ended = end_pending(&mut book, CommandOutcome::NoReply, now, |pending| {
             pending.deadline <= now
         });
         book.notices.extend(ended);
@@ -212,7 +223,8 @@ impl CommandRequests {
     /// sent again.
     pub(crate) fn lose_connection(&self) {
         let mut book = self.book();
-        let ended = end_pending(&mut book, CommandOutcome::ConnectionLost, |_| true);
+        let now = Instant::now();
+        let ended = end_pending(&mut book, CommandOutcome::ConnectionLost, now, |_| true);
         if !ended.is_empty() {
             book.lost.extend(ended);
             // The message shows all the commands lost until the reconnect.
@@ -251,6 +263,7 @@ fn failure_outcome(failure: CommandFailure) -> CommandOutcome {
 fn end_pending(
     book: &mut Book,
     outcome: CommandOutcome,
+    now: Instant,
     ends: impl Fn(&PendingCommand) -> bool,
 ) -> Vec<CommandNotice> {
     let refs: Vec<String> = book
@@ -259,19 +272,28 @@ fn end_pending(
         .filter(|(_, pending)| ends(pending))
         .map(|(message_ref, _)| message_ref.clone())
         .collect();
-    let mut notices = Vec::new();
-    for message_ref in refs {
-        if let Some(pending) = book.pending.remove(&message_ref) {
-            book.expired.insert(message_ref);
-            notices.push(CommandNotice {
-                outcome,
-                verb: pending.verb,
-                network: pending.network,
-            });
-        }
-    }
+    let mut notices: Vec<CommandNotice> = refs
+        .into_iter()
+        .filter_map(|message_ref| end_one(book, message_ref, outcome, now))
+        .collect();
     notices.sort_by(|a, b| a.verb.cmp(&b.verb));
     notices
+}
+
+/// Removes one pending command, remembers its ref and returns its notice.
+fn end_one(
+    book: &mut Book,
+    message_ref: String,
+    outcome: CommandOutcome,
+    now: Instant,
+) -> Option<CommandNotice> {
+    let pending = book.pending.remove(&message_ref)?;
+    book.expired.insert(message_ref, now);
+    Some(CommandNotice {
+        outcome,
+        verb: pending.verb,
+        network: pending.network,
+    })
 }
 
 /// The status of the last outcome in `notices`, with the labels of every
@@ -333,6 +355,7 @@ pub(crate) fn report_command_notices(state: &mut WorkerState, ui: &slint::Weak<A
 
 #[cfg(test)]
 mod tests {
+    use super::super::expired_refs::{EXPIRED_REF_LIMIT, EXPIRED_REF_TTL};
     use super::*;
 
     fn tracked(now: Instant) -> CommandRequests {
@@ -410,7 +433,51 @@ mod tests {
             requests.take_reply("t1", later),
             CommandReply::TimedOut(_)
         ));
-        assert_eq!(requests.take_reply("t1", later), CommandReply::Late);
+        // The reply arrived, so the book keeps nothing for this ref.
+        assert_eq!(requests.take_reply("t1", later), CommandReply::Unrelated);
+        assert!(requests.book().expired.is_empty());
+    }
+
+    #[test]
+    fn thousands_of_timed_out_commands_stay_bounded() {
+        let now = Instant::now();
+        let requests = CommandRequests::default();
+        let count = PENDING_REF_LIMIT * 16;
+        for index in 0..count {
+            requests.track(format!("t{index}"), "libera", "raw", now);
+        }
+        assert_eq!(requests.book().pending.len(), PENDING_REF_LIMIT);
+        requests.expire(now + COMMAND_REPLY_TIMEOUT);
+        assert!(requests.book().pending.is_empty());
+        assert_eq!(requests.book().expired.len(), EXPIRED_REF_LIMIT);
+        // Each command gets its outcome once.
+        assert_eq!(outcomes(&requests).len(), count);
+        requests.expire(now + COMMAND_REPLY_TIMEOUT);
+        assert!(outcomes(&requests).is_empty());
+
+        let later = now + COMMAND_REPLY_TIMEOUT;
+        requests.track("new".to_string(), "libera", "kick", later);
+        // Each ref has the same deadline, so take the refs that stayed.
+        let kept: Vec<String> = (0..count)
+            .map(|index| format!("t{index}"))
+            .filter(|message_ref| requests.take_reply(message_ref, later) == CommandReply::Late)
+            .collect();
+        assert_eq!(kept.len(), EXPIRED_REF_LIMIT);
+        assert!(requests.book().expired.is_empty());
+        assert_eq!(requests.book().pending.len(), 1);
+    }
+
+    #[test]
+    fn a_reply_after_the_time_limit_is_unrelated() {
+        let now = Instant::now();
+        let requests = tracked(now);
+        let later = now + COMMAND_REPLY_TIMEOUT;
+        requests.expire(later);
+        assert_eq!(
+            requests.take_reply("t1", later + EXPIRED_REF_TTL),
+            CommandReply::Unrelated
+        );
+        assert!(requests.book().expired.is_empty());
     }
 
     #[test]
