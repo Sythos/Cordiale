@@ -6806,7 +6806,7 @@ mod tests {
             for result in results {
                 assert!(
                     matches!(result, Err(GrappaClientError::InvalidResponse(_))),
-                    "{reply}: {result:?}"
+                    "a call accepts the invalid reply {reply}"
                 );
             }
         }
