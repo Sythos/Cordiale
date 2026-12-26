@@ -2682,6 +2682,11 @@ export component AppWindow inherits Window {
     in-out property <bool> identity-realname-edited: false;
     // The CTCP USERINFO profile and own avatar of `settings-network`.
     // `profile-gender-index` is 0 for unset, then male, female, non-binary.
+    // `profile-network` and `profile-session` name the source of the fields.
+    in-out property <string> profile-network: "";
+    in-out property <string> profile-session: "";
+    in-out property <bool> profile-load-failed: false;
+    property <bool> profile-ready: settings-network != "" && profile-network == settings-network;
     in-out property <string> profile-age: "";
     in-out property <int> profile-gender-index: 0;
     in-out property <string> profile-location: "";
@@ -7916,10 +7921,17 @@ export component AppWindow inherits Window {
                         text: @tr("What other people see when they look you up. Each field holds at most 100 bytes; leave one empty to clear it.");
                         wrap: word-wrap;
                     }
+                    if settings-network != "" && !profile-ready : Text {
+                        text: profile-load-failed
+                            ? @tr("Couldn't load the profile. Select the network again to retry.")
+                            : @tr("Loading the profile…");
+                        wrap: word-wrap;
+                    }
                     LineEdit {
                         placeholder-text: @tr("Age");
                         accessible-label: @tr("Age");
                         text <=> profile-age;
+                        enabled: profile-ready;
                     }
                     ComboBox {
                         model: [
@@ -7930,29 +7942,33 @@ export component AppWindow inherits Window {
                         ];
                         current-index <=> profile-gender-index;
                         accessible-label: @tr("Gender");
+                        enabled: profile-ready;
                     }
                     LineEdit {
                         placeholder-text: @tr("Location");
                         accessible-label: @tr("Location");
                         text <=> profile-location;
+                        enabled: profile-ready;
                     }
                     LineEdit {
                         placeholder-text: @tr("Languages");
                         accessible-label: @tr("Languages");
                         text <=> profile-languages;
+                        enabled: profile-ready;
                     }
                     LineEdit {
                         placeholder-text: @tr("Custom");
                         accessible-label: @tr("Custom");
                         text <=> profile-custom;
+                        enabled: profile-ready;
                     }
                     CompactButton {
                         text: "💾  " + @tr("Save profile");
                         a11y-label: @tr("Save profile");
-                        enabled: settings-network != "";
+                        enabled: profile-ready;
                         clicked => { profile-save-requested(); }
                     }
-                    Text {
+                    if profile-ready : Text {
                         text: profile-has-avatar
                             ? @tr("You have an avatar on this network.")
                             : @tr("You have no avatar on this network.");
@@ -7965,12 +7981,12 @@ export component AppWindow inherits Window {
                         CompactButton {
                             text: "🖼  " + @tr("Choose avatar…");
                             a11y-label: @tr("Choose avatar");
-                            enabled: settings-network != "";
+                            enabled: profile-ready;
                             clicked => { avatar-pick-requested(); }
                         }
                         CompactButton {
                             text: @tr("Remove avatar");
-                            enabled: settings-network != "" && profile-has-avatar;
+                            enabled: profile-ready && profile-has-avatar;
                             clicked => { avatar-remove-requested(); }
                         }
                     }

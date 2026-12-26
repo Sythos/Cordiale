@@ -2311,6 +2311,8 @@ pub(crate) fn reset_identity_view(ui: &AppWindow, session: &str) {
     ui.set_admin_e2e_account("".into());
     ui.set_admin_e2e_key("".into());
     ui.set_admin_e2e_state("".into());
+    // The profile form of an earlier session must not stay.
+    clear_profile_form(ui);
 }
 
 /// Fills the E2E Identity page for `network`. It reads the public master key

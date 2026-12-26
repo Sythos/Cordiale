@@ -566,11 +566,11 @@ enum WorkerCommand {
     },
     /// The edits of the form, with the network that the form shows.
     IdentitySave(IdentityEdits),
-    /// The edited CTCP USERINFO profile of the Settings network.
-    ProfileSave(ProfileFields),
-    /// An image picked as the Settings network's own avatar.
-    AvatarUpload(std::path::PathBuf),
-    AvatarRemove,
+    /// The edited CTCP USERINFO profile, with the source of the form.
+    ProfileSave(ProfileSource, ProfileFields),
+    /// An image picked as the own avatar of the source network.
+    AvatarUpload(ProfileSource, std::path::PathBuf),
+    AvatarRemove(ProfileSource),
     /// An ignore rule of the Settings network: mask and optional text
     /// pattern, whose pair is the rule's identity (protocol v31).
     IgnoreAdd {
@@ -1601,9 +1601,9 @@ struct SettingsState {
     /// The ignore rules of each network the user opened a window on, as
     /// Grappa last reported them; the nick context menu reads it.
     window_ignores: HashMap<String, Vec<IgnoreEntry>>,
-    /// The profile fields as Grappa last reported them for
-    /// `settings_network`; a save sends only what differs from this.
-    profile_baseline: ProfileFields,
+    /// The profile fields as Grappa last reported them, for each session
+    /// and network; a save sends only what differs from these.
+    profile_baselines: HashMap<ProfileSource, ProfileFields>,
     /// Upload limits from the latest `server_settings_changed`, shown read
     /// only in Settings (Cordiale doesn't upload files yet).
     upload_limits: Option<UploadLimits>,
@@ -2145,7 +2145,7 @@ impl WorkerState {
                 away_nick_suffix: None,
                 settings_network: None,
                 window_ignores: HashMap::new(),
-                profile_baseline: ProfileFields::default(),
+                profile_baselines: HashMap::new(),
                 upload_limits: None,
                 server_auto_away_default: None,
                 notification_prefs: None,
@@ -3140,14 +3140,14 @@ async fn run_worker(
                     Some(WorkerCommand::IdentitySave(edits)) => {
                         handle_identity_save(&state, &ui, edits).await;
                     }
-                    Some(WorkerCommand::ProfileSave(edited)) => {
-                        handle_profile_save(&mut state, &ui, edited).await;
+                    Some(WorkerCommand::ProfileSave(source, edited)) => {
+                        handle_profile_save(&mut state, &ui, source, edited).await;
                     }
-                    Some(WorkerCommand::AvatarUpload(path)) => {
-                        handle_avatar_upload(&state, &ui, path).await;
+                    Some(WorkerCommand::AvatarUpload(source, path)) => {
+                        handle_avatar_upload(&state, &ui, source, path).await;
                     }
-                    Some(WorkerCommand::AvatarRemove) => {
-                        handle_avatar_remove(&state, &ui).await;
+                    Some(WorkerCommand::AvatarRemove(source)) => {
+                        handle_avatar_remove(&state, &ui, source).await;
                     }
                     Some(WorkerCommand::BanTypeSave(ban_type)) => {
                         run_ban_type_save(&mut state, &ui, ban_type).await;
@@ -9050,6 +9050,80 @@ pub(crate) fn show_identity_draft(ui: &AppWindow, network: &str, draft: Identity
     ui.set_identity_realname_edited(draft.realname_edited);
 }
 
+/// The account session and network that a profile view comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProfileSource {
+    session: String,
+    network: String,
+}
+
+/// The source of the profile form, only while the form shows the selected
+/// network.
+pub(crate) fn shown_profile_source(ui: &AppWindow) -> Option<ProfileSource> {
+    let network = ui.get_profile_network();
+    (!network.is_empty() && network == ui.get_settings_network()).then(|| ProfileSource {
+        session: ui.get_profile_session().to_string(),
+        network: network.to_string(),
+    })
+}
+
+/// Empties the profile form. Nothing can be saved from an empty source.
+pub(crate) fn clear_profile_form(ui: &AppWindow) {
+    ui.set_profile_network("".into());
+    ui.set_profile_session("".into());
+    ui.set_profile_load_failed(false);
+    ui.set_profile_age("".into());
+    ui.set_profile_gender_index(0);
+    ui.set_profile_location("".into());
+    ui.set_profile_languages("".into());
+    ui.set_profile_custom("".into());
+    ui.set_profile_has_avatar(false);
+}
+
+/// True when `source` is still the selected network of the current session.
+fn profile_source_selected(ui: &AppWindow, source: &ProfileSource) -> bool {
+    ui.get_settings_network() == source.network.as_str()
+        && identity_reply_applies(&source.session, ui.get_admin_e2e_session().as_str())
+}
+
+/// Puts `fields` in the profile editor, and whether the network has an
+/// avatar next to the picker. A late answer for another source changes
+/// nothing.
+pub(crate) fn apply_profile(
+    ui: &AppWindow,
+    source: &ProfileSource,
+    fields: ProfileFields,
+    avatar: bool,
+) {
+    if !profile_source_selected(ui, source) {
+        return;
+    }
+    ui.set_profile_gender_index(i32::try_from(fields.gender_index()).unwrap_or(0));
+    ui.set_profile_age(fields.age.into());
+    ui.set_profile_location(fields.location.into());
+    ui.set_profile_languages(fields.languages.into());
+    ui.set_profile_custom(fields.custom.into());
+    ui.set_profile_has_avatar(avatar);
+    ui.set_profile_load_failed(false);
+    ui.set_profile_session(source.session.as_str().into());
+    ui.set_profile_network(source.network.as_str().into());
+}
+
+/// Shows that the load for `source` failed. A form that already shows this
+/// network stays.
+pub(crate) fn apply_profile_load_failure(ui: &AppWindow, source: &ProfileSource) {
+    if profile_source_selected(ui, source) && shown_profile_source(ui).is_none() {
+        ui.set_profile_load_failed(true);
+    }
+}
+
+/// Updates the avatar flag only while the form shows `source`.
+pub(crate) fn apply_profile_avatar(ui: &AppWindow, source: &ProfileSource, avatar: bool) {
+    if shown_profile_source(ui).as_ref() == Some(source) {
+        ui.set_profile_has_avatar(avatar);
+    }
+}
+
 /// Shows the identity form of `network`: the draft of that network first,
 /// then the nick from the `network` row, and the profile editor. Grappa
 /// does not report ident and realname, so only the draft holds them. A
@@ -9069,9 +9143,15 @@ async fn load_identity_settings(
     let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
+    let source = ProfileSource {
+        session,
+        network: network.to_string(),
+    };
     let Ok(networks) = client.fetch_networks(token).await else {
+        let _ = ui.upgrade_in_event_loop(move |ui| apply_profile_load_failure(&ui, &source));
         return;
     };
+    let listed = network_row(&networks, network).is_some();
     let (nick, fields, avatar) = identity_view(&networks, network);
     let loaded_network = network.to_string();
     let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -9081,8 +9161,16 @@ async fn load_identity_settings(
             apply_loaded_nick(&ui, nick);
         }
     });
-    show_profile(ui, &fields, avatar);
-    state.prefs.profile_baseline = fields;
+    // A network that the list does not hold has no profile to save.
+    if !listed {
+        let _ = ui.upgrade_in_event_loop(move |ui| apply_profile_load_failure(&ui, &source));
+        return;
+    }
+    state
+        .prefs
+        .profile_baselines
+        .insert(source.clone(), fields.clone());
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_profile(&ui, &source, fields, avatar));
 }
 
 /// The nick, profile fields and avatar flag of `network` in the active
@@ -9099,20 +9187,6 @@ fn identity_view(networks: &[Value], network: &str) -> (String, ProfileFields, b
     }
 }
 
-/// Puts `fields` in the profile editor, and whether the network has an
-/// avatar next to the picker.
-fn show_profile(ui: &slint::Weak<AppWindow>, fields: &ProfileFields, avatar: bool) {
-    let fields = fields.clone();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        ui.set_profile_gender_index(i32::try_from(fields.gender_index()).unwrap_or(0));
-        ui.set_profile_age(fields.age.into());
-        ui.set_profile_location(fields.location.into());
-        ui.set_profile_languages(fields.languages.into());
-        ui.set_profile_custom(fields.custom.into());
-        ui.set_profile_has_avatar(avatar);
-    });
-}
-
 /// Status-bar key for a refused profile save: Grappa answers 422 for a
 /// value that breaks its limits.
 fn profile_error_status(status: Option<u16>) -> &'static str {
@@ -9122,41 +9196,54 @@ fn profile_error_status(status: Option<u16>) -> &'static str {
     }
 }
 
-/// Saves the edited profile fields of the Settings network, sending only
-/// the ones that differ from what Grappa last reported, then shows what it
+/// True when a request from `source` belongs to the current session and to
+/// the selected network.
+fn profile_request_applies(state: &WorkerState, source: &ProfileSource) -> bool {
+    identity_reply_applies(&source.session, &current_identity_session(state))
+        && state.prefs.settings_network.as_deref() == Some(source.network.as_str())
+}
+
+/// Saves the edited profile fields of the source network, sending only the
+/// ones that differ from what Grappa last reported, then shows what it
 /// returns.
 async fn handle_profile_save(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    source: ProfileSource,
     edited: ProfileFields,
 ) {
-    let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) else {
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
     let set_status = |kind: &'static str| {
         let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_kind(kind.into()));
     };
+    let baseline = state.prefs.profile_baselines.get(&source);
+    let (true, Some(baseline)) = (profile_request_applies(state, &source), baseline) else {
+        set_status("profile-failed");
+        return;
+    };
     if !edited.is_valid() {
         set_status("profile-invalid");
         return;
     }
-    let request = state.prefs.profile_baseline.changes_to(&edited);
+    let request = baseline.changes_to(&edited);
     if request.is_empty() {
         set_status("profile-saved");
         return;
     }
     match client
-        .update_network_profile(token, network, &request)
+        .update_network_profile(token, &source.network, &request)
         .await
     {
         Ok(credential) => {
             let saved = ProfileFields::from_credential(&credential);
-            show_profile(ui, &saved, has_avatar(&credential));
-            state.prefs.profile_baseline = saved;
+            let avatar = has_avatar(&credential);
+            state
+                .prefs
+                .profile_baselines
+                .insert(source.clone(), saved.clone());
+            let _ = ui.upgrade_in_event_loop(move |ui| apply_profile(&ui, &source, saved, avatar));
             set_status("profile-saved");
         }
         Err(err) => {
@@ -9168,12 +9255,13 @@ async fn handle_profile_save(
     }
 }
 
-/// Uploads a picked image as the Settings network's own avatar. The checks
-/// and their messages are the paperclip's: the avatar rides the same image
-/// allowlist and cap.
+/// Uploads a picked image as the own avatar of the source network. The
+/// checks and their messages are the paperclip's: the avatar rides the same
+/// image allowlist and cap.
 async fn handle_avatar_upload(
     state: &WorkerState,
     ui: &slint::Weak<AppWindow>,
+    source: ProfileSource,
     path: std::path::PathBuf,
 ) {
     let filename = path
@@ -9186,13 +9274,13 @@ async fn handle_avatar_upload(
             ui.set_status_kind(kind.into());
         });
     };
-    let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) else {
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
+    if !profile_request_applies(state, &source) {
+        set_status("profile-failed", filename);
+        return;
+    }
     let Some((mime, UploadCategory::Image)) = mime_for_filename(&filename) else {
         set_status("attach-unsupported-type", filename);
         return;
@@ -9216,12 +9304,12 @@ async fn handle_avatar_upload(
     }
     set_status("attach-uploading", filename.clone());
     match client
-        .upload_network_avatar(token, network, &filename, mime, bytes)
+        .upload_network_avatar(token, &source.network, &filename, mime, bytes)
         .await
     {
         Ok(credential) => {
             let avatar = has_avatar(&credential);
-            let _ = ui.upgrade_in_event_loop(move |ui| ui.set_profile_has_avatar(avatar));
+            let _ = ui.upgrade_in_event_loop(move |ui| apply_profile_avatar(&ui, &source, avatar));
             set_status("avatar-saved", filename);
         }
         Err(err) => {
@@ -9234,20 +9322,24 @@ async fn handle_avatar_upload(
     }
 }
 
-/// Removes the Settings network's own avatar.
-async fn handle_avatar_remove(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
-    let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) else {
+/// Removes the own avatar of the source network.
+async fn handle_avatar_remove(
+    state: &WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    source: ProfileSource,
+) {
+    let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) else {
         return;
     };
-    match client.delete_network_avatar(token, network).await {
+    if !profile_request_applies(state, &source) {
+        let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("avatar-remove-failed".into()));
+        return;
+    }
+    match client.delete_network_avatar(token, &source.network).await {
         Ok(credential) => {
             let avatar = has_avatar(&credential);
             let _ = ui.upgrade_in_event_loop(move |ui| {
-                ui.set_profile_has_avatar(avatar);
+                apply_profile_avatar(&ui, &source, avatar);
                 ui.set_status_kind("avatar-removed".into());
             });
         }
