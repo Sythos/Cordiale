@@ -6687,8 +6687,11 @@ fn move_query_window_cache(state: &mut WorkerState, old: &QueryWindow, new: &Que
     }
     if !state.transcript.drafts.contains_key(&to) {
         if let Some(draft) = state.transcript.drafts.remove(&from) {
-            state.transcript.drafts.insert(to, draft);
+            state.transcript.drafts.insert(to.clone(), draft);
         }
+    }
+    if let Some(held) = state.transcript.unsent.remove(&from) {
+        state.transcript.unsent.entry(to).or_default().extend(held);
     }
     // A rename changes the canonical Phoenix topic. Keep old join/readiness
     // tracking because Cicchetto keeps obsolete topics joined for the session;

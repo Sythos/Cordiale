@@ -321,6 +321,22 @@ msgid "Couldn't send that message."
 msgstr "No se pudo enviar el mensaje."
 
 msgctxt "AppWindow"
+msgid "The server did not confirm the message. Check the chat before you send it again."
+msgstr "El servidor no confirmó el mensaje. Revisa el chat antes de enviarlo de nuevo."
+
+msgctxt "AppWindow"
+msgid "A message that was not sent is saved."
+msgstr "Hay guardado un mensaje sin enviar."
+
+msgctxt "AppWindow"
+msgid "Restore"
+msgstr "Restaurar"
+
+msgctxt "AppWindow"
+msgid "Discard"
+msgstr "Descartar"
+
+msgctxt "AppWindow"
 msgid "This chat is not ready for encryption. Nothing was sent."
 msgstr "Este chat no está listo para el cifrado. No se envió nada."
 
@@ -1501,6 +1517,26 @@ msgid "Accept DCC files from open private conversations automatically"
 msgstr "Aceptar automáticamente archivos DCC de las conversaciones privadas abiertas"
 
 msgctxt "AppWindow"
+msgid "DCC auto-accept: waiting for the server…"
+msgstr "Aceptación automática DCC: esperando al servidor…"
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. Last confirmed value: on."
+msgstr "No se puede leer el ajuste de aceptación automática DCC. Último valor confirmado: activado."
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. Last confirmed value: off."
+msgstr "No se puede leer el ajuste de aceptación automática DCC. Último valor confirmado: desactivado."
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. The value is unknown."
+msgstr "No se puede leer el ajuste de aceptación automática DCC. El valor se desconoce."
+
+msgctxt "AppWindow"
+msgid "Cannot save the DCC auto-accept setting. The box shows the last confirmed value."
+msgstr "No se puede guardar el ajuste de aceptación automática DCC. La casilla muestra el último valor confirmado."
+
+msgctxt "AppWindow"
 msgid "You were kicked from this channel."
 msgstr "Te han expulsado de este canal."
 
@@ -2589,12 +2625,20 @@ msgid "Select a network before entering a command."
 msgstr "Selecciona una red antes de escribir un comando."
 
 msgctxt "AppWindow"
+msgid "The window changed, so the message was not sent. The text stays in the draft of its window."
+msgstr "La ventana cambió, así que el mensaje no se envió. El texto queda en el borrador de su ventana."
+
+msgctxt "AppWindow"
 msgid "The server window accepts only slash commands."
 msgstr "La ventana del servidor solo acepta comandos con barra."
 
 msgctxt "AppWindow"
 msgid "Could not load the server messages. Live messages may still arrive."
 msgstr "No se pudieron cargar los mensajes del servidor. Los mensajes en directo aún pueden llegar."
+
+msgctxt "AppWindow"
+msgid "Could not load the notification settings."
+msgstr "No se pudieron cargar los ajustes de notificaciones."
 
 msgctxt "AppWindow"
 msgid "Could not load the history."

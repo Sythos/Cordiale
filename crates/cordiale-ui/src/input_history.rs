@@ -6,13 +6,15 @@
 //! last submitted entries. The entries are saved on the device, separate for
 //! each account, network and channel. They are separate from the unsent
 //! drafts. A background writer saves them, so a send does not wait for the
-//! disk.
+//! disk. A raw command stays in memory only, until the session ends.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use cordiale_core::input_history_store::{contains_secret, InputHistoryStore, InputHistoryWriter};
+use cordiale_core::input_history_store::{
+    contains_secret, is_raw_command, InputHistoryStore, InputHistoryWriter,
+};
 use cordiale_core::persistence;
 
 // The most entries kept for one list.
@@ -26,8 +28,17 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) fn shared_writer() -> Option<InputHistoryWriter> {
     static WRITER: OnceLock<Option<InputHistoryWriter>> = OnceLock::new();
     WRITER
-        .get_or_init(|| InputHistoryStore::in_data_dir().map(InputHistoryWriter::new))
+        .get_or_init(|| InputHistoryStore::in_data_dir().map(open_writer))
         .clone()
+}
+
+/// Removes the entries that must not stay in the file of `store`, then starts
+/// its writer.
+pub(crate) fn open_writer(store: InputHistoryStore) -> InputHistoryWriter {
+    if let Err(error) = store.remove_dropped_entries() {
+        persistence::log_line(&format!("input history not cleaned: {error}"));
+    }
+    InputHistoryWriter::new(store)
 }
 
 #[derive(Default)]
@@ -113,16 +124,17 @@ impl InputHistory {
         }
     }
 
-    /// Ends the session of the account: drops every cursor and unsent draft.
-    /// A saved history keeps its lists, so the next account finds its own
-    /// entries without a disk read. It reads again only after a failed read.
-    /// A history in memory only drops them.
+    /// Ends the session of the account: drops every cursor, unsent draft and
+    /// raw command. A saved history keeps its lists, so the next account finds
+    /// its own entries without a disk read. It reads again only after a failed
+    /// read. A history in memory only drops them.
     pub(crate) fn clear(&mut self) {
         self.account.clear();
         if self.writer.is_none() {
             self.channels.clear();
         }
         for history in self.channels.values_mut() {
+            history.entries.retain(|entry| !is_raw_command(entry));
             history.cursor = None;
             history.saved.clear();
         }
@@ -153,9 +165,10 @@ impl InputHistory {
     }
 
     /// Adds a submitted entry. An empty entry is ignored, and so is a
-    /// command that can carry a password or another secret.
+    /// command that can carry a password or another secret. A raw command is
+    /// the exception: it stays in memory, and the writer does not save it.
     pub(crate) fn record(&mut self, key: &(String, String), text: &str) {
-        if text.trim().is_empty() || contains_secret(text) {
+        if text.trim().is_empty() || (contains_secret(text) && !is_raw_command(text)) {
             return;
         }
         if self.unread {

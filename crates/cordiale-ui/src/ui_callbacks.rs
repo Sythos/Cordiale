@@ -644,8 +644,11 @@ pub(crate) fn register_navigation_callbacks(
             // This also removes the share link.
             reset_security_page(&ui);
             reset_identity_view(&ui, "");
+            reset_dcc_auto_accept_view(&ui, "");
             // A reply of this account that is still queued is dropped.
             reset_admin_view(&ui);
+            // The notification lists can name private nicks and channels.
+            reset_notification_view(&ui);
             // A copy that is still running must not open the popup later.
             ui.set_upload_confirm_open(false);
             ui.set_upload_confirm_loading(false);
@@ -860,7 +863,11 @@ pub(crate) fn register_channel_callbacks(
     worker_tx: &mpsc::UnboundedSender<WorkerCommand>,
 ) {
     let tx_for_channel = worker_tx.clone();
+    let weak_for_channel = ui.as_weak();
     ui.on_channel_selected(move |network, channel| {
+        if let Some(ui) = weak_for_channel.upgrade() {
+            window_switch_requested(&ui);
+        }
         let _ = tx_for_channel.send(WorkerCommand::SelectChannel {
             network: network.to_string(),
             channel: channel.to_string(),
@@ -868,7 +875,11 @@ pub(crate) fn register_channel_callbacks(
     });
 
     let tx_for_network = worker_tx.clone();
+    let weak_for_network = ui.as_weak();
     ui.on_network_selected(move |network| {
+        if let Some(ui) = weak_for_network.upgrade() {
+            window_switch_requested(&ui);
+        }
         let _ = tx_for_network.send(WorkerCommand::SelectNetwork(network.to_string()));
     });
 
@@ -930,7 +941,11 @@ pub(crate) fn register_channel_callbacks(
     });
 
     let tx_for_query_window = worker_tx.clone();
+    let weak_for_query_window = ui.as_weak();
     ui.on_query_selected(move |network, nick| {
+        if let Some(ui) = weak_for_query_window.upgrade() {
+            window_switch_requested(&ui);
+        }
         let _ = tx_for_query_window.send(WorkerCommand::SelectQuery {
             network: network.to_string(),
             nick: nick.to_string(),
@@ -986,7 +1001,11 @@ pub(crate) fn register_channel_callbacks(
     // explicit Join action only opens the invited row; the server remains the
     // authority for the subsequent pending/joined transition.
     let tx_for_window_invite = worker_tx.clone();
+    let weak_for_window_invite = ui.as_weak();
     ui.on_window_invite_join_requested(move |network, channel| {
+        if let Some(ui) = weak_for_window_invite.upgrade() {
+            window_switch_requested(&ui);
+        }
         let _ = tx_for_window_invite.send(WorkerCommand::SelectChannel {
             network: network.to_string(),
             channel: channel.to_string(),
@@ -1258,9 +1277,15 @@ pub(crate) fn register_view_callbacks(
     // Actions menu entries that run a slash command on the open window,
     // leaving the composer's draft alone.
     let tx_for_menu_command = worker_tx.clone();
+    let weak_for_menu_command = ui.as_weak();
     ui.on_menu_command(move |body| {
+        let Some(ui) = weak_for_menu_command.upgrade() else {
+            return;
+        };
         let _ = tx_for_menu_command.send(WorkerCommand::SendMessage {
             body: body.to_string(),
+            context: SendContext::of_ui(&ui),
+            composer: false,
             aliases: None,
             changes_aliases: false,
         });
@@ -1421,43 +1446,61 @@ pub(crate) fn register_composer_callbacks(
         if body.trim().is_empty() {
             return;
         }
+        let Some(ui) = weak_for_send.upgrade() else {
+            return;
+        };
+        // The pane still shows the old window: keep the text there.
+        if ui.get_window_switches_pending() > 0 {
+            ui.set_status_kind("send-window-changed".into());
+            return;
+        }
         // Only the command name is counted, never what follows it.
         if let Some(name) = cordiale_core::slash::accepted_command_name(&body) {
             usage_for_send.borrow_mut().record(name);
         }
         // One snapshot decides the history entry and expands the command.
         let aliases = aliases_for_send.current();
-        if let Some(ui) = weak_for_send.upgrade() {
-            ui.set_command_picker_open(false);
-            if let Some(key) = input_history_key(&ui) {
-                // An alias expands later and can hide a secret: skip it.
-                let names: Option<Vec<&String>> =
-                    aliases.as_ref().map(|aliases| aliases.keys().collect());
-                if cordiale_core::input_history_store::aliases_allow_history(
-                    &body,
-                    names.as_deref(),
-                ) {
-                    let mut history = history_for_send.borrow_mut();
-                    history.bind_account(ui.get_admin_e2e_session().as_str());
-                    history.record(&key, &body);
-                }
+        ui.set_command_picker_open(false);
+        if let Some(key) = input_history_key(&ui) {
+            // An alias expands later and can hide a secret: skip it.
+            let names: Option<Vec<&String>> =
+                aliases.as_ref().map(|aliases| aliases.keys().collect());
+            if cordiale_core::input_history_store::aliases_allow_history(&body, names.as_deref()) {
+                let mut history = history_for_send.borrow_mut();
+                history.bind_account(ui.get_admin_e2e_session().as_str());
+                history.record(&key, &body);
             }
         }
         let changes_aliases = alias_book::changes_aliases(&body, aliases.as_ref());
         if changes_aliases {
             aliases_for_send.begin_change();
         }
-        let _ = tx_for_send.send(WorkerCommand::SendMessage {
-            body,
-            aliases,
-            changes_aliases,
-        });
-        if let Some(ui) = weak_for_send.upgrade() {
-            ui.set_compose_text("".into());
-            // The Send button takes the focus on a click: put it back in
-            // the field so the next message can be typed at once.
-            ui.set_compose_focus_request(ui.get_compose_focus_request() + 1);
+        // A line that cannot be queued stays in the field.
+        if tx_for_send
+            .send(WorkerCommand::SendMessage {
+                body,
+                context: SendContext::of_ui(&ui),
+                composer: true,
+                aliases,
+                changes_aliases,
+            })
+            .is_err()
+        {
+            return;
         }
+        ui.set_compose_text("".into());
+        // The Send button takes the focus on a click: put it back in
+        // the field so the next message can be typed at once.
+        ui.set_compose_focus_request(ui.get_compose_focus_request() + 1);
+    });
+
+    let tx_for_unsent_restore = worker_tx.clone();
+    ui.on_unsent_restore_requested(move || {
+        let _ = tx_for_unsent_restore.send(WorkerCommand::RestoreUnsent(None));
+    });
+    let tx_for_unsent_discard = worker_tx.clone();
+    ui.on_unsent_discard_requested(move || {
+        let _ = tx_for_unsent_discard.send(WorkerCommand::DiscardUnsent);
     });
 
     let tx_for_history = worker_tx.clone();
@@ -1522,10 +1565,13 @@ pub(crate) fn register_composer_callbacks(
     });
 
     let tx_for_draft = worker_tx.clone();
+    let weak_for_draft = ui.as_weak();
     let weak_for_picker = ui.as_weak();
     let usage_for_picker = command_usage.clone();
     ui.on_compose_text_changed(move |text| {
-        let _ = tx_for_draft.send(WorkerCommand::ComposeTextChanged(text.to_string()));
+        if let Some(ui) = weak_for_draft.upgrade() {
+            send_draft(&ui, &tx_for_draft, text.to_string());
+        }
         if let Some(ui) = weak_for_picker.upgrade() {
             update_command_picker(&ui, &usage_for_picker.borrow(), text.as_str());
             update_emoji_suggestions(&ui, text.as_str());
@@ -1597,8 +1643,7 @@ pub(crate) fn register_composer_callbacks(
                 // user input), so the draft has to be saved explicitly here
                 // — same command `compose-text-changed` sends for a typed
                 // edit.
-                let _ =
-                    tx_for_nick_complete.send(WorkerCommand::ComposeTextChanged(new_text.clone()));
+                send_draft(&ui, &tx_for_nick_complete, new_text.clone());
                 new_text.into()
             }
             None => {
@@ -1607,6 +1652,18 @@ pub(crate) fn register_composer_callbacks(
             }
         }
     });
+}
+
+/// Saves `text` as the draft of the window that shows, not of the window
+/// that is open when the worker reads it.
+fn send_draft(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerCommand>, text: String) {
+    let context = SendContext::of_ui(ui);
+    if !context.window.is_empty() {
+        let _ = tx.send(WorkerCommand::DraftSynced {
+            key: context.key(),
+            text,
+        });
+    }
 }
 
 /// Opens, filters or closes the slash-command picker for the text the user
@@ -2343,6 +2400,8 @@ pub(crate) fn register_settings_callbacks(
         let leaving = weak_for_network_selected.upgrade().and_then(|ui| {
             if ui.get_settings_network() != network {
                 ui.set_settings_network(network.clone());
+                // The value of the earlier network must not stay on screen.
+                apply_dcc_view(&ui, DccView::LOADING);
                 // No row of the earlier network stays clickable.
                 reset_notify_view(&ui);
             }
@@ -2466,8 +2525,25 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_dcc_auto = worker_tx.clone();
+    let weak_for_dcc_auto = ui.as_weak();
     ui.on_dcc_auto_accept_toggled(move |enabled| {
-        let _ = tx_for_dcc_auto.send(WorkerCommand::DccAutoAcceptToggle(enabled));
+        let Some(ui) = weak_for_dcc_auto.upgrade() else {
+            return;
+        };
+        let session = ui.get_dcc_auto_accept_session().to_string();
+        let network = ui.get_settings_network().to_string();
+        // Hide the checkbox until the server confirms a value.
+        apply_dcc_view(&ui, DccView::LOADING);
+        let _ = tx_for_dcc_auto.send(WorkerCommand::DccAutoAcceptToggle {
+            session,
+            network,
+            enabled,
+        });
+    });
+
+    let tx_for_dcc_reload = worker_tx.clone();
+    ui.on_dcc_auto_accept_reload(move || {
+        let _ = tx_for_dcc_reload.send(WorkerCommand::DccAutoAcceptReload);
     });
 
     let tx_for_ignore_add = worker_tx.clone();
