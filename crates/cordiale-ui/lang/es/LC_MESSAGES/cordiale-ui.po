@@ -2625,6 +2625,10 @@ msgid "Select a network before entering a command."
 msgstr "Selecciona una red antes de escribir un comando."
 
 msgctxt "AppWindow"
+msgid "The window changed, so the message was not sent. The text stays in the draft of its window."
+msgstr "La ventana cambió, así que el mensaje no se envió. El texto queda en el borrador de su ventana."
+
+msgctxt "AppWindow"
 msgid "The server window accepts only slash commands."
 msgstr "La ventana del servidor solo acepta comandos con barra."
 
