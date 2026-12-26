@@ -2399,19 +2399,23 @@ pub(crate) fn register_settings_callbacks(
         // this pair always belongs to one network. The edited flags stay
         // with the draft: an edit never moves to another network, and a
         // click on the selected network keeps the unsaved edits.
-        let leaving = weak_for_network_selected.upgrade().and_then(|ui| {
-            if ui.get_settings_network() != network {
-                ui.set_settings_network(network.clone());
-                // The value of the earlier network must not stay on screen.
-                apply_dcc_view(&ui, DccView::LOADING);
-                // No row of the earlier network stays clickable.
-                reset_notify_view(&ui);
-            }
-            // The profile of another network goes away before its own
-            // loads. A click on a failed load starts a new attempt.
-            if ui.get_profile_network() != network {
-                clear_profile_form(&ui);
-            }
+        let Some(ui) = weak_for_network_selected.upgrade() else {
+            return;
+        };
+        if ui.get_settings_network() != network {
+            ui.set_settings_network(network.clone());
+            // The value of the earlier network must not stay on screen.
+            apply_dcc_view(&ui, DccView::LOADING);
+            // No row of the earlier network stays clickable.
+            reset_notify_view(&ui);
+        }
+        // The profile of another network goes away before its own
+        // loads. A click on a failed load starts a new attempt.
+        if ui.get_profile_network() != network {
+            clear_profile_form(&ui);
+        }
+        let perform = begin_perform_load(&ui, &network);
+        let leaving = {
             let shown = ui.get_identity_network().to_string();
             (!shown.is_empty()).then(|| {
                 (
@@ -2426,10 +2430,11 @@ pub(crate) fn register_settings_callbacks(
                     },
                 )
             })
-        });
+        };
         let _ = tx_for_network_selected.send(WorkerCommand::SettingsNetworkSelected {
             network: network.to_string(),
             leaving,
+            perform,
         });
     });
 
@@ -2565,8 +2570,14 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_perform_save = worker_tx.clone();
+    let weak_for_perform_save = ui.as_weak();
     ui.on_perform_save_requested(move |text| {
-        let _ = tx_for_perform_save.send(WorkerCommand::PerformSave(text.to_string()));
+        let request = weak_for_perform_save
+            .upgrade()
+            .and_then(|ui| begin_perform_save(&ui, text.to_string()));
+        if let Some(request) = request {
+            let _ = tx_for_perform_save.send(WorkerCommand::PerformSave(request));
+        }
     });
 
     let tx_for_alias_add = worker_tx.clone();

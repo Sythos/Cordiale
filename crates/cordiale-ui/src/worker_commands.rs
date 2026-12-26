@@ -662,18 +662,17 @@ pub(crate) fn member_ignore_status(
 }
 
 /// Body of the `WorkerCommand::PerformSave` arm of `run_worker`.
-pub(crate) async fn run_perform_save(state: &mut WorkerState, text: String) {
-    if let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) {
-        let request = cordiale_core::profile::PerformUpdateRequest {
-            perform_list: Some(text),
-            oper_pass: None,
-        };
-        let _ = client.update_perform(token, network, &request).await;
+pub(crate) async fn run_perform_save(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    request: PerformSaveRequest,
+) {
+    let reply = save_perform(state, request).await;
+    // The status bar shows the failure also when the form is gone.
+    if !reply.saved {
+        set_command_status(ui, "perform-save-failed", reply.network.clone());
     }
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_perform_save(&ui, &reply));
 }
 
 /// Body of the `WorkerCommand::NotifyAdd` arm of `run_worker`. Returns

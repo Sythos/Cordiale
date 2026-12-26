@@ -5048,6 +5048,30 @@ msgid "The connection was closed"
 msgstr "La connessione è stata chiusa"
 
 msgctxt "AppWindow"
+msgid "Reading the on-connect commands..."
+msgstr "Lettura dei comandi alla connessione..."
+
+msgctxt "AppWindow"
+msgid "Cannot read the on-connect commands. Select the network again."
+msgstr "Impossibile leggere i comandi alla connessione. Seleziona di nuovo la rete."
+
+msgctxt "AppWindow"
+msgid "Saving the on-connect commands..."
+msgstr "Salvataggio dei comandi alla connessione..."
+
+msgctxt "AppWindow"
+msgid "The server saved the on-connect commands."
+msgstr "Il server ha salvato i comandi alla connessione."
+
+msgctxt "AppWindow"
+msgid "Cannot save the on-connect commands. Your text stays here. Try again."
+msgstr "Impossibile salvare i comandi alla connessione. Il tuo testo resta qui. Riprova."
+
+msgctxt "AppWindow"
+msgid "Cannot save the on-connect commands of {}."
+msgstr "Impossibile salvare i comandi alla connessione di {}."
+
+msgctxt "AppWindow"
 msgid "The file is encrypted end to end."
 msgstr "Il file è cifrato end-to-end."
 

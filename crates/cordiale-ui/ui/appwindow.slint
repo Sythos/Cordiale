@@ -2716,6 +2716,19 @@ export component AppWindow inherits Window {
     // or `failed` ("" when none).
     in property <string> settings-ignore-error: "";
     in-out property <string> perform-text: "";
+    // The session and network that `perform-text` belongs to.
+    in-out property <string> perform-session: "";
+    in-out property <string> perform-network: "";
+    // Counts the selections; a reply of an older one is dropped.
+    in-out property <int> perform-generation: 0;
+    // 0 loading, 1 ready, 2 read failed (see `perform.rs`).
+    in-out property <int> perform-state: 0;
+    // 0 none, 1 saving, 2 saved, 3 save failed.
+    in-out property <int> perform-save-state: 0;
+    // Set when the server did not confirm the text.
+    in-out property <bool> perform-edited: false;
+    out property <bool> perform-ready: settings-network != "" && perform-network == settings-network && perform-state == 1;
+    out property <bool> perform-can-save: perform-ready && perform-save-state != 1;
     in property <[AliasRow]> settings-aliases: [];
     in-out property <string> new-alias-command: "";
     in-out property <string> new-alias-expansion: "";
@@ -4075,6 +4088,8 @@ export component AppWindow inherits Window {
             return @tr("Couldn't read your aliases, so nothing was changed. Try again.");
         } else if status-kind == "alias-save-failed" {
             return @tr("Couldn't save your aliases. Try again.");
+        } else if status-kind == "perform-save-failed" {
+            return @tr("Cannot save the on-connect commands of {}.", status-command-hint);
         } else if status-kind == "alias-no-target" {
             return @tr("The alias {} needs a channel or a private conversation. Open one and try again.", status-command-hint);
         } else if status-kind == "kickban-mask-failed" {
@@ -9418,17 +9433,44 @@ export component AppWindow inherits Window {
                     text: @tr("On-connect commands, one IRC command per line");
                     wrap: word-wrap;
                 }
+                if settings-network != "" && perform-state == 0 : Text {
+                    text: @tr("Reading the on-connect commands...");
+                    wrap: word-wrap;
+                }
+                if settings-network != "" && perform-state == 2 : Text {
+                    text: @tr("Cannot read the on-connect commands. Select the network again.");
+                    wrap: word-wrap;
+                }
                 TextEdit {
                     text <=> perform-text;
+                    read-only: !perform-ready;
                     min-height: 120px;
                     wrap: no-wrap;
                     accessible-label: @tr("On-connect commands");
+                    edited => {
+                        perform-edited = true;
+                        if perform-save-state != 1 {
+                            perform-save-state = 0;
+                        }
+                    }
                 }
                 CompactButton {
                     text: "💾  " + @tr("Save");
                     a11y-label: @tr("Save");
-                    enabled: settings-network != "";
+                    enabled: perform-can-save;
                     clicked => { perform-save-requested(perform-text); }
+                }
+                if perform-save-state == 1 : Text {
+                    text: @tr("Saving the on-connect commands...");
+                    wrap: word-wrap;
+                }
+                if perform-save-state == 2 : Text {
+                    text: @tr("The server saved the on-connect commands.");
+                    wrap: word-wrap;
+                }
+                if perform-save-state == 3 : Text {
+                    text: @tr("Cannot save the on-connect commands. Your text stays here. Try again.");
+                    wrap: word-wrap;
                 }
             }
 

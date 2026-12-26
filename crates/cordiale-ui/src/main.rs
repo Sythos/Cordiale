@@ -69,6 +69,7 @@ mod media_save;
 mod mentions;
 mod notification_sound;
 mod passkeys;
+mod perform;
 mod player;
 mod queries;
 mod raster_image;
@@ -161,6 +162,7 @@ use history::*;
 use history_requests::*;
 use image_uploads::*;
 use mentions::*;
+use perform::*;
 use queries::*;
 use reconnect_join::{JoinOrigin, PendingReconnectJoin, ReconnectJoinOutcome};
 use send_context::*;
@@ -590,6 +592,8 @@ enum WorkerCommand {
         network: String,
         /// The form that the user leaves: its network and its values.
         leaving: Option<(String, IdentityDraft)>,
+        /// The same selection, for the On-Connect Commands form.
+        perform: PerformSelection,
     },
     /// The edits of the form, with the network that the form shows.
     IdentitySave(IdentityEdits),
@@ -608,7 +612,7 @@ enum WorkerCommand {
         mask: String,
         text_pattern: Option<String>,
     },
-    PerformSave(String),
+    PerformSave(PerformSaveRequest),
     /// A new account default ban form picked in Settings.
     BanTypeSave(cordiale_core::ban::BanType),
     PersonalPrefsSave {
@@ -1633,6 +1637,11 @@ struct SettingsState {
     /// The network the self-service Identity/Ignores/Perform/Notify
     /// sections currently act on.
     settings_network: Option<String>,
+    /// The load generation of the last network selection, for the
+    /// On-Connect Commands form.
+    perform_generation: i32,
+    /// The On-Connect Commands text that the server did not confirm.
+    perform_drafts: PerformDrafts,
     /// The ignore rules of each network the user opened a window on, as
     /// Grappa last reported them; the nick context menu reads it.
     window_ignores: HashMap<String, Vec<IgnoreEntry>>,
@@ -2219,6 +2228,8 @@ impl WorkerState {
                 auto_away_reason: None,
                 away_nick_suffix: None,
                 settings_network: None,
+                perform_generation: 0,
+                perform_drafts: PerformDrafts::default(),
                 window_ignores: HashMap::new(),
                 profile_baselines: HashMap::new(),
                 upload_limits: None,
@@ -3233,7 +3244,12 @@ async fn run_worker(
                     Some(WorkerCommand::AdminReaperRun) => {
                         handle_admin_write(&mut state, &ui, AdminWrite::RunReaper).await;
                     }
-                    Some(WorkerCommand::SettingsNetworkSelected { network, leaving }) => {
+                    Some(WorkerCommand::SettingsNetworkSelected {
+                        network,
+                        leaving,
+                        perform,
+                    }) => {
+                        note_perform_selection(&mut state, perform);
                         if let Some((from, draft)) = leaving {
                             let session = current_identity_session(&state);
                             let current_nick = state.networks.own_nicks.get(&from).cloned();
@@ -3307,8 +3323,8 @@ async fn run_worker(
                     Some(WorkerCommand::IgnoreRemove { mask, text_pattern }) => {
                         run_ignore_remove(&mut state, &ui, mask, text_pattern).await;
                     }
-                    Some(WorkerCommand::PerformSave(text)) => {
-                        run_perform_save(&mut state, text).await;
+                    Some(WorkerCommand::PerformSave(request)) => {
+                        run_perform_save(&mut state, &ui, request).await;
                     }
                     Some(WorkerCommand::AliasAdd { command, expansion }) => {
                         handle_alias_upsert(&mut state, &ui, Some((command, expansion))).await;
@@ -4111,6 +4127,7 @@ async fn finish_connect(
                 reset_dcc_auto_accept_view(&ui, &identity_session);
                 reset_notify_session(&ui);
                 reset_security_page(&ui);
+                clear_perform_form(&ui);
                 ui.set_security_session(security_session);
                 // No Admin data of an earlier account stays.
                 reset_admin_view(&ui);
@@ -8479,15 +8496,7 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
         },
         None => Vec::new(),
     };
-    let perform_text = match &settings_network {
-        Some(network) => client
-            .fetch_perform(token, network)
-            .await
-            .ok()
-            .and_then(|view| view.perform_list)
-            .unwrap_or_default(),
-        None => String::new(),
-    };
+    let perform_load = load_perform(state).await;
     // A failed read leaves the visible alias list untouched.
     let alias_load = state.prefs.aliases.begin_load();
     let aliases = client.fetch_aliases(token).await.ok();
@@ -8507,7 +8516,9 @@ async fn handle_settings_network_refresh(state: &mut WorkerState, ui: &slint::We
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_settings_ignores(ignore_rows_model(ignores));
         ui.set_settings_ignore_error("".into());
-        ui.set_perform_text(perform_text.into());
+        if let Some(load) = perform_load {
+            apply_perform_load(&ui, load);
+        }
         if let Some(alias_rows) = alias_rows {
             ui.set_settings_aliases(Rc::new(slint::VecModel::from(alias_rows)).into());
         }
