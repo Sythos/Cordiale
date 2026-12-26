@@ -5999,6 +5999,7 @@ fn load_whois_avatar(state: &WorkerState, ui: &slint::Weak<AppWindow>, avatar_ur
         return;
     };
     let epoch = WHOIS_AVATAR_EPOCH.current();
+    let session = state.conn.security_session;
     let ui = ui.clone();
     tokio::spawn(async move {
         let fetched = client
@@ -6028,21 +6029,29 @@ fn load_whois_avatar(state: &WorkerState, ui: &slint::Weak<AppWindow>, avatar_ur
                 }
             };
         let _ = ui.upgrade_in_event_loop(move |ui| {
-            let card_open = ui.get_whois_popup_open() || ui.get_screen() == "reply";
-            if whois_avatar_applies(
-                &WHOIS_AVATAR_EPOCH,
-                epoch,
-                card_open,
-                ui.get_reply_kind().as_str(),
-            ) {
-                if let Ok(image) = slint::Image::load_from_path(&path) {
-                    ui.set_reply_avatar(image);
-                    ui.set_reply_avatar_visible(true);
-                }
+            if let Ok(image) = slint::Image::load_from_path(&path) {
+                apply_whois_avatar(&ui, session, &WHOIS_AVATAR_EPOCH, epoch, image);
             }
             crate::temp_files::discard(&path);
         });
     });
+}
+
+/// Shows a downloaded avatar only while its sign-in and its view are current.
+pub(crate) fn apply_whois_avatar(
+    ui: &AppWindow,
+    session: i32,
+    current: &WhoisAvatarEpoch,
+    epoch: u64,
+    image: slint::Image,
+) {
+    let card_open = ui.get_whois_popup_open() || ui.get_screen() == "reply";
+    if ui.get_security_session() == session
+        && whois_avatar_applies(current, epoch, card_open, ui.get_reply_kind().as_str())
+    {
+        ui.set_reply_avatar(image);
+        ui.set_reply_avatar_visible(true);
+    }
 }
 
 /// Validates `whowas_bundle`: every key is required, the history fields are
@@ -6383,7 +6392,7 @@ fn handle_whois_avatar_ready(
     if shown {
         let view = whois_bundle_view(card);
         let avatar_url = card.avatar_url.clone();
-        push_reply_view(ui, &view, false);
+        push_reply_view(ui, &view, state.conn.security_session, false);
         state.panels.reply_view = Some(view);
         if let Some(avatar_url) = avatar_url {
             load_whois_avatar(state, ui, avatar_url);

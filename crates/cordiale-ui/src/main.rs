@@ -15317,13 +15317,26 @@ fn push_recover_panel(state: &WorkerState, ui: &slint::Weak<AppWindow>) {
 /// earlier reply (last-write-wins, like Cicchetto's per-network modals) and
 /// never touches chat history or the selected window.
 fn show_reply_view(state: &mut WorkerState, ui: &slint::Weak<AppWindow>, view: ReplyView) {
-    push_reply_view(ui, &view, true);
+    push_reply_view(ui, &view, state.conn.security_session, true);
     state.panels.reply_view = Some(view);
 }
 
 /// Mirrors a reply view into the UI; `open` also switches to the reply
 /// screen. An in-place refresh passes `false` so it never steals the screen.
-fn push_reply_view(ui: &slint::Weak<AppWindow>, view: &ReplyView, open: bool) {
+/// `session` is the sign-in that received the reply.
+fn push_reply_view(ui: &slint::Weak<AppWindow>, view: &ReplyView, session: i32, open: bool) {
+    // Any avatar download that started for an earlier view is now stale.
+    WHOIS_AVATAR_EPOCH.begin_view();
+    let view = view.clone();
+    let _ = ui.upgrade_in_event_loop(move |ui| apply_reply_view(&ui, session, &view, open));
+}
+
+/// The window side of `push_reply_view`. A reply that is still queued when
+/// its sign-in ends is dropped.
+fn apply_reply_view(ui: &AppWindow, session: i32, view: &ReplyView, open: bool) {
+    if ui.get_security_session() != session {
+        return;
+    }
     let kind = view.kind;
     let subject = view.subject.clone();
     let network = view.network.clone();
@@ -15333,38 +15346,46 @@ fn push_reply_view(ui: &slint::Weak<AppWindow>, view: &ReplyView, open: bool) {
     // A WHOIS card opens as a popup over the current view, so the chat and
     // its scroll position stay where they are.
     let popup = kind == "whois_bundle";
-    // Any avatar download that started for an earlier view is now stale.
-    WHOIS_AVATAR_EPOCH.begin_view();
-    let ui = ui.clone();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
-        let rows: Vec<ReplyRow> = rows
-            .into_iter()
-            .map(|(label, value)| ReplyRow {
-                jump: mentions && label.is_empty(),
-                label: label.into(),
-                value: value.into(),
-            })
-            .collect();
-        ui.set_reply_rows(Rc::new(slint::VecModel::from(rows)).into());
-        // A WHOIS avatar arrives after the card; any new view starts
-        // without the previous one's picture.
-        ui.set_reply_avatar_visible(false);
-        ui.set_reply_kind(kind.into());
-        ui.set_reply_subject(subject.into());
-        ui.set_reply_network(network.into());
-        if open && popup {
-            // The popup and the reply screen share the reply properties:
-            // leave a reply screen so it never shows the WHOIS card.
-            if ui.get_screen() == "reply" {
-                ui.set_screen("connected".into());
-            }
-            ui.set_whois_popup_open(true);
-        } else if open {
-            // A stale WHOIS popup must not draw over another reply.
-            ui.set_whois_popup_open(false);
-            ui.set_screen("reply".into());
+    let rows: Vec<ReplyRow> = rows
+        .into_iter()
+        .map(|(label, value)| ReplyRow {
+            jump: mentions && label.is_empty(),
+            label: label.into(),
+            value: value.into(),
+        })
+        .collect();
+    ui.set_reply_rows(Rc::new(slint::VecModel::from(rows)).into());
+    // A WHOIS avatar arrives after the card; any new view starts
+    // without the previous one's picture.
+    ui.set_reply_avatar_visible(false);
+    ui.set_reply_kind(kind.into());
+    ui.set_reply_subject(subject.into());
+    ui.set_reply_network(network.into());
+    if open && popup {
+        // The popup and the reply screen share the reply properties:
+        // leave a reply screen so it never shows the WHOIS card.
+        if ui.get_screen() == "reply" {
+            ui.set_screen("connected".into());
         }
-    });
+        ui.set_whois_popup_open(true);
+    } else if open {
+        // A stale WHOIS popup must not draw over another reply.
+        ui.set_whois_popup_open(false);
+        ui.set_screen("reply".into());
+    }
+}
+
+/// Closes the WHOIS popup and empties the reply properties that it shares
+/// with the reply screen, when the sign-in ends.
+pub(crate) fn reset_reply_view(ui: &AppWindow) {
+    WHOIS_AVATAR_EPOCH.begin_view();
+    ui.set_whois_popup_open(false);
+    ui.set_reply_rows(slint::ModelRc::default());
+    ui.set_reply_kind("".into());
+    ui.set_reply_subject("".into());
+    ui.set_reply_network("".into());
+    ui.set_reply_avatar_visible(false);
+    ui.set_reply_avatar(slint::Image::default());
 }
 
 /// How a held DCC offer left the server's held set (closed on the wire).

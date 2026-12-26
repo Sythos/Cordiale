@@ -649,6 +649,8 @@ pub(crate) fn register_navigation_callbacks(
             release_media_viewer(&ui);
             // This also removes the share link.
             reset_security_page(&ui);
+            // The WHOIS popup lies over every screen.
+            reset_reply_view(&ui);
             reset_identity_view(&ui, "");
             reset_dcc_auto_accept_view(&ui, "");
             // A reply of this account that is still queued is dropped.
