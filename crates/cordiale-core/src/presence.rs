@@ -36,6 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::rest::display_prefs_map;
+
 /// A channel with this many members or more hides presence by default,
 /// until the user pins a choice. Must match Grappa's
 /// `@large_channel_threshold` and Cicchetto's `LARGE_CHANNEL_THRESHOLD`:
@@ -112,12 +114,12 @@ pub struct PresencePins {
 }
 
 impl PresencePins {
-    /// Reads a `{"display_prefs": {...}, "persisted": bool}` body. Entries
-    /// that are not `"show"` or `"hide"` are dropped one by one, so a value
-    /// from a newer server never costs the other pins.
+    /// Reads a reply that [`display_prefs_map`] accepts. Entries that are
+    /// not `"show"` or `"hide"` are dropped one by one, so a value from a
+    /// newer server never costs the other pins. A reply without a wrapper
+    /// has no `persisted` flag: its pins count as saved ones.
     pub fn from_response(body: &Value) -> Self {
-        let pins = body
-            .get("display_prefs")
+        let pins: BTreeMap<String, PresencePref> = display_prefs_map(body)
             .and_then(|prefs| prefs.get("presence_filter"))
             .and_then(Value::as_object)
             .map(|map| {
@@ -129,10 +131,13 @@ impl PresencePins {
                     .collect()
             })
             .unwrap_or_default();
-        let persisted = body
-            .get("persisted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let persisted = if body.get("display_prefs").is_some() {
+            body.get("persisted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        } else {
+            !pins.is_empty()
+        };
         PresencePins { pins, persisted }
     }
 }
@@ -274,6 +279,14 @@ mod tests {
         ] {
             assert_eq!(PresencePins::from_response(&body), PresencePins::default());
         }
+    }
+
+    #[test]
+    fn pins_of_a_reply_without_a_wrapper_count_as_saved() {
+        let body = serde_json::json!({"presence_filter": {"libera #rust": "hide"}});
+        let server = PresencePins::from_response(&body);
+        assert!(server.persisted);
+        assert_eq!(server.pins, map(&[("libera #rust", PresencePref::Hide)]));
     }
 
     #[test]
