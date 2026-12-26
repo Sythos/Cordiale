@@ -1218,7 +1218,9 @@ Gli upload usano solo l'ultimo valore confermato dal server. Mentre un
 salvataggio è in corso Cordiale chiede sempre conferma e il TTL resta quello
 confermato. Se il server rifiuta, o il salvataggio non parte, valgono i valori
 confermati. Senza una risposta chiara (timeout, errore di rete o 5xx) Cordiale
-rilegge il valore; se anche la lettura fallisce, chiede conferma.
+rilegge il valore; se anche la lettura fallisce, chiede conferma. In questo caso
+continua a chiederla, anche dopo un nuovo tentativo rifiutato, finché un
+salvataggio o una lettura non danno il valore del server.
 
 Settings mostra «Retry» per le letture e i salvataggi falliti.
 
