@@ -2763,6 +2763,9 @@ export component AppWindow inherits Window {
     in property <string> settings-notify-error-network: "";
     in-out property <string> new-notify-nick: "";
     in property <[string]> settings-watch-patterns: [];
+    // Set once the server confirmed the list of this account: only then the
+    // patterns can change.
+    in property <bool> settings-watch-loaded: false;
     // "" or why the server did not confirm the last watchlist request.
     in property <string> settings-watch-error: "";
     in-out property <string> new-watch-pattern: "";
@@ -3332,6 +3335,7 @@ export component AppWindow inherits Window {
     callback notify-remove-requested(string);
     callback watch-pattern-add-requested(string);
     callback watch-pattern-remove-requested(string);
+    callback watch-patterns-requested();
 
     // Maps a machine-readable `status-kind` (set from Rust, never
     // English text directly) to a translated template — the only way to
@@ -7635,7 +7639,12 @@ export component AppWindow inherits Window {
                 icon: "👁";
                 label: @tr("Watch Lists");
                 selected: settings-section == "watchlists";
-                clicked => { settings-section = "watchlists"; }
+                clicked => {
+                    settings-section = "watchlists";
+                    if !settings-watch-loaded {
+                        watch-patterns-requested();
+                    }
+                }
             }
             NavButton {
                 icon: "🚫";
@@ -9302,6 +9311,10 @@ export component AppWindow inherits Window {
                     icon: "✨";
                     title: @tr("Keyword highlights");
 
+                    if !settings-watch-loaded && settings-watch-error == "" : Text {
+                        text: @tr("Waiting for the keyword highlights from the server.");
+                        wrap: word-wrap;
+                    }
                     for pattern in settings-watch-patterns : HorizontalLayout {
                         spacing: 8px;
 
@@ -9314,6 +9327,7 @@ export component AppWindow inherits Window {
                         CompactButton {
                             text: "🗑  " + @tr("Delete");
                             a11y-label: @tr("Delete");
+                            enabled: settings-watch-loaded;
                             clicked => { watch-pattern-remove-requested(pattern); }
                         }
                     }
@@ -9329,6 +9343,7 @@ export component AppWindow inherits Window {
                         CompactButton {
                             text: "➕  " + @tr("Add");
                             a11y-label: @tr("Add");
+                            enabled: settings-watch-loaded;
                             clicked => {
                                 watch-pattern-add-requested(new-watch-pattern);
                                 new-watch-pattern = "";

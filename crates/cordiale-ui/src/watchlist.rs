@@ -139,6 +139,22 @@ pub(crate) fn show_watchlist_error(ui: &slint::Weak<AppWindow>, failure: Option<
     let _ = ui.upgrade_in_event_loop(move |ui| ui.set_settings_watch_error(key.into()));
 }
 
+/// Shows the confirmed list of the signed-in account and unlocks its actions.
+pub(crate) fn show_watch_patterns(ui: &AppWindow, patterns: Vec<String>) {
+    let patterns: Vec<slint::SharedString> = patterns.into_iter().map(Into::into).collect();
+    ui.set_settings_watch_patterns(Rc::new(slint::VecModel::from(patterns)).into());
+    ui.set_settings_watch_loaded(true);
+}
+
+/// Drops the patterns, draft and error of the account, and locks the actions
+/// until a list arrives.
+pub(crate) fn reset_watch_view(ui: &AppWindow) {
+    ui.set_settings_watch_loaded(false);
+    ui.set_settings_watch_patterns(slint::ModelRc::default());
+    ui.set_new_watch_pattern("".into());
+    ui.set_settings_watch_error("".into());
+}
+
 /// Pushes a `watchlist` request on the user topic and tracks its reply.
 pub(crate) fn send_watchlist_request(
     state: &mut WorkerState,
@@ -339,6 +355,44 @@ mod tests {
         assert!(!state.prefs.watchlist.take_unreported_loss());
         reply(&runtime, &mut state, "t1", ok(&["rust", "old"]));
         assert_eq!(state.prefs.watch_patterns, ["old"]);
+    }
+
+    /// The state of account B right after the sign-in that follows account A.
+    fn second_account_state() -> (tokio::runtime::Runtime, WorkerState) {
+        let (runtime, mut state) = watch_state();
+        state.prefs.watch_patterns.clear();
+        state.prefs.watchlist = WatchlistRequests::default();
+        (runtime, state)
+    }
+
+    #[test]
+    fn a_failed_list_of_the_next_account_brings_no_pattern_back() {
+        let ui = slint::Weak::<AppWindow>::default();
+
+        // A late reply of account A, for a request that B did not send.
+        let (runtime, mut state) = second_account_state();
+        reply(&runtime, &mut state, "t1", ok(&["alpha"]));
+        assert!(state.prefs.watch_patterns.is_empty());
+
+        // Refused.
+        let (runtime, mut state) = second_account_state();
+        request_watch_patterns(&mut state, &ui);
+        reply(&runtime, &mut state, "t1", refused());
+        assert!(state.prefs.watch_patterns.is_empty());
+
+        // Timed out, then answered late.
+        let (runtime, mut state) = second_account_state();
+        request_watch_patterns(&mut state, &ui);
+        let deadline = state.prefs.watchlist.next_deadline().expect("pending");
+        expire_watchlist_requests(&mut state, &ui, deadline);
+        reply(&runtime, &mut state, "t1", ok(&["late"]));
+        assert!(state.prefs.watch_patterns.is_empty());
+
+        // Lost with the connection.
+        let (_runtime, mut state) = second_account_state();
+        request_watch_patterns(&mut state, &ui);
+        lose_watchlist_requests(&mut state, &ui);
+        assert!(state.prefs.watch_patterns.is_empty());
     }
 
     #[test]
