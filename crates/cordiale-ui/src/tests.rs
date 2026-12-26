@@ -25687,3 +25687,222 @@ fn a_whois_reply_of_the_earlier_account_never_shows_after_a_switch() {
     assert!(ui.get_whois_popup_open());
     assert_eq!(ui.get_reply_subject(), "bob");
 }
+
+/// A signed-in window and worker state for the Ignore List.
+struct IgnoreHarness {
+    ui: AppWindow,
+    commands: tokio::sync::mpsc::UnboundedReceiver<WorkerCommand>,
+    state: WorkerState,
+    server: wiremock::MockServer,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl IgnoreHarness {
+    fn new() -> Self {
+        set_headless_software_platform();
+        let ui = AppWindow::new().unwrap();
+        let (worker_tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        ui_callbacks::register_settings_callbacks(&ui, &worker_tx, &AliasBook::default());
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let server = runtime.block_on(wiremock::MockServer::start());
+        let mut state = channel_link_state(&server.uri());
+        state.conn.security_session = 7;
+        ui.set_security_session(7);
+        Self {
+            ui,
+            commands,
+            state,
+            server,
+            runtime,
+        }
+    }
+
+    /// Answers the list of `network` with the plain rules `masks`.
+    fn answer_list(&self, network: &str, status: u16, masks: &[&str]) {
+        let response = wiremock::ResponseTemplate::new(status)
+            .set_body_json(serde_json::json!({ "masks": masks }));
+        self.runtime.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/networks/{network}/ignores"
+                )))
+                .respond_with(response)
+                .mount(&self.server),
+        );
+    }
+
+    /// Accepts each removal and answers with an empty list.
+    fn accept_removals(&self) {
+        let response = wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "masks": [], "mask": "bob!*@*", "outcome": "removed" }),
+        );
+        self.runtime.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .respond_with(response)
+                .mount(&self.server),
+        );
+    }
+
+    fn click(&self, network: &str) {
+        self.ui.invoke_settings_network_selected(network.into());
+    }
+
+    fn click_delete(&self) {
+        self.ui
+            .invoke_ignore_remove_requested("bob!*@*".into(), "".into());
+    }
+
+    /// The worker takes the next queued selection and reads the list.
+    fn read(&mut self) -> IgnoreLoad {
+        let Ok(WorkerCommand::SettingsNetworkSelected {
+            network,
+            ignore_generation,
+            ..
+        }) = self.commands.try_recv()
+        else {
+            panic!("expected SettingsNetworkSelected");
+        };
+        self.state.prefs.settings_network = Some(network);
+        self.state.prefs.ignore_generation = ignore_generation;
+        let ui = slint::Weak::<AppWindow>::default();
+        self.runtime
+            .block_on(load_ignores(&mut self.state, &ui))
+            .expect("a signed-in load")
+    }
+
+    fn show(&mut self) {
+        let load = self.read();
+        apply_ignore_load(&self.ui, load);
+    }
+
+    /// The worker takes the next queued removal and handles it.
+    fn send_delete(&mut self) {
+        let Ok(WorkerCommand::IgnoreRemove {
+            target,
+            mask,
+            text_pattern,
+        }) = self.commands.try_recv()
+        else {
+            panic!("expected IgnoreRemove");
+        };
+        let ui = slint::Weak::<AppWindow>::default();
+        self.runtime.block_on(run_ignore_remove(
+            &mut self.state,
+            &ui,
+            target,
+            mask,
+            text_pattern,
+        ));
+    }
+
+    fn rows(&self) -> Vec<String> {
+        use slint::Model as _;
+        self.ui
+            .get_settings_ignores()
+            .iter()
+            .map(|row| row.mask.to_string())
+            .collect()
+    }
+
+    /// The path of each DELETE that the mock API received.
+    fn deletes(&self) -> Vec<String> {
+        self.runtime
+            .block_on(self.server.received_requests())
+            .expect("requests are recorded")
+            .iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .map(|request| request.url.path().to_string())
+            .collect()
+    }
+}
+
+#[test]
+fn an_ignore_removal_keeps_the_network_of_its_row() {
+    let mut harness = IgnoreHarness::new();
+    harness.answer_list("libera", 200, &["bob!*@*"]);
+    harness.answer_list("oftc", 200, &["bob!*@*"]);
+    harness.accept_removals();
+    harness.click("libera");
+    harness.show();
+    assert_eq!(harness.rows(), ["bob!*@*"]);
+
+    // The removal waits in the queue while the user selects `oftc`.
+    harness.click_delete();
+    harness.click("oftc");
+    assert!(harness.rows().is_empty());
+    assert!(!harness.ui.get_ignore_ready());
+    harness.click_delete();
+    harness.send_delete();
+    harness.show();
+    assert!(harness.commands.try_recv().is_err(), "no second removal");
+    assert_eq!(harness.rows(), ["bob!*@*"]);
+    let deletes = harness.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].starts_with("/networks/libera/ignores/"));
+
+    // A change on the active network still works.
+    harness.click_delete();
+    harness.send_delete();
+    let deletes = harness.deletes();
+    assert_eq!(deletes.len(), 2);
+    assert!(deletes[1].starts_with("/networks/oftc/ignores/"));
+}
+
+#[test]
+fn a_removal_of_an_old_selection_or_session_is_not_sent() {
+    let mut harness = IgnoreHarness::new();
+    harness.answer_list("libera", 200, &["bob!*@*"]);
+    harness.accept_removals();
+    harness.click("libera");
+    harness.show();
+
+    harness.click_delete();
+    harness.state.prefs.ignore_generation += 1;
+    harness.send_delete();
+    harness.state.prefs.ignore_generation -= 1;
+    harness.click_delete();
+    harness.state.conn.security_session = 8;
+    harness.send_delete();
+    assert!(harness.deletes().is_empty());
+}
+
+#[test]
+fn a_failed_ignore_read_is_not_an_empty_list() {
+    let mut harness = IgnoreHarness::new();
+    harness.answer_list("oftc", 500, &[]);
+    harness.click("oftc");
+    harness.show();
+    assert_eq!(harness.ui.get_settings_ignore_state(), IGNORES_READ_FAILED);
+    assert!(!harness.ui.get_ignore_ready());
+    harness.click_delete();
+    harness
+        .ui
+        .invoke_ignore_add_requested("carol!*@*".into(), "".into());
+    assert!(harness.commands.try_recv().is_err(), "no change was queued");
+}
+
+#[test]
+fn a_late_ignore_list_does_not_replace_the_selected_network() {
+    let mut harness = IgnoreHarness::new();
+    harness.answer_list("libera", 200, &["alice!*@*"]);
+    harness.answer_list("oftc", 200, &["bob!*@*"]);
+    harness.click("libera");
+    let late = harness.read();
+    harness.click("oftc");
+    apply_ignore_load(&harness.ui, late);
+    assert!(harness.rows().is_empty());
+    assert_eq!(harness.ui.get_settings_ignore_state(), IGNORES_LOADING);
+    harness.show();
+    assert_eq!(harness.rows(), ["bob!*@*"]);
+
+    // A late change result of `libera` changes nothing.
+    let old = IgnoreTarget {
+        session: 7,
+        network: "libera".to_string(),
+        generation: 1,
+    };
+    apply_ignore_list(&harness.ui, &old, Vec::new());
+    apply_ignore_refusal(&harness.ui, &old, "failed");
+    assert_eq!(harness.rows(), ["bob!*@*"]);
+    assert_eq!(harness.ui.get_settings_ignore_error(), "");
+}

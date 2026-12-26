@@ -2430,6 +2430,8 @@ pub(crate) fn register_settings_callbacks(
         let Some(ui) = weak_for_network_selected.upgrade() else {
             return;
         };
+        // No row of the earlier network stays on screen or clickable.
+        let ignore_generation = begin_ignore_load(&ui, &network);
         if ui.get_settings_network() != network {
             ui.set_settings_network(network.clone());
             // The value of the earlier network must not stay on screen.
@@ -2463,6 +2465,7 @@ pub(crate) fn register_settings_callbacks(
             network: network.to_string(),
             leaving,
             perform,
+            ignore_generation,
         });
     });
 
@@ -2582,16 +2585,32 @@ pub(crate) fn register_settings_callbacks(
     });
 
     let tx_for_ignore_add = worker_tx.clone();
+    let weak_for_ignore_add = ui.as_weak();
     ui.on_ignore_add_requested(move |mask, pattern| {
+        let Some(target) = weak_for_ignore_add
+            .upgrade()
+            .and_then(|ui| shown_ignore_target(&ui))
+        else {
+            return;
+        };
         let _ = tx_for_ignore_add.send(WorkerCommand::IgnoreAdd {
+            target,
             mask: mask.trim().to_string(),
             text_pattern: ignore_pattern_from_ui(&pattern),
         });
     });
 
     let tx_for_ignore_remove = worker_tx.clone();
+    let weak_for_ignore_remove = ui.as_weak();
     ui.on_ignore_remove_requested(move |mask, pattern| {
+        let Some(target) = weak_for_ignore_remove
+            .upgrade()
+            .and_then(|ui| shown_ignore_target(&ui))
+        else {
+            return;
+        };
         let _ = tx_for_ignore_remove.send(WorkerCommand::IgnoreRemove {
+            target,
             mask: mask.to_string(),
             text_pattern: (!pattern.is_empty()).then(|| pattern.to_string()),
         });

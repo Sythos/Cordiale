@@ -484,20 +484,21 @@ pub(crate) async fn run_dcc_auto_accept_toggle(
 pub(crate) async fn run_ignore_add(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    target: IgnoreTarget,
     mask: String,
     text_pattern: Option<String>,
 ) {
-    if let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) {
-        let network = network.clone();
+    // A request of an earlier session or selection is not sent.
+    if !ignore_target_is_current(state, &target) {
+        persistence::log_line("stale ignore add dropped");
+        return;
+    }
+    if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
         let result = client
-            .add_ignore(token, &network, &mask, text_pattern.as_deref())
+            .add_ignore(token, &target.network, &mask, text_pattern.as_deref())
             .await;
-        remember_window_ignores(state, ui, &network, &result);
-        push_ignore_mutation(ui, result);
+        remember_window_ignores(state, ui, &target.network, &result);
+        push_ignore_mutation(ui, target, result);
     }
 }
 
@@ -505,20 +506,21 @@ pub(crate) async fn run_ignore_add(
 pub(crate) async fn run_ignore_remove(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
+    target: IgnoreTarget,
     mask: String,
     text_pattern: Option<String>,
 ) {
-    if let (Some(client), Some(token), Some(network)) = (
-        &state.conn.client,
-        &state.conn.token,
-        &state.prefs.settings_network,
-    ) {
-        let network = network.clone();
+    // A request of an earlier session or selection is not sent.
+    if !ignore_target_is_current(state, &target) {
+        persistence::log_line("stale ignore remove dropped");
+        return;
+    }
+    if let (Some(client), Some(token)) = (&state.conn.client, &state.conn.token) {
         let result = client
-            .remove_ignore(token, &network, &mask, text_pattern.as_deref())
+            .remove_ignore(token, &target.network, &mask, text_pattern.as_deref())
             .await;
-        remember_window_ignores(state, ui, &network, &result);
-        push_ignore_mutation(ui, result);
+        remember_window_ignores(state, ui, &target.network, &result);
+        push_ignore_mutation(ui, target, result);
     }
 }
 
@@ -639,9 +641,8 @@ pub(crate) async fn run_member_ignore(
         client.remove_ignore(token, &network, &mask, None).await
     };
     if let Ok(response) = &result {
-        if state.prefs.settings_network.as_deref() == Some(network.as_str()) {
-            push_ignore_entries(ui, response.entries(), "");
-        }
+        let target = worker_ignore_target(state, &network);
+        push_ignore_entries(ui, target, response.entries());
     }
     if let Err(err) = &result {
         persistence::log_line(&format!("member ignore change failed: {err:?}"));
