@@ -399,14 +399,20 @@ pub(crate) fn store_recalled_draft(state: &mut WorkerState, key: (String, String
 /// Reply on a chat row: quotes the author by the nick they have now (when an
 /// observed nick change says so), puts the quote into the draft and starts
 /// watching the author's presence in the channel. A private window keeps the
-/// plain quote and no watch.
+/// plain quote and no watch. A request from a window or a session that is no
+/// longer open is dropped.
 pub(crate) fn start_reply(
     state: &mut WorkerState,
     ui: &slint::Weak<AppWindow>,
     nick: &str,
     body: &str,
     message_id: Option<i64>,
+    source: SendContext,
 ) {
+    // The window can change while the request waits: never quote elsewhere.
+    if !source.matches(state) {
+        return;
+    }
     let draft_key = state.windows.current_channel.clone();
     let channel_key = draft_key.clone().filter(|_| !state.windows.current_query);
     let (quote, context) = match &channel_key {
@@ -449,23 +455,39 @@ pub(crate) fn start_reply(
     let left = target_left(state);
     let worker = state.conn.chat_rebuild_tx.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
-        // Edits typed after the click are already in the field: put the quote
-        // into what is there now, and only into the window it was asked for.
-        let label = draft_key
-            .as_ref()
-            .map(|(network, window)| format!("{network} — {window}"));
-        if label.is_none_or(|label| ui.get_current_channel_label() == label.as_str()) {
-            let draft = reply::draft_with_reply_quote(ui.get_compose_text().as_str(), &quote);
-            ui.set_compose_text(draft.clone().into());
-            // A programmatic write doesn't emit `edited`; tell the worker, keyed.
-            if let (Some(worker), Some(key)) = (worker, draft_key) {
-                let _ = worker.send(WorkerCommand::DraftSynced { key, text: draft });
-            }
-            // Focus the field and put the caret after the quote, now that it's there.
-            ui.set_compose_focus_request(ui.get_compose_focus_request() + 1);
-        }
-        ui.set_reply_target_left(left);
+        show_reply_quote(&ui, &source, &quote, left, worker.as_ref());
     });
+}
+
+/// Puts `quote` into the compose field, only when it still shows the window
+/// and the session of `source`. Run it on the UI thread.
+pub(crate) fn show_reply_quote(
+    ui: &AppWindow,
+    source: &SendContext,
+    quote: &str,
+    left: bool,
+    worker: Option<&mpsc::UnboundedSender<WorkerCommand>>,
+) {
+    if ui.get_admin_e2e_session().as_str() != source.session
+        || ui.get_window_source_network().as_str() != source.network
+        || ui.get_window_source_target().as_str() != source.window
+    {
+        return;
+    }
+    // Edits typed after the click are already in the field: put the quote
+    // into what is there now.
+    let draft = reply::draft_with_reply_quote(ui.get_compose_text().as_str(), quote);
+    ui.set_compose_text(draft.clone().into());
+    // A programmatic write doesn't emit `edited`; tell the worker, keyed.
+    if let Some(worker) = worker.filter(|_| !source.window.is_empty()) {
+        let _ = worker.send(WorkerCommand::DraftSynced {
+            key: source.key(),
+            text: draft,
+        });
+    }
+    // Focus the field and put the caret after the quote, now that it's there.
+    ui.set_compose_focus_request(ui.get_compose_focus_request() + 1);
+    ui.set_reply_target_left(left);
 }
 
 /// Feeds one join/part/quit/kick/nick_change frame to the presence log and

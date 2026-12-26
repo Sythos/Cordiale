@@ -1628,12 +1628,17 @@ pub(crate) fn register_composer_callbacks(
     });
 
     let tx_for_reply = worker_tx.clone();
+    let weak_for_reply = ui.as_weak();
     ui.on_reply_to_message_requested(move |nick, body, id| {
+        let Some(ui) = weak_for_reply.upgrade() else {
+            return;
+        };
         // The worker owns the draft mirror and the roster the quote needs.
         let _ = tx_for_reply.send(WorkerCommand::ReplyToMessage {
             nick: nick.to_string(),
             body: body.to_string(),
             id: id.to_string(),
+            context: SendContext::of_ui(&ui),
         });
     });
 
