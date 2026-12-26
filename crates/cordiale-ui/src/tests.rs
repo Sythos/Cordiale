@@ -16941,6 +16941,110 @@ fn slow_upload_leaves_the_runtime_free_for_other_work() {
     assert_eq!(finished, 1);
 }
 
+/// Runs a plain upload against a server that holds the answer of the upload.
+/// `while_paused` runs before the server answers. Gives the first line of
+/// each request that the server got.
+fn requests_of_a_paused_upload(while_paused: impl FnOnce()) -> Vec<String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let (arrived, upload_arrived) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (seen, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut arrived = Some(arrived);
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let _ = seen.send(first);
+            let answer = match arrived.take() {
+                Some(arrived) => {
+                    let _ = arrived.send(());
+                    let _ = released.recv();
+                    r#"{"slug":"a","url":"https://irc.example/uploads/a","expires_at":"2099-01-01T00:00:00Z"}"#
+                }
+                None => "{}",
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    let cancel = WorkerState::new().conn.shrink_cancel.clone();
+    let job = UploadJob {
+        client: GrappaClient::new(url),
+        token: placeholder_password(),
+        network: "libera".to_string(),
+        channel: "#chan".to_string(),
+        ui: slint::Weak::default(),
+        filename: "notes.txt".to_string(),
+        expire: None,
+        shrink_notice: None,
+    };
+    let dir = tempfile::tempdir().expect("test folder");
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, b"notes").expect("write");
+    let file = UploadFile {
+        path,
+        cap: None,
+        _copy: None,
+    };
+    network_test_runtime().block_on(async {
+        let upload = upload_and_post(job, "text/plain", UploadCategory::Document, file, cancel);
+        let control = async {
+            upload_arrived.await.expect("the upload arrives");
+            while_paused();
+            release.send(()).expect("release the answer");
+        };
+        tokio::join!(upload, control);
+    });
+    requests.try_iter().collect()
+}
+
+#[test]
+fn a_plain_upload_posts_its_link_in_its_own_session() {
+    let requests = requests_of_a_paused_upload(|| {});
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[1].contains("/messages"), "{requests:?}");
+}
+
+#[test]
+fn a_logout_stops_a_plain_upload_before_its_link() {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, _worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    // The worker never handles `Disconnect` here: the callback alone must
+    // stop the upload.
+    let requests = requests_of_a_paused_upload(|| ui.invoke_disconnect_requested());
+    assert_eq!(requests.len(), 1, "{requests:?}");
+}
+
 fn rename_payload(new_nick: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "kind": "nick_change",
