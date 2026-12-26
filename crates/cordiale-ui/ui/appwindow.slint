@@ -2264,6 +2264,10 @@ export component AppWindow inherits Window {
     // The directory pane replaces the chat while open; the sidebar stays.
     in-out property <bool> directory-open: false;
     changed directory-open => {
+        // A search that still waits for its quiet window is cancelled.
+        if !directory-open {
+            directory-search-pending = false;
+        }
         chat-read-state-changed(
             screen == "connected" && has-selected-channel && !directory-open,
             chat-follow-bottom

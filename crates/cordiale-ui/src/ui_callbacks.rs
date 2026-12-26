@@ -659,6 +659,8 @@ pub(crate) fn register_navigation_callbacks(
             reset_links_view(&ui);
             // The notification lists can name private nicks and channels.
             reset_notification_view(&ui);
+            // The channel list and the search belong to this account.
+            reset_directory_view(&ui);
             // A copy that is still running must not open the popup later.
             ui.set_upload_confirm_open(false);
             ui.set_upload_confirm_loading(false);

@@ -15706,12 +15706,36 @@ fn parse_list_command(body: &str) -> Option<String> {
         .then(|| rest.trim().to_string())
 }
 
-/// Closes the directory pane, if open, and gives the chat its place back.
+/// Closes the directory pane and gives the chat its place back.
 fn close_directory(state: &mut WorkerState, ui: &slint::Weak<AppWindow>) {
-    if state.panels.directory.take().is_none() {
-        return;
-    }
-    let _ = ui.upgrade_in_event_loop(|ui| ui.set_directory_open(false));
+    let update = take_directory(state);
+    let _ = ui.upgrade_in_event_loop(move |ui| update(&ui));
+}
+
+/// Drops the worker's directory and returns the window side of the close.
+/// The window is cleared also when the worker has no directory: a new
+/// session starts without one while the window can still show the old one.
+fn take_directory(state: &mut WorkerState) -> fn(&AppWindow) {
+    state.panels.directory = None;
+    reset_directory_view
+}
+
+/// Closes the directory pane and removes all the data that it shows.
+fn reset_directory_view(ui: &AppWindow) {
+    ui.set_directory_open(false);
+    ui.set_directory_network("".into());
+    ui.set_directory_query("".into());
+    ui.set_directory_rows(slint::ModelRc::default());
+    ui.set_directory_sort("users".into());
+    ui.set_directory_status("".into());
+    ui.set_directory_total("".into());
+    ui.set_directory_captured_at("".into());
+    ui.set_directory_captured_epoch("".into());
+    ui.set_directory_age_seconds(-1);
+    ui.set_directory_error("".into());
+    ui.set_directory_refresh_pending(false);
+    ui.set_directory_failed_reason("".into());
+    ui.set_directory_has_more(false);
 }
 
 /// A directory row: joined first when it isn't, then focused, like
@@ -16025,9 +16049,19 @@ async fn refresh_directory(state: &mut WorkerState, ui: &slint::Weak<AppWindow>)
 /// overwritten by an answer to an earlier query). Nothing is pushed when no
 /// directory is open.
 fn push_directory(state: &WorkerState, ui: &slint::Weak<AppWindow>, open: bool) {
-    let Some(view) = state.panels.directory.as_ref() else {
-        return;
-    };
+    if let Some(update) = directory_update(state, open) {
+        let _ = ui.upgrade_in_event_loop(move |ui| update(&ui));
+    }
+}
+
+/// The window side of `push_directory`. It does nothing when the session of
+/// `state` ended before it runs, so a late reply can't restore old rows.
+fn directory_update(
+    state: &WorkerState,
+    open: bool,
+) -> Option<impl FnOnce(&AppWindow) + Send + 'static> {
+    let view = state.panels.directory.as_ref()?;
+    let session = state.prefs.prefs_session;
     let network = view.network.clone();
     let sort = view.sort;
     let query = view.query.clone();
@@ -16060,8 +16094,10 @@ fn push_directory(state: &WorkerState, ui: &slint::Weak<AppWindow>, open: bool) 
         ),
     };
     let age = directory_age_seconds(&captured_epoch, chrono::Utc::now().timestamp());
-    let ui = ui.clone();
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    Some(move |ui: &AppWindow| {
+        if !prefs_session_matches(session) {
+            return;
+        }
         ui.set_directory_rows(Rc::new(slint::VecModel::from(rows)).into());
         ui.set_directory_network(network.into());
         ui.set_directory_sort(sort.into());
@@ -16079,7 +16115,7 @@ fn push_directory(state: &WorkerState, ui: &slint::Weak<AppWindow>, open: bool) 
             ui.set_screen("connected".into());
             ui.set_directory_open(true);
         }
-    });
+    })
 }
 
 /// The directory page as UI rows: the topic with its mIRC formatting
