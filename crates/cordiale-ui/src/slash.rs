@@ -488,9 +488,8 @@ pub(crate) async fn run_slash_command(
             // the same network shows it at once, like Cicchetto's mirror.
             match result {
                 Ok(response) => {
-                    if state.prefs.settings_network.as_deref() == Some(network.as_str()) {
-                        push_ignore_entries(ui, response.entries(), "");
-                    }
+                    let target = worker_ignore_target(state, &network);
+                    push_ignore_entries(ui, target, response.entries());
                     state
                         .prefs
                         .window_ignores

@@ -2725,6 +2725,10 @@ msgid "A text pattern narrows the rule to messages whose text matches it: * and 
 msgstr "Un motif de texte limite la règle aux messages dont le texte y correspond : * et ? sont des jokers, tout le texte doit correspondre (écris *mot* pour « contient ») et la casse est ignorée. Grappa supprime les messages correspondants."
 
 msgctxt "AppWindow"
+msgid "Couldn't load the ignore list. Select the network again to retry."
+msgstr "Impossible de charger la liste d'ignorés. Sélectionne à nouveau le réseau pour réessayer."
+
+msgctxt "AppWindow"
 msgid "Couldn't update the ignore list."
 msgstr "Impossible de mettre à jour la liste d'ignorés."
 

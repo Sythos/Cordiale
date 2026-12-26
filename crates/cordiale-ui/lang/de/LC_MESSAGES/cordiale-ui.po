@@ -2725,6 +2725,10 @@ msgid "A text pattern narrows the rule to messages whose text matches it: * and 
 msgstr "Ein Textmuster beschränkt die Regel auf Nachrichten, deren Text dazu passt: * und ? sind Platzhalter, der ganze Text muss passen (schreib *Wort* für „enthält“) und Groß-/Kleinschreibung zählt nicht. Grappa verwirft passende Nachrichten."
 
 msgctxt "AppWindow"
+msgid "Couldn't load the ignore list. Select the network again to retry."
+msgstr "Die Ignorierliste konnte nicht geladen werden. Wähle das Netzwerk erneut aus, um es noch einmal zu versuchen."
+
+msgctxt "AppWindow"
 msgid "Couldn't update the ignore list."
 msgstr "Die Ignorierliste konnte nicht aktualisiert werden."
 
