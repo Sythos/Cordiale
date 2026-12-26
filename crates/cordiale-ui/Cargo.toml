@@ -120,8 +120,11 @@ ttf-parser = "0.25"
 # The mock API of the tests, and the slow server of the encrypted download
 # tests.
 wiremock = "0.6"
+# The mock WebSocket server of the watchlist tests.
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = "0.30"
 # A test moves the clock past the request timeout.
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["net", "test-util"] }
 
 [build-dependencies]
 slint-build = "1.19"
