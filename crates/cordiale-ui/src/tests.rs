@@ -25056,3 +25056,140 @@ fn a_refused_watchlist_change_keeps_the_cached_list() {
     assert_eq!(removed, Some(false));
     assert_eq!(state.networks.notify_lists[&1], ["bob"]);
 }
+
+/// A signed-in worker state with an open directory that holds one row.
+fn directory_session_state(network: &str, channel: &str) -> WorkerState {
+    let mut state = WorkerState::new();
+    state.prefs.prefs_session = begin_prefs_session();
+    let mut view = DirectoryView::new(network.to_string(), format!("{network} search"));
+    view.page = Some(DirectoryPage {
+        entries: vec![cordiale_core::rest::DirectoryEntry {
+            name: channel.to_string(),
+            topic: None,
+            user_count: 2,
+            featured: false,
+        }],
+        next_cursor: Some("next".to_string()),
+        total: 2,
+        captured_at: Some("2026-01-01T00:00:00Z".to_string()),
+        status: "stale".to_string(),
+    });
+    view.error = Some("directory-fetch-failed");
+    view.failed_reason = Some("timeout".to_string());
+    state.panels.directory = Some(view);
+    state
+}
+
+fn assert_directory_shows(ui: &AppWindow, network: &str, channel: &str) {
+    use slint::Model as _;
+    assert!(ui.get_directory_open());
+    assert_eq!(ui.get_directory_network(), network);
+    assert_eq!(ui.get_directory_query(), format!("{network} search"));
+    let rows = ui.get_directory_rows();
+    assert_eq!(rows.row_count(), 1);
+    assert_eq!(rows.row_data(0).expect("row").name, channel);
+}
+
+fn assert_directory_is_reset(ui: &AppWindow) {
+    use slint::Model as _;
+    assert!(!ui.get_directory_open());
+    assert_eq!(ui.get_directory_rows().row_count(), 0);
+    for value in [
+        ui.get_directory_network(),
+        ui.get_directory_query(),
+        ui.get_directory_status(),
+        ui.get_directory_total(),
+        ui.get_directory_captured_at(),
+        ui.get_directory_captured_epoch(),
+        ui.get_directory_error(),
+        ui.get_directory_failed_reason(),
+    ] {
+        assert_eq!(value, "");
+    }
+    assert_eq!(ui.get_directory_age_seconds(), -1);
+    assert!(!ui.get_directory_has_more());
+    assert!(!ui.get_directory_refresh_pending());
+}
+
+/// Runs `end` on a window with an open directory, then delivers the replies
+/// of that session that arrive late.
+fn end_directory_session(end: impl FnOnce(&AppWindow)) {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let (worker_tx, mut worker_rx) = tokio::sync::mpsc::unbounded_channel();
+    let history = Rc::new(RefCell::new(input_history::InputHistory::default()));
+    let usage = Rc::new(RefCell::new(command_usage::CommandUsage::default()));
+    ui_callbacks::register_navigation_callbacks(&ui, &worker_tx, &history, &usage);
+    let state = directory_session_state("libera", "#first");
+    directory_update(&state, true).expect("open directory")(&ui);
+    assert_directory_shows(&ui, "libera", "#first");
+    let late_search = directory_update(&state, false).expect("open directory");
+    let late_open = directory_update(&state, true).expect("open directory");
+
+    end(&ui);
+
+    assert!(matches!(
+        worker_rx.try_recv(),
+        Ok(WorkerCommand::Disconnect)
+    ));
+    assert_directory_is_reset(&ui);
+    late_search(&ui);
+    late_open(&ui);
+    assert_directory_is_reset(&ui);
+    assert_eq!(ui.get_screen(), "connect");
+}
+
+#[test]
+fn signing_out_clears_the_open_directory() {
+    end_directory_session(|ui| ui.invoke_disconnect_requested());
+}
+
+#[test]
+fn a_revoked_session_clears_the_open_directory() {
+    end_directory_session(|ui| show_revoked_session(ui, "reauthentication-required"));
+}
+
+#[test]
+fn a_pending_search_of_the_old_account_never_reaches_the_new_one() {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let old = directory_session_state("libera", "#first");
+    directory_update(&old, true).expect("open directory")(&ui);
+    let pending = directory_update(&old, false).expect("open directory");
+
+    // The second account signs in. Its worker state has no directory yet.
+    let new = directory_session_state("oftc", "#second");
+    take_directory(&mut WorkerState::new())(&ui);
+    assert_directory_is_reset(&ui);
+    pending(&ui);
+    assert_directory_is_reset(&ui);
+
+    // The new session opens and searches its own directory.
+    directory_update(&new, true).expect("open directory")(&ui);
+    assert_directory_shows(&ui, "oftc", "#second");
+    directory_update(&new, false).expect("open directory")(&ui);
+    assert_directory_shows(&ui, "oftc", "#second");
+    directory_update(&old, false).expect("open directory")(&ui);
+    assert_directory_shows(&ui, "oftc", "#second");
+}
+
+#[test]
+fn closing_without_a_worker_directory_still_clears_the_window() {
+    let _guard = PREFS_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let old = directory_session_state("libera", "#first");
+    directory_update(&old, true).expect("open directory")(&ui);
+
+    take_directory(&mut WorkerState::new())(&ui);
+
+    assert_directory_is_reset(&ui);
+}
