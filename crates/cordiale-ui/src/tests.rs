@@ -20678,6 +20678,73 @@ fn links_result_opens_the_panel_without_changing_the_screen() {
     assert!(ui.get_has_selected_channel());
 }
 
+fn assert_links_view_is_empty(ui: &AppWindow) {
+    use slint::Model as _;
+    assert!(!ui.get_links_popup_open());
+    assert_eq!(ui.get_links_network_label(), "");
+    assert_eq!(ui.get_links_rows().row_count(), 0);
+    assert_eq!(ui.get_links_graph_nodes().row_count(), 0);
+    assert_eq!(ui.get_links_graph_edges_commands(), "");
+    assert_eq!(ui.get_links_zoom(), 1.0);
+}
+
+#[test]
+fn signing_out_closes_and_empties_the_links_panel() {
+    end_admin_session(|ui| {
+        apply_links_view(ui, build_links_view(&links_payload("alpha")));
+        ui.set_links_zoom(2.0);
+        ui.invoke_disconnect_requested();
+        assert_links_view_is_empty(ui);
+    });
+}
+
+#[test]
+fn a_revoked_session_closes_and_empties_the_links_panel() {
+    end_admin_session(|ui| {
+        apply_links_view(ui, build_links_view(&links_payload("alpha")));
+        show_revoked_session(ui, "reauthentication-required");
+        assert_links_view_is_empty(ui);
+    });
+}
+
+#[test]
+fn a_delayed_links_reply_of_an_earlier_sign_in_is_dropped() {
+    set_headless_software_platform();
+    let ui = AppWindow::new().unwrap();
+    let first = next_security_session();
+    let second = next_security_session();
+
+    // Signed out: the queued reply does not open the panel.
+    ui.set_admin_session(first);
+    reset_admin_view(&ui);
+    apply_links_reply(&ui, first, build_links_view(&links_payload("alpha")));
+    assert_links_view_is_empty(&ui);
+
+    // Signed in again: still dropped.
+    ui.set_admin_session(second);
+    apply_links_reply(&ui, first, build_links_view(&links_payload("alpha")));
+    assert_links_view_is_empty(&ui);
+
+    apply_links_reply(&ui, second, build_links_view(&links_payload("beta")));
+    assert!(ui.get_links_popup_open());
+    assert_eq!(ui.get_links_network_label(), "beta");
+}
+
+#[test]
+fn a_links_reply_needs_a_request_of_the_current_session() {
+    let mut state = WorkerState::new();
+    state.panels.links_requested.insert("alpha".to_string());
+    assert!(requested_links_view(&mut state, &links_payload("beta")).is_none());
+    assert!(requested_links_view(&mut state, &links_payload("alpha")).is_some());
+    // One request, one reply.
+    assert!(requested_links_view(&mut state, &links_payload("alpha")).is_none());
+
+    // The account changes while a request is pending.
+    state.panels.links_requested.insert("alpha".to_string());
+    state = WorkerState::new();
+    assert!(requested_links_view(&mut state, &links_payload("alpha")).is_none());
+}
+
 /// Lays `lines` out in the chat pane of a headless window and returns the
 /// content height of the pane after the layout settles.
 fn rendered_chat_height(lines: Vec<ChatLine>, theme: &str, select_rows: bool) -> f32 {
