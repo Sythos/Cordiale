@@ -668,14 +668,13 @@ enum WorkerCommand {
         key: (String, String),
         trim: bool,
     },
-    MemberModeAction {
-        verb: String,
+    /// A moderation or Ignore action of a nick menu. `context` is the window
+    /// that showed when the user chose it.
+    MemberAction {
+        action: MemberAction,
         nick: String,
+        context: SendContext,
     },
-    MemberKick(String),
-    MemberBan(String),
-    MemberBanHost(String),
-    MemberKickBan(String),
     MemberWhois {
         nick: String,
         network: String,
@@ -700,12 +699,6 @@ enum WorkerCommand {
         nick: String,
         network: String,
         source_window: String,
-    },
-    /// Ignore (`add`) or unignore the plain nick rule of a menu nick on
-    /// the open window's network.
-    MemberIgnore {
-        nick: String,
-        add: bool,
     },
     /// The new nick of a peer rename row was clicked: open its query on the
     /// network of the open window, then select it once the server lists it.
@@ -3501,20 +3494,8 @@ async fn run_worker(
                     Some(WorkerCommand::ReconnectJoinDone { id, pending, outcome }) => {
                         reconnect_join_done(&mut state, &ui, id, pending, outcome).await;
                     }
-                    Some(WorkerCommand::MemberModeAction { verb, nick }) => {
-                        send_member_mode_action(&state, &verb, &nick);
-                    }
-                    Some(WorkerCommand::MemberKick(nick)) => {
-                        send_member_kick(&state, &nick);
-                    }
-                    Some(WorkerCommand::MemberBan(nick)) => {
-                        send_member_ban(&state, &nick);
-                    }
-                    Some(WorkerCommand::MemberBanHost(nick)) => {
-                        start_member_host_ban(&mut state, &ui, nick, None);
-                    }
-                    Some(WorkerCommand::MemberKickBan(nick)) => {
-                        start_member_host_ban(&mut state, &ui, nick, Some(String::new()));
+                    Some(WorkerCommand::MemberAction { action, nick, context }) => {
+                        run_member_action(&mut state, &ui, action, nick, context).await;
                     }
                     Some(WorkerCommand::MemberWhois { nick, network }) => {
                         send_member_whois(&state, &network, &nick);
@@ -3548,9 +3529,6 @@ async fn run_worker(
                             source_window,
                         )
                         .await;
-                    }
-                    Some(WorkerCommand::MemberIgnore { nick, add }) => {
-                        run_member_ignore(&mut state, &ui, nick, add).await;
                     }
                     Some(WorkerCommand::OpenRenameTarget(nick)) => {
                         handle_open_rename_target(&mut state, &ui, nick).await;

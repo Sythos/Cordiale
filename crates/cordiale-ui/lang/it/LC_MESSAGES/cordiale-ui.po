@@ -2657,6 +2657,10 @@ msgid "The window changed, so the message was not sent. The text stays in the dr
 msgstr "La finestra è cambiata, quindi il messaggio non è stato inviato. Il testo resta nella bozza della sua finestra."
 
 msgctxt "AppWindow"
+msgid "The window changed, so the action was not done."
+msgstr "La finestra è cambiata, quindi l'azione non è stata eseguita."
+
+msgctxt "AppWindow"
 msgid "The server window accepts only slash commands."
 msgstr "La finestra del server accetta solo comandi con la barra."
 

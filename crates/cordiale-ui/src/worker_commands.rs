@@ -606,7 +606,44 @@ pub(crate) async fn sync_window_ignores(state: &mut WorkerState, ui: &slint::Wea
     }
 }
 
-/// Body of the `WorkerCommand::MemberIgnore` arm of `run_worker`: the same
+/// The moderation and Ignore actions of a nick menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MemberAction {
+    /// Op, Deop, Voice or Devoice: the verb of the push.
+    Mode(String),
+    Kick,
+    Ban,
+    BanHost,
+    KickBan,
+    /// True to ignore, false to unignore.
+    Ignore(bool),
+}
+
+/// Body of the `WorkerCommand::MemberAction` arm of `run_worker`. `context`
+/// is the window of the menu. The action is dropped when the worker no longer
+/// has that window open: it never moves to another target.
+pub(crate) async fn run_member_action(
+    state: &mut WorkerState,
+    ui: &slint::Weak<AppWindow>,
+    action: MemberAction,
+    nick: String,
+    context: SendContext,
+) {
+    if !context.matches(state) {
+        set_command_status(ui, "action-window-changed", String::new());
+        return;
+    }
+    match action {
+        MemberAction::Mode(verb) => send_member_mode_action(state, &verb, &nick),
+        MemberAction::Kick => send_member_kick(state, &nick),
+        MemberAction::Ban => send_member_ban(state, &nick),
+        MemberAction::BanHost => start_member_host_ban(state, ui, nick, None),
+        MemberAction::KickBan => start_member_host_ban(state, ui, nick, Some(String::new())),
+        MemberAction::Ignore(add) => run_member_ignore(state, ui, nick, add).await,
+    }
+}
+
+/// The `Ignore` action of `run_member_action`: the same
 /// add and remove requests as `/ignore` and `/unignore`, on the open
 /// window's network. Unignore sends the mask of the stored plain nick rule,
 /// with no text pattern, so no other rule goes away.
