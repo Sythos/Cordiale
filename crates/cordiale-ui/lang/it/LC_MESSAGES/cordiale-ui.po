@@ -1517,6 +1517,26 @@ msgid "Accept DCC files from open private conversations automatically"
 msgstr "Accetta automaticamente i file DCC dalle conversazioni private aperte"
 
 msgctxt "AppWindow"
+msgid "DCC auto-accept: waiting for the server…"
+msgstr "Accettazione automatica DCC: in attesa del server…"
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. Last confirmed value: on."
+msgstr "Impossibile leggere l'impostazione di accettazione automatica DCC. Ultimo valore confermato: attiva."
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. Last confirmed value: off."
+msgstr "Impossibile leggere l'impostazione di accettazione automatica DCC. Ultimo valore confermato: disattivata."
+
+msgctxt "AppWindow"
+msgid "Cannot read the DCC auto-accept setting. The value is unknown."
+msgstr "Impossibile leggere l'impostazione di accettazione automatica DCC. Il valore è sconosciuto."
+
+msgctxt "AppWindow"
+msgid "Cannot save the DCC auto-accept setting. The box shows the last confirmed value."
+msgstr "Impossibile salvare l'impostazione di accettazione automatica DCC. La casella mostra l'ultimo valore confermato."
+
+msgctxt "AppWindow"
 msgid "You were kicked from this channel."
 msgstr "Sei stato espulso da questo canale."
 
@@ -2611,6 +2631,10 @@ msgstr "La finestra del server accetta solo comandi con la barra."
 msgctxt "AppWindow"
 msgid "Could not load the server messages. Live messages may still arrive."
 msgstr "Impossibile caricare i messaggi del server. I messaggi in diretta potrebbero comunque arrivare."
+
+msgctxt "AppWindow"
+msgid "Could not load the notification settings."
+msgstr "Impossibile caricare le impostazioni delle notifiche."
 
 msgctxt "AppWindow"
 msgid "Could not load the history."

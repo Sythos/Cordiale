@@ -75,7 +75,7 @@ jobs:
         env:
           # Baked into the Grappa User-Agent by cordiale-core's build.rs.
           BUILD_ID: ${{ steps.metadata.outputs.build_id }}
-        run: cargo build --release --package cordiale-ui --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --package cordiale-ui --target x86_64-pc-windows-msvc
 
       - name: Install NSIS
         shell: pwsh
@@ -157,7 +157,7 @@ jobs:
         env:
           # Baked into the Grappa User-Agent by cordiale-core's build.rs.
           BUILD_ID: ${{ github.run_id }}
-        run: cargo build --release --package cordiale-ui --features hw-decode
+        run: cargo build --locked --release --package cordiale-ui --features hw-decode
 
       - name: Package tarball and checksum
         shell: bash
@@ -209,7 +209,7 @@ jobs:
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: |
           $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
-          cargo build --release --package cordiale-ui --features hw-decode
+          cargo build --locked --release --package cordiale-ui --features hw-decode
           if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
           }

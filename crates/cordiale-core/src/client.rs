@@ -139,6 +139,12 @@ fn same_origin_redirects() -> reqwest::redirect::Policy {
 /// body and in a Phoenix error reply.
 pub const NOT_REGISTERED: &str = "not_registered";
 
+/// Reply of both `dcc-auto-accept` routes.
+#[derive(serde::Deserialize)]
+struct DccAutoAcceptReply {
+    enabled: bool,
+}
+
 /// One `JOIN`: a channel or a comma-separated list, with an optional key.
 #[derive(Clone, Copy)]
 pub struct JoinRequest<'a> {
@@ -2210,52 +2216,55 @@ impl GrappaClient {
     }
 
     /// `GET /networks/:slug/dcc-auto-accept` — whether DCC files from peers
-    /// with an open private window are accepted without asking.
+    /// with an open private window are accepted without asking. A reply
+    /// without a boolean `enabled` is an error, never `false`.
     pub async fn fetch_dcc_auto_accept(
         &self,
         token: &str,
         network_slug: &str,
     ) -> Result<bool, GrappaClientError> {
-        let mut url = reqwest::Url::parse(&self.base_url)
-            .map_err(|err| GrappaClientError::InvalidUrl(err.to_string()))?;
-        url.path_segments_mut()
-            .map_err(|()| GrappaClientError::InvalidUrl(self.base_url.clone()))?
-            .extend(["networks", network_slug, "dcc-auto-accept"]);
-        let body = self
+        let url = self.dcc_auto_accept_url(network_slug)?;
+        let reply = self
             .http
             .get(url)
             .bearer_auth(token)
             .send()
             .await?
             .error_for_status()?
-            .json::<Value>()
+            .json::<DccAutoAcceptReply>()
             .await?;
-        Ok(body
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
+        Ok(reply.enabled)
     }
 
-    /// `PUT /networks/:slug/dcc-auto-accept {enabled}`.
+    /// `PUT /networks/:slug/dcc-auto-accept {enabled}`. Returns the value
+    /// that the server stored.
     pub async fn set_dcc_auto_accept(
         &self,
         token: &str,
         network_slug: &str,
         enabled: bool,
-    ) -> Result<(), GrappaClientError> {
-        let mut url = reqwest::Url::parse(&self.base_url)
-            .map_err(|err| GrappaClientError::InvalidUrl(err.to_string()))?;
-        url.path_segments_mut()
-            .map_err(|()| GrappaClientError::InvalidUrl(self.base_url.clone()))?
-            .extend(["networks", network_slug, "dcc-auto-accept"]);
-        self.http
+    ) -> Result<bool, GrappaClientError> {
+        let url = self.dcc_auto_accept_url(network_slug)?;
+        let reply = self
+            .http
             .put(url)
             .bearer_auth(token)
             .json(&serde_json::json!({ "enabled": enabled }))
             .send()
             .await?
-            .error_for_status()?;
-        Ok(())
+            .error_for_status()?
+            .json::<DccAutoAcceptReply>()
+            .await?;
+        Ok(reply.enabled)
+    }
+
+    fn dcc_auto_accept_url(&self, network_slug: &str) -> Result<reqwest::Url, GrappaClientError> {
+        let mut url = reqwest::Url::parse(&self.base_url)
+            .map_err(|err| GrappaClientError::InvalidUrl(err.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|()| GrappaClientError::InvalidUrl(self.base_url.clone()))?
+            .extend(["networks", network_slug, "dcc-auto-accept"]);
+        Ok(url)
     }
 
     /// `GET /admin/overview` — requires `is_admin` and a full web session
@@ -6924,10 +6933,81 @@ mod tests {
             .set_quit_part_reason("t", None)
             .await
             .expect("quit reason");
-        client
+        assert!(client
             .set_dcc_auto_accept("t", "libera", true)
             .await
-            .expect("dcc");
+            .expect("dcc"));
+    }
+
+    #[tokio::test]
+    async fn dcc_auto_accept_reads_only_a_boolean_value() {
+        for (body, expected) in [
+            (serde_json::json!({ "enabled": true }), Some(true)),
+            (serde_json::json!({ "enabled": false }), Some(false)),
+            (serde_json::json!({}), None),
+            (serde_json::json!({ "enabled": null }), None),
+            (serde_json::json!({ "enabled": "false" }), None),
+        ] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/networks/libera/dcc-auto-accept"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&mock_server)
+                .await;
+            let reply = GrappaClient::new(mock_server.uri())
+                .fetch_dcc_auto_accept("t", "libera")
+                .await;
+            assert_eq!(reply.ok(), expected, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dcc_auto_accept_reports_a_refused_request() {
+        let mock_server = MockServer::start().await;
+        for verb in ["GET", "PUT"] {
+            Mock::given(method(verb))
+                .and(path("/networks/libera/dcc-auto-accept"))
+                .respond_with(ResponseTemplate::new(403))
+                .mount(&mock_server)
+                .await;
+        }
+        let client = GrappaClient::new(mock_server.uri());
+        let read = client.fetch_dcc_auto_accept("t", "libera").await;
+        assert_eq!(
+            read.expect_err("GET 403").status(),
+            Some(reqwest::StatusCode::FORBIDDEN)
+        );
+        let write = client.set_dcc_auto_accept("t", "libera", false).await;
+        assert_eq!(
+            write.expect_err("PUT 403").status(),
+            Some(reqwest::StatusCode::FORBIDDEN)
+        );
+    }
+
+    #[tokio::test]
+    async fn dcc_auto_accept_reports_a_timeout() {
+        let mock_server = MockServer::start().await;
+        for verb in ["GET", "PUT"] {
+            Mock::given(method(verb))
+                .and(path("/networks/libera/dcc-auto-accept"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "enabled": true }))
+                        .set_delay(Duration::from_secs(5)),
+                )
+                .mount(&mock_server)
+                .await;
+        }
+        let mut client = GrappaClient::new(mock_server.uri());
+        client.http = Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .expect("client");
+        assert!(client.fetch_dcc_auto_accept("t", "libera").await.is_err());
+        assert!(client
+            .set_dcc_auto_accept("t", "libera", true)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
