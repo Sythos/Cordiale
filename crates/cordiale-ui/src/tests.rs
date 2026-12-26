@@ -11285,13 +11285,61 @@ fn upload_507_copy_does_not_attribute_the_cause() {
     }
 }
 
-/// The recovery advice names the two pairing roles: `/e2e pair` on the device
-/// that holds the identity, `/e2e join` or `/e2e accept` on this device.
+/// The join steps give both protocol paths: `/e2e accept` from protocol 55,
+/// `/e2e join` and the pairing code before it, then the comparison code.
+#[test]
+fn pairing_join_steps_cover_both_protocol_paths_in_every_catalog() {
+    const STEPS: &str = "With server protocol 55 or later, review the Pairing offer window on this device and select Accept, or type /e2e accept. With an older server, type on this device /e2e join and the pairing code that the other device shows. Later, both devices show a comparison code: check that it is the same, then type /e2e code and the comparison code.";
+    const PATHS: [&str; 4] = [
+        "The pairing is offered to your other devices. On the new device, select Accept in the Pairing offer window, or type /e2e accept. Then compare the comparison code on both devices.",
+        "The pairing is offered to your other devices. On the new device, select Accept or type /e2e accept. Then compare the comparison code.",
+        "With a server protocol older than 55, the server cannot offer the pairing. The Notice window shows the pairing code. On the new device, type /e2e join and this pairing code. Then compare the comparison code on both devices.",
+        "With a server protocol older than 55, the server cannot offer the pairing. On the new device, type /e2e join and this pairing code: {}. Then compare the comparison code on both devices.",
+    ];
+    let slint = include_str!("../ui/appwindow.slint");
+    for msgid in PATHS.into_iter().chain([STEPS]) {
+        assert!(slint.contains(&format!("@tr(\"{msgid}\"")), "{msgid}");
+    }
+    for gone in [
+        "and the link",
+        "for its invite",
+        "status bar shows the code",
+    ] {
+        assert!(!slint.contains(gone), "{gone}");
+    }
+    for (lang, catalog) in [
+        ("it", include_str!("../lang/it/LC_MESSAGES/cordiale-ui.po")),
+        ("fr", include_str!("../lang/fr/LC_MESSAGES/cordiale-ui.po")),
+        ("de", include_str!("../lang/de/LC_MESSAGES/cordiale-ui.po")),
+        ("es", include_str!("../lang/es/LC_MESSAGES/cordiale-ui.po")),
+    ] {
+        for msgid in PATHS.into_iter().chain([STEPS]) {
+            let line = format!("msgid \"{msgid}\"");
+            let msgstr = catalog
+                .lines()
+                .skip_while(|l| *l != line)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{lang}: missing msgid"));
+            assert!(msgstr.len() > "msgstr \"\"".len(), "{lang}: {msgstr}");
+            for command in ["/e2e accept", "/e2e join", "/e2e code"] {
+                assert_eq!(
+                    msgstr.contains(command),
+                    msgid.contains(command),
+                    "{lang}: {command}"
+                );
+            }
+            assert_eq!(msgstr.matches("{}").count(), msgid.matches("{}").count());
+        }
+    }
+}
+
+/// The recovery advice names `/e2e pair` on the device that holds the
+/// identity and takes the join steps as its third placeholder.
 #[test]
 fn recovery_advice_names_the_pairing_roles_in_every_catalog() {
     const MSGIDS: [&str; 2] = [
-        "{} Devices: {}. Type /e2e pair on a listed device that holds the identity. Then type /e2e join and the link on this device, or type /e2e accept for its invite. Replace the identity only as the last step: /e2e reset asks for a confirmation. A new identity can change the public key that your peers checked.",
-        "{} Devices: {}. If another device of this account is online, type /e2e pair on that device. Then type /e2e join and the link on this device, or type /e2e accept for its invite. Replacing the identity needs /e2e reset and a confirmation. A new identity can change the public key that your peers checked.",
+        "{} Devices: {}. Type /e2e pair on a listed device that holds the identity. {} Replace the identity only as the last step: /e2e reset asks for a confirmation. A new identity can change the public key that your peers checked.",
+        "{} Devices: {}. If another device of this account is online, type /e2e pair on that device. {} Replacing the identity needs /e2e reset and a confirmation. A new identity can change the public key that your peers checked.",
     ];
     let slint = include_str!("../ui/appwindow.slint");
     for msgid in MSGIDS {
@@ -11311,10 +11359,8 @@ fn recovery_advice_names_the_pairing_roles_in_every_catalog() {
                 .nth(1)
                 .unwrap_or_else(|| panic!("{lang}: missing msgid"));
             assert!(msgstr.len() > "msgstr \"\"".len(), "{lang}: {msgstr}");
-            assert_eq!(msgstr.matches("{}").count(), 2, "{lang}: {msgstr}");
-            for command in ["/e2e pair", "/e2e join", "/e2e accept"] {
-                assert!(msgstr.contains(command), "{lang}: {command}");
-            }
+            assert_eq!(msgstr.matches("{}").count(), 3, "{lang}: {msgstr}");
+            assert!(msgstr.contains("/e2e pair"), "{lang}: {msgstr}");
         }
         assert!(
             !catalog.contains("Pair this device with a listed device first"),
@@ -11329,7 +11375,7 @@ fn recovery_advice_names_the_pairing_roles_in_every_catalog() {
 fn forget_recovery_texts_exist_in_every_catalog() {
     const MSGIDS: [(&str, &str); 5] = [
         (
-            "{} Devices: {}. This device holds the old keys, so a pairing cannot work yet. Type /e2e forget on this device: it asks for a confirmation and removes only the keys of this device. Then type /e2e pair on a listed device that holds the identity of the server. Then type /e2e join and the link on this device, or type /e2e accept for its invite.",
+            "{} Devices: {}. This device holds the old keys, so a pairing cannot work yet. Type /e2e forget on this device: it asks for a confirmation and removes only the keys of this device. Then type /e2e pair on a listed device that holds the identity of the server. {}",
             "/e2e forget",
         ),
         (
@@ -11337,7 +11383,7 @@ fn forget_recovery_texts_exist_in_every_catalog() {
             "/e2e forget yes",
         ),
         (
-            "The old E2E keys were removed. Type /e2e pair on a listed device, then /e2e join and the link on this device.",
+            "The old E2E keys were removed. Type /e2e pair on a listed device. {}",
             "/e2e pair",
         ),
         ("The old E2E keys were not removed.", ""),

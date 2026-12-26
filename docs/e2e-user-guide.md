@@ -128,22 +128,36 @@ Use the first device, which holds the identity key, and the new device.
 
 1. On the first device, type `/e2e pair`.
 2. Cordiale shows the **Pair a new device** window.
-   The server offers the pairing to your other devices.
-3. On the new device, accept the offer, as in "Accept an offer from another device".
-4. Both devices show a short check code, for example `42`.
-5. Compare the check code on both devices.
-6. If the codes are the same, type `/e2e code 42` on each device that asks for it.
-   Use the real code, not the example.
-7. Wait for the message "The new device is paired."
+3. Join on the new device. Use the steps for your server protocol.
 
-If the codes are not the same, the pairing stops. Start again.
+With server protocol 55 or later, the server offers the pairing to your other devices:
+
+1. On the new device, review the **Pairing offer** window.
+2. Select **Accept**, or type `/e2e accept`.
+
+With a server protocol older than 55, the server cannot offer the pairing:
+
+1. On the first device, read the pairing code in the **Notice** window.
+2. On the new device, type `/e2e join <code>`. Replace `<code>` with the pairing code.
+
+Then compare the two devices. This step comes after you join.
+
+1. Both devices show a short comparison code, for example `42`.
+   The comparison code is not the pairing code.
+2. Make sure that the two devices show the same comparison code.
+3. Type `/e2e code 42` on each device that asks for it.
+   Use the real comparison code, not the example.
+4. Wait for the message "The new device is paired."
+
+If the comparison codes are not the same, the pairing stops. Start again.
 To stop a pairing, type `/e2e cancel`.
 A pairing that takes too long expires. Start again.
 
-> **Note:** An offer needs a server with protocol 55 or higher.
-> If the server is older, the window says so.
-> The status bar then shows a pairing code.
-> On the new device, type `/e2e join` and this code.
+### Join with a link from another client
+
+Cordiale does not make a pairing link or a QR code.
+If another client sends you a pairing link, type `/e2e join <link>`.
+Then compare the comparison code, as in "Add a device".
 
 ### Accept an offer from another device
 
@@ -151,11 +165,11 @@ When the server sends a pairing offer, Cordiale shows the **Pairing offer** wind
 Cordiale shows an offer only if this device does not have the identity of
 a network yet.
 
-1. To join, select **Accept**.
-2. To refuse, select **Dismiss**.
-3. Compare the check code on both devices, as in "Add a device".
+1. To join, select **Accept**, or type `/e2e accept`.
+2. To refuse, select **Dismiss**, or type `/e2e decline`.
+3. Compare the comparison code on both devices, as in "Add a device".
 
-Cordiale does not start a pairing until you select **Accept**.
+Cordiale does not start a pairing until you accept the offer.
 An offer that expired, closed, was used or was seen before is ignored.
 After a reconnect, Cordiale does not show an old offer again.
 
@@ -183,7 +197,10 @@ a pairing with the identity of the server.
 Cordiale removes only the keys of this device. The identity on the server stays.
 
 3. Type `/e2e pair` on a listed device that holds the identity of the server.
-4. Type `/e2e join` and the link on this device, or type `/e2e accept` for its invite.
+4. Join on this device, as in "Add a device":
+   - With server protocol 55 or later, select **Accept**, or type `/e2e accept`.
+   - With an older server, type `/e2e join <code>` with the pairing code of the other device.
+5. Compare the comparison code on both devices, then type `/e2e code` and this code.
 
 If no other listed device can pair, use `/e2e reset` as in the section
 "Lose all devices with the identity key".
