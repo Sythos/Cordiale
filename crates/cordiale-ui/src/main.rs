@@ -371,8 +371,8 @@ enum WorkerCommand {
     ServiceConsoleSend(String),
     /// Stops mirroring notices into the Services console.
     ServiceConsoleClose,
-    /// A picked file, what was chosen for it, and the window it is for.
-    AttachFile(reviewed_file::ReviewedFile, UploadOptions, SendContext),
+    /// A picked file and what was chosen for it.
+    AttachFile(reviewed_file::ReviewedFile, UploadOptions),
     /// A file of a locked window that is sealed and uploaded: its descriptor
     /// goes to the peer through the engine.
     E2eFileReady {
@@ -2652,17 +2652,15 @@ async fn run_worker(
                         *expanded = !*expanded;
                         refresh_network_groups(&state, &ui);
                     }
-                    Some(WorkerCommand::AttachFile(file, options, context)) => {
-                        if upload_still_applies(&state, &ui, &file, &context) {
-                            handle_attach_file(
-                                &mut state,
-                                &ui,
-                                file,
-                                options,
-                                (&worker_self, Arc::clone(&shrink_notices)),
-                            )
-                            .await;
-                        }
+                    Some(WorkerCommand::AttachFile(file, options)) => {
+                        handle_attach_file(
+                            &mut state,
+                            &ui,
+                            file,
+                            options,
+                            (&worker_self, Arc::clone(&shrink_notices)),
+                        )
+                        .await;
                     }
                     Some(WorkerCommand::E2eFileReady {
                         network,
@@ -6421,11 +6419,7 @@ fn confirm_and_attach(
         ui.get_pref_shrink_videos(),
     );
     let file = reviewed_file::ReviewedFile::unreviewed(path);
-    let _ = tx.send(WorkerCommand::AttachFile(
-        file,
-        options,
-        SendContext::of_ui(ui),
-    ));
+    let _ = tx.send(WorkerCommand::AttachFile(file, options));
 }
 
 /// Takes the size of the file for the open confirmation (read on a background
@@ -6607,7 +6601,7 @@ fn finish_upload_confirm(ui: &AppWindow, tx: &mpsc::UnboundedSender<WorkerComman
             temp_files::discard_generated(file.path());
         }
     }
-    if let Some(command) = upload_command(file, options, SendContext::of_ui(ui), send) {
+    if let Some(command) = upload_command(file, options, send) {
         let _ = tx.send(command);
     }
 }
@@ -6631,11 +6625,10 @@ fn upload_options(ttl_index: i32, shrink: bool) -> UploadOptions {
 fn upload_command(
     file: Option<reviewed_file::ReviewedFile>,
     options: UploadOptions,
-    context: SendContext,
     send: bool,
 ) -> Option<WorkerCommand> {
     match file {
-        Some(file) if send => Some(WorkerCommand::AttachFile(file, options, context)),
+        Some(file) if send => Some(WorkerCommand::AttachFile(file, options)),
         _ => None,
     }
 }

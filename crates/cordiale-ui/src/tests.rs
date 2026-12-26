@@ -382,17 +382,16 @@ fn only_send_starts_an_upload() {
     let file = reviewed_file::ReviewedFile::unreviewed(path.clone());
     let options = upload_options(3, true);
     // Send hands the pending file and the chosen options to the worker.
-    let context = SendContext::default();
-    match upload_command(Some(file.clone()), options, context.clone(), true) {
-        Some(WorkerCommand::AttachFile(sent, sent_options, _)) => {
+    match upload_command(Some(file.clone()), options, true) {
+        Some(WorkerCommand::AttachFile(sent, sent_options)) => {
             assert_eq!(sent.path(), path);
             assert_eq!(sent_options, options);
         }
         _ => panic!("send must start the upload"),
     }
     // Cancel starts nothing, and nor does Send with no pending file.
-    assert!(upload_command(Some(file), options, context.clone(), false).is_none());
-    assert!(upload_command(None, options, context, true).is_none());
+    assert!(upload_command(Some(file), options, false).is_none());
+    assert!(upload_command(None, options, true).is_none());
 }
 
 #[test]

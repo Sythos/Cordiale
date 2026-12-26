@@ -4101,8 +4101,6 @@ export component AppWindow inherits Window {
             return @tr("Select a network before entering a command.");
         } else if status-kind == "send-window-changed" {
             return @tr("The window changed, so the message was not sent. The text stays in the draft of its window.");
-        } else if status-kind == "attach-window-changed" {
-            return @tr("The window changed, so the file was not sent.");
         } else if status-kind == "server-window-commands-only" {
             return @tr("The server window accepts only slash commands.");
         } else if status-kind == "server-history-failed" {

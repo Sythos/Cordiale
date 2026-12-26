@@ -201,15 +201,3 @@ fn a_typed_draft_names_the_window_that_shows() {
     };
     assert_eq!((draft, text.as_str()), (key("libera", "#a"), "typed"));
 }
-
-#[test]
-fn an_upload_queued_for_another_window_does_not_start() {
-    let mut state = worker("http://127.0.0.1:9", ("libera", "#a", false));
-    let (ui, _queue) = composer(&state);
-    let context = SendContext::of_ui(&ui);
-    let file = reviewed_file::ReviewedFile::unreviewed(std::path::PathBuf::from("notes.txt"));
-    let weak = slint::Weak::<AppWindow>::default();
-    assert!(upload_still_applies(&state, &weak, &file, &context));
-    open(&mut state, ("libera", "#b", false));
-    assert!(!upload_still_applies(&state, &weak, &file, &context));
-}

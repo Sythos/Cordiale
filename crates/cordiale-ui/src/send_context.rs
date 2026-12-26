@@ -117,22 +117,6 @@ fn refuse_stale_send(
     });
 }
 
-/// True when an upload can start in the open window. Otherwise it removes a
-/// generated file and tells the user.
-pub(crate) fn upload_still_applies(
-    state: &WorkerState,
-    ui: &slint::Weak<AppWindow>,
-    file: &reviewed_file::ReviewedFile,
-    context: &SendContext,
-) -> bool {
-    if context.matches(state) {
-        return true;
-    }
-    temp_files::discard_generated(file.path());
-    let _ = ui.upgrade_in_event_loop(|ui| ui.set_status_kind("attach-window-changed".into()));
-    false
-}
-
 /// The user asked for another window: Send stays off until the worker shows
 /// it. Run it on the UI thread.
 pub(crate) fn window_switch_requested(ui: &AppWindow) {
