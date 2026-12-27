@@ -20,11 +20,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! Keeps the package version of the release notes a placeholder.
+//! Keeps the package version of the release notes a placeholder, and the
+//! package list equal to the package matrix.
 //!
 //! The package workflow fills in the value, so a fixed version in a template
 //! can differ from the version of the published artifacts.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -54,6 +56,97 @@ fn no_release_notes_template_has_a_fixed_package_version() {
         checked += 1;
     }
     assert!(checked >= 40, "only {checked} templates found");
+}
+
+/// Older notes describe releases that had other packages.
+const FIRST_CHECKED_VERSION: (u32, u32, u32) = (1, 0, 32);
+const PACKAGE_HEADING: &str = "## Choose one package for your system\n";
+
+/// The version in a file name such as `v1.0.32.md`.
+fn note_version(file_name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = file_name
+        .strip_prefix('v')?
+        .strip_suffix(".md")?
+        .split('.')
+        .map(|part| part.parse().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// The platforms of the Rust targets in the package matrix, and the source
+/// archive.
+fn expected_packages() -> BTreeSet<String> {
+    let workflow = fs::read_to_string(workspace_root().join(".github/workflows/packages.yml"))
+        .expect("the package workflow can be read");
+    let mut packages: BTreeSet<String> = workflow
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- target: "))
+        .map(|target| {
+            if target.contains("-linux-") {
+                "Linux".to_string()
+            } else if target.contains("-windows-") {
+                "Windows".to_string()
+            } else {
+                panic!("unsupported package target: {target}")
+            }
+        })
+        .collect();
+    assert!(!packages.is_empty(), "no package target found");
+    packages.insert("Source".to_string());
+    packages
+}
+
+/// The names in the package list of a release note. Fails on a line that
+/// does not have the form `* **Name:** text`.
+fn listed_packages(note: &str) -> Option<BTreeSet<String>> {
+    let note = note.replace("\r\n", "\n");
+    let (_, rest) = note.split_once(PACKAGE_HEADING)?;
+    rest.lines()
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| !line.is_empty())
+        .map(|line| {
+            let (name, _) = line.strip_prefix("* **")?.split_once(":**")?;
+            Some(name.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn new_release_notes_list_only_the_packages_of_the_package_matrix() {
+    let expected = expected_packages();
+    let mut checked = 0;
+    for entry in fs::read_dir(workspace_root().join("docs/release-notes"))
+        .expect("the release notes directory exists")
+    {
+        let path = entry.expect("directory entry").path();
+        let version = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(note_version)
+            .expect("the file name is v<version>.md");
+        if version < FIRST_CHECKED_VERSION {
+            continue;
+        }
+        let note = fs::read_to_string(&path).expect("template can be read");
+        assert_eq!(
+            listed_packages(&note).as_ref(),
+            Some(&expected),
+            "wrong package list in {}",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert!(checked >= 1, "no release note was checked");
+}
+
+#[test]
+fn the_package_list_check_finds_a_macos_package() {
+    let note = format!(
+        "{PACKAGE_HEADING}\n* **Windows:** installer.\n* **macOS:** disk image.\n\
+         * **Linux:** archive.\n* **Source:** source archive.\n"
+    );
+    let listed = listed_packages(&note).expect("the list can be read");
+    assert!(listed.contains("macOS"));
+    assert_ne!(listed, expected_packages());
 }
 
 /// The script that the package workflow runs before it publishes the notes.
