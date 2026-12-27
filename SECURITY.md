@@ -8,7 +8,7 @@ fallback documented in code and never presented as real protection — see
 
 ## Supported versions
 
-The current version of Cordiale is 1.0.31.
+The current version of Cordiale is 1.0.32.
 
 Only the `main` branch is supported. A security fix goes into `main` and ships
 in the next tagged release. The project does not maintain older releases.
