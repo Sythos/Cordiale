@@ -27,7 +27,7 @@ ignore = [
     "RUSTSEC-2026-0441",
 
     # zbus_names, zvariant and zvariant_derive are now part of zbus 6. They come with
-    # zbus 5.19.0 and atspi 0.29.0. The parents are i-slint-backend-winit,
+    # zbus 5.19.3 and atspi 0.29.0. The parents are i-slint-backend-winit,
     # accesskit_unix 0.24.1, dark-light 3.0.0 and keyring 4.2.0 (through
     # secret-service).
     # Look again at a new release of one of these parents. Remove the three entries
