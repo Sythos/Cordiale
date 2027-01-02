@@ -6,6 +6,9 @@ No patch or override forces a newer version.
 
 Report date: 26 December 2026.
 Described commit: `2a8c90ce7a7b2fbad6be508580f84158e31ddda8` of `main`.
+Update of 2 January 2027: `Cargo.lock` now has `zbus` 5.19.3 and `zvariant` 5.15.3.
+This fixes RUSTSEC-2026-0724, 0740, 0741 and 0752. The three yanked versions are gone.
+
 This report is a snapshot. A later change of `Cargo.lock` or of a manifest can make it old.
 All sections describe the current state, unless the title says "Historical".
 The graph includes all targets and all features, with normal, build and dev dependencies.
@@ -39,8 +42,6 @@ Examples of allowed updates:
 | `hpke` | 0.15.2 | 0.15.3 |
 | `accesskit_winit` | 0.34.2 | 0.34.3 |
 | `accesskit_unix` | 0.24.1 | 0.24.2 |
-| `owned_ttf_parser` (locked version is yanked) | 0.25.1 | 0.25.3 |
-| `pin-project-lite` (locked version is yanked) | 0.2.17 | 0.2.19 |
 
 ## Direct dependencies
 
@@ -132,8 +133,6 @@ It gives these warnings, and it passes:
 | Warning | Package | Path |
 | --- | --- | --- |
 | `RUSTSEC-2026-0543` (unmaintained) | `chrono` 0.4.46 | `cordiale-ui` and `i-slint-core` |
-| Yanked | `owned_ttf_parser` 0.25.1 | `winit`, then `sctk-adwaita`, then `ab_glyph` |
-| Yanked | `pin-project-lite` 0.2.17 | `tokio`, `tracing`, `zbus` and others |
 
 `cargo audit` without the option also reports `RUSTSEC-2024-0436` for `paste` 1.0.15.
 The only path is `cordiale-ui`, then `rusty_av1d` 1.3.0, then `paste`.
@@ -149,7 +148,7 @@ This table gives the current cause and the review trigger.
 | `RUSTSEC-2025-0141`, `bincode` 2.0.1 | An optional feature of `typed-index-collections` 3.5.0 (from `i-slint-compiler`). `cargo tree` does not build it. | `i-slint-compiler` accepts `typed-index-collections` 4, or `cargo tree` shows `bincode`. |
 | `RUSTSEC-2026-0192`, `ttf-parser` 0.25.1 | `winit` 0.30, `sctk-adwaita`, `ab_glyph`, `owned_ttf_parser`. Also a dev dependency of `cordiale-ui`. | Slint leaves `sctk-adwaita` 0.10, and the font test no longer needs `ttf-parser`. |
 | `RUSTSEC-2026-0441`, `pin-utils` 0.1.1 | `spin_on` 0.1.1, from `i-slint-renderer-skia`, `slint-build` and `slint-macros` (also in 1.19.1). | Slint drops `spin_on`, or `spin_on` drops `pin-utils`. |
-| `RUSTSEC-2026-0370` to `0372`, `zvariant`, `zbus_names`, `zvariant_derive` | `zbus` 5.19.0 and `atspi` 0.29.0, from `i-slint-backend-winit`, `accesskit_unix` 0.24.1, `dark-light` 3.0.0 and `keyring` 4.2.0 (through `secret-service`). | A new release of one of these parents. Remove the ignores when all of them use `zbus` 6. |
+| `RUSTSEC-2026-0370` to `0372`, `zvariant`, `zbus_names`, `zvariant_derive` | `zbus` 5.19.3 and `atspi` 0.29.0, from `i-slint-backend-winit`, `accesskit_unix` 0.24.1, `dark-light` 3.0.0 and `keyring` 4.2.0 (through `secret-service`). | A new release of one of these parents. Remove the ignores when all of them use `zbus` 6. |
 
 ## Historical decisions
 
